@@ -1,0 +1,83 @@
+package routes
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	riskengine "marketlens/data/engines/risk"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	riskEngineOnce sync.Once
+	riskEngineInst *riskengine.RiskEngine
+	riskEngineErr  error
+)
+
+func getRiskEngine() (*riskengine.RiskEngine, error) {
+	riskEngineOnce.Do(func() {
+		cfg := riskengine.RiskEngineConfig{
+			ClickHouseEndpoint: envOrDefault("RISK_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
+			ClickHouseDatabase: envOrDefault("RISK_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			RequestTimeout:     durationSecondsEnvOrDefault("RISK_TIMEOUT_SECONDS", 20),
+		}
+		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
+			riskEngineErr = errors.New("clickhouse endpoint is required")
+			return
+		}
+		riskEngineInst = riskengine.NewRiskEngineWithConfig(cfg)
+	})
+	return riskEngineInst, riskEngineErr
+}
+
+func withRiskEngine(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(context.Context, *riskengine.RiskEngine) (any, error),
+) {
+	engine, err := getRiskEngine()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	payload, callErr := fn(ctx, engine)
+	if callErr != nil {
+		writeError(w, http.StatusBadGateway, callErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func PortfolioRiskHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		writeError(w, http.StatusBadRequest, "symbols is required")
+		return
+	}
+	weights := strings.TrimSpace(r.URL.Query().Get("weights"))
+	benchmark := strings.TrimSpace(r.URL.Query().Get("benchmark"))
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+
+	confidence := 0.95
+	if raw := strings.TrimSpace(r.URL.Query().Get("confidence")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || parsed <= 0 || parsed >= 1 {
+			writeError(w, http.StatusBadRequest, "invalid confidence")
+			return
+		}
+		confidence = parsed
+	}
+
+	withRiskEngine(w, r, func(ctx context.Context, e *riskengine.RiskEngine) (any, error) {
+		return e.Risk(ctx, symbols, weights, benchmark, period, confidence)
+	})
+}
+

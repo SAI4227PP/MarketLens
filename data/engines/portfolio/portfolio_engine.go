@@ -128,6 +128,12 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 		"covarianceMatrix":  cov,
 		"sampleCovarianceMatrix": sampleCov,
 		"correlationMatrix": corr,
+		"portfolioMetrics": map[string]any{
+			"maxSharpeReturn":   retMaxSharpe,
+			"maxSharpeVol":      volMaxSharpe,
+			"minVarianceReturn": retMinVar,
+			"minVarianceVol":    volMinVar,
+		},
 		"maxSharpe": map[string]any{
 			"expectedReturn": retMaxSharpe,
 			"volatility":     volMaxSharpe,
@@ -306,21 +312,13 @@ func shrinkCovariance(sampleCov [][]float64, alpha float64) [][]float64 {
 		alpha = 1
 	}
 	n := len(sampleCov)
-	trace := 0.0
-	for i := 0; i < n; i++ {
-		trace += sampleCov[i][i]
-	}
-	avgVar := 0.0
-	if n > 0 {
-		avgVar = trace / float64(n)
-	}
 	out := make([][]float64, n)
 	for i := 0; i < n; i++ {
 		out[i] = make([]float64, n)
 		for j := 0; j < n; j++ {
 			target := 0.0
 			if i == j {
-				target = avgVar
+				target = sampleCov[i][i]
 			}
 			out[i][j] = alpha*target + (1-alpha)*sampleCov[i][j]
 		}
@@ -335,12 +333,16 @@ func optimizeMinVariance(cov [][]float64, iterations int, step float64, maxWeigh
 		grad := matVec(cov, w)
 		for i := range grad {
 			grad[i] *= 2
-			if turnoverLambda > 0 {
+			if turnoverLambda > 0 && len(prevWeights) == n {
 				grad[i] += turnoverLambda * sign(w[i]-prevWeights[i])
 			}
+			if math.Abs(grad[i]) > 1e6 {
+				grad[i] = math.Copysign(1e6, grad[i])
+			}
 		}
+		lr := step / math.Sqrt(float64(it+1))
 		for i := 0; i < n; i++ {
-			w[i] -= step * grad[i]
+			w[i] -= lr * grad[i]
 		}
 		w = projectToCappedSimplex(w, maxWeight)
 	}
@@ -352,7 +354,7 @@ func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iteratio
 	w := equalWeights(n)
 	for it := 0; it < iterations; it++ {
 		ret, vol, _ := portfolioStats(w, mu, cov, riskFree)
-		if vol <= 1e-12 {
+		if vol <= 1e-8 {
 			break
 		}
 		excess := ret - riskFree
@@ -364,7 +366,7 @@ func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iteratio
 				gradSharpe = 0
 			}
 			grad[i] = -gradSharpe
-			if turnoverLambda > 0 {
+			if turnoverLambda > 0 && len(prevWeights) == n {
 				grad[i] += turnoverLambda * sign(w[i]-prevWeights[i])
 			}
 			if math.Abs(grad[i]) > 1e6 {
@@ -403,6 +405,9 @@ func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, poi
 		target := muMin + (muMax-muMin)*a
 		w := optimizeTargetReturn(mu, cov, target, 600, 0.05, 30.0, maxWeight, turnoverLambda, prevWeights)
 		r, v, s := portfolioStats(w, mu, cov, riskFree)
+		if !isFinite(r) || !isFinite(v) || !isFinite(s) {
+			continue
+		}
 		out = append(out, map[string]any{
 			"targetReturn":   target,
 			"expectedReturn": r,
@@ -422,7 +427,7 @@ func optimizeTargetReturn(mu []float64, cov [][]float64, target float64, iterati
 		grad := make([]float64, n)
 		for i := 0; i < n; i++ {
 			grad[i] = 2*cw[i] + 2*penalty*(ret-target)*mu[i]
-			if turnoverLambda > 0 {
+			if turnoverLambda > 0 && len(prevWeights) == n {
 				grad[i] += turnoverLambda * sign(w[i]-prevWeights[i])
 			}
 		}
@@ -439,7 +444,7 @@ func portfolioStats(w, mu []float64, cov [][]float64, riskFree float64) (float64
 	ret := dot(w, mu)
 	cw := matVec(cov, w)
 	variance := dot(w, cw)
-	if variance < 0 {
+	if variance < 1e-12 {
 		variance = 0
 	}
 	vol := math.Sqrt(variance)

@@ -1,0 +1,126 @@
+# Risk Engine Guide
+
+## Endpoint
+- `GET /v1/portfolio/risk`
+
+## Query Params
+- `symbols` (required; comma-separated, at least 1)
+- `weights` (optional; comma-separated, aligned to `symbols`; defaults to equal weight)
+- `benchmark` (optional; default `SPY`)
+- `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
+- `confidence` (optional float in `(0,1)`; default `0.95`)
+
+## Example
+Request:
+```http
+GET /v1/portfolio/risk?symbols=AAPL,NVDA,MSFT&weights=0.4,0.35,0.25&benchmark=SPY&period=1y&confidence=0.95
+```
+
+Response:
+```json
+{
+  "source": "clickhouse",
+  "period": "1y",
+  "fromDate": "2025-03-09",
+  "symbols": ["AAPL", "NVDA", "MSFT"],
+  "weights": {
+    "AAPL": 0.4,
+    "NVDA": 0.35,
+    "MSFT": 0.25
+  },
+  "benchmark": "SPY",
+  "count": 245,
+  "beta": 1.21,
+  "trackingError": 0.11,
+  "informationRatio": 0.74,
+  "expectedReturn": 0.18,
+  "volatility": 0.27,
+  "maxDrawdown": 0.23,
+  "factorExposure": {
+    "roe": 0.19,
+    "pe": 28.4,
+    "pb": 9.1,
+    "market_cap": 2010000000000,
+    "debt_to_equity": 1.02,
+    "profit_margin": 0.24,
+    "revenue_growth": 0.14,
+    "earnings_momentum": 0.18
+  },
+  "sectorExposure": {
+    "Technology": 0.75,
+    "Consumer Cyclical": 0.25
+  },
+  "factorRiskDecomposition": {
+    "totalRisk": 0.27,
+    "marketRisk": 0.19,
+    "factorRisk": 0.12,
+    "idiosyncraticRisk": 0.15,
+    "variance": {
+      "total": 0.0729,
+      "market": 0.0361,
+      "factor": 0.0144,
+      "idiosyncratic": 0.0224
+    },
+    "varianceShare": {
+      "market": 0.495,
+      "factor": 0.198,
+      "idiosyncratic": 0.307
+    },
+    "factorContribution": {
+      "roe": 0.22,
+      "pe": 0.11,
+      "pb": 0.09,
+      "market_cap": 0.18,
+      "debt_to_equity": 0.08,
+      "profit_margin": 0.12,
+      "revenue_growth": 0.10,
+      "earnings_momentum": 0.10
+    },
+    "factorContributionOrdered": [
+      { "factor": "debt_to_equity", "contribution": 0.08 },
+      { "factor": "earnings_momentum", "contribution": 0.10 },
+      { "factor": "market_cap", "contribution": 0.18 },
+      { "factor": "pb", "contribution": 0.09 },
+      { "factor": "pe", "contribution": 0.11 },
+      { "factor": "profit_margin", "contribution": 0.12 },
+      { "factor": "revenue_growth", "contribution": 0.10 },
+      { "factor": "roe", "contribution": 0.22 }
+    ]
+  },
+  "riskMetrics": {
+    "confidence": 0.95,
+    "valueAtRisk": 0.028,
+    "expectedShortfall": 0.041,
+    "skewness": -0.31,
+    "excessKurtosis": 1.28
+  }
+}
+```
+
+## Notes
+- No additional ClickHouse table is required for the risk engine in the default design.
+  Risk is computed dynamically from existing data tables.
+- Uses `daily_returns` for return-series risk calculations.
+- Beta is estimated versus benchmark by covariance/variance.
+- Tracking error is annualized volatility of active returns (`portfolio - benchmark`).
+- Information ratio is annualized active return divided by tracking error.
+- `expectedReturn` is annualized mean portfolio return from aligned return observations.
+- `maxDrawdown` is computed from the aligned portfolio equity curve.
+- Factor and sector exposures use latest values from `factor_snapshot`.
+- Factor risk decomposition estimates annualized `marketRisk`, `factorRisk`, and `idiosyncraticRisk`.
+- `factorContributionOrdered` is a deterministic, alphabetically sorted factor contribution list.
+- `valueAtRisk` and `expectedShortfall` are historical estimates over the selected period.
+- VaR/ES are returned as positive loss magnitudes.
+- `skewness` and `excessKurtosis` provide tail-shape diagnostics for portfolio returns.
+- VaR/ES return `0` when fewer than 10 return observations are available (small-sample guard).
+- VaR/ES are computed on benchmark-aligned portfolio returns for consistent risk windows.
+
+## Data Sources
+- `daily_returns`: covariance, volatility, beta, VaR, expected shortfall
+- `factor_snapshot`: factor exposure and sector exposure (latest available snapshot)
+- `asset_factors_daily`: optional extension source for daily factor regime overlays
+- `symbol_master`: optional extension source for country/industry/metadata exposures
+
+## Storage Guidance
+- Persist risk results only if you need historical portfolio snapshots or scheduled reporting.
+- For on-demand analytics APIs, compute-in-memory from existing tables is the normal approach.

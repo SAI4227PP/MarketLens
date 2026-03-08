@@ -96,6 +96,8 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/correlation/rolling", CorrelationRollingHandler)
 	// Portfolio optimizer engine endpoint.
 	mux.HandleFunc("/v1/portfolio/optimize", PortfolioOptimizeHandler)
+	// Portfolio risk model engine endpoint.
+	mux.HandleFunc("/v1/portfolio/risk", PortfolioRiskHandler)
 	// Factor backtest engine endpoint.
 	mux.HandleFunc("/v1/backtest", BacktestHandler)
 	// Factor decay analysis endpoint.
