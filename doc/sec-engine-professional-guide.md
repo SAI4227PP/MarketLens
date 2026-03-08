@@ -90,13 +90,13 @@ All major SEC responses include:
 
 ### 4.4 SEC facts cache
 - Redis cache key versioning:
-- `sec:facts:v1:CIK<CIK>`
+- `sec:facts:v2:CIK<CIK>`
 - payload is gzip-compressed JSON (memory optimized)
 - default TTL: 12 hours (`SEC_FACTS_CACHE_TTL_SECONDS`)
 
 ### 4.5 Timeseries reprocessing guard
 - before writing fundamentals timeseries, engine checks marker:
-- `sec:facts_processed:v1:<SYMBOL>`
+- `sec:facts_processed:v2:<SYMBOL>`
 - if present, skips re-insert for the TTL window
 
 ## 5. API Surface
@@ -107,6 +107,9 @@ Registered SEC endpoints:
 - `/v1/sec/basic-financials`
 - `/v1/sec/fundamentals/timeseries`
 - `/v1/sec/stocks/screener`
+- `/v1/sec/universe/load/start` (POST)
+- `/v1/sec/universe/load/stop` (POST)
+- `/v1/sec/universe/load/status` (GET)
 
 ### 5.1 Financial statements
 - Engine method: `FetchFinancialsReported`
@@ -114,6 +117,38 @@ Registered SEC endpoints:
 - `report.bs` (balance sheet)
 - `report.ic` (income statement)
 - `report.cf` (cash flow)
+Sample response:
+```json
+{
+  "schema_version": 1,
+  "source": "sec",
+  "provider": "sec",
+  "currency": "USD",
+  "ingest_time": "2026-03-08T10:22:11.123456789Z",
+  "cik": "0000320193",
+  "symbol": "AAPL",
+  "data": [
+    {
+      "symbol": "AAPL",
+      "cik": "0000320193",
+      "form": "10-Q",
+      "endDate": "2025-12-28",
+      "report": {
+        "bs": [
+          {"concept":"Assets","label":"Assets","unit":"USD","value":352583000000,"form":"10-Q","endDate":"2025-12-28"}
+        ],
+        "ic": [
+          {"concept":"Revenues","label":"Revenues","unit":"USD","value":124300000000,"form":"10-Q","endDate":"2025-12-28"},
+          {"concept":"NetIncomeLoss","label":"Net Income (Loss)","unit":"USD","value":34900000000,"form":"10-Q","endDate":"2025-12-28"}
+        ],
+        "cf": [
+          {"concept":"NetCashProvidedByUsedInOperatingActivities","label":"Net Cash from Operating Activities","unit":"USD","value":36500000000,"form":"10-Q","endDate":"2025-12-28"}
+        ]
+      }
+    }
+  ]
+}
+```
 
 ### 5.2 Company profile
 - Engine method: `FetchCompanyProfile`
@@ -123,6 +158,27 @@ Registered SEC endpoints:
 - `ipoDate` (derived from filing history)
 - `logo` (derived from website domain as `https://logo.clearbit.com/<domain>`)
 - `marketCapitalization` computed as `sharesOutstanding * latestPrice` when latest trade is available in Redis latest-price cache; otherwise `null`
+Sample response:
+```json
+{
+  "schema_version": 1,
+  "source": "sec",
+  "provider": "sec",
+  "currency": "USD",
+  "ingest_time": "2026-03-08T10:22:11.123456789Z",
+  "ticker": "AAPL",
+  "name": "Apple Inc.",
+  "finnhubIndustry": "Electronic Computers",
+  "gsector": "Large accelerated filer",
+  "exchange": "Nasdaq",
+  "sharesOutstanding": 15123000000,
+  "marketCapitalization": 2989257150000,
+  "weburl": "https://www.apple.com",
+  "logo": "https://logo.clearbit.com/apple.com",
+  "ipoDate": "1980-12-12",
+  "cik": "0000320193"
+}
+```
 
 ### 5.3 Metrics
 - Engine method: `FetchStockMetric`
@@ -131,12 +187,60 @@ Registered SEC endpoints:
 - `totalAssets`, `totalLiabilities`, `totalEquity`
 - `debtToEquity`, `bookValuePerShareAnnual`, `sharesOutstanding`
 - `roeTTM` and `roeTTMPercent`
+Sample response:
+```json
+{
+  "schema_version": 1,
+  "source": "sec",
+  "provider": "sec",
+  "currency": "USD",
+  "ingest_time": "2026-03-08T10:22:11.123456789Z",
+  "symbol": "AAPL",
+  "metric": {
+    "revenueTTM": 395321000000,
+    "netIncomeTTM": 100145000000,
+    "totalAssets": 352583000000,
+    "totalLiabilities": 289741000000,
+    "totalEquity": 62842000000,
+    "roeTTM": 1.5936,
+    "roeTTMPercent": 159.36,
+    "debtToEquity": 4.6112,
+    "epsTTM": 6.58,
+    "revenueLatest": 124300000000,
+    "netIncomeLatest": 34900000000,
+    "epsLatest": 2.30,
+    "bookValuePerShareAnnual": 4.16,
+    "sharesOutstanding": 15123000000
+  }
+}
+```
 
 ### 5.4 Basic financials
 - Engine method: `FetchBasicFinancials`
 - Output includes:
 - `netMargin`, `assetTurnover`, `equityMultiplier`
 - `debtToEquity`, `roeTTM`, `roeTTMPercent`
+Sample response:
+```json
+{
+  "schema_version": 1,
+  "source": "sec",
+  "provider": "sec",
+  "currency": "USD",
+  "ingest_time": "2026-03-08T10:22:11.123456789Z",
+  "symbol": "AAPL",
+  "metric": {
+    "netMargin": 0.2533,
+    "assetTurnover": 1.1212,
+    "equityMultiplier": 5.6113,
+    "debtToEquity": 4.6112,
+    "roeTTM": 1.5936,
+    "roeTTMPercent": 159.36,
+    "revenueTTM": 395321000000,
+    "netIncomeTTM": 100145000000
+  }
+}
+```
 
 ### 5.5 Fundamentals time series
 - Engine method: `FetchFundamentalTimeseries`
@@ -148,17 +252,76 @@ Registered SEC endpoints:
 - `symbol`, `concept`, `series[]`
 - each point includes:
 - `date`, `value`, `fiscalYear`, `fiscalPeriod`, `filedDate`, `unit`
+Sample response:
+```json
+{
+  "symbol": "AAPL",
+  "concept": "Revenues",
+  "series": [
+    {"date":"2024-12-28","value":124300000000,"fiscalYear":2025,"fiscalPeriod":"Q1","filedDate":"2025-01-31","unit":"USD"},
+    {"date":"2024-09-28","value":94930000000,"fiscalYear":2024,"fiscalPeriod":"Q4","filedDate":"2024-11-01","unit":"USD"},
+    {"date":"2024-06-29","value":85780000000,"fiscalYear":2024,"fiscalPeriod":"Q3","filedDate":"2024-08-02","unit":"USD"}
+  ]
+}
+```
 
 ### 5.6 Factor screener
 - Engine method: `ScreenFactors`
 - Endpoint: `/v1/sec/stocks/screener`
 - supported filters:
 - `roe_gte`
-- `debt_ratio_lte`
+- `debt_to_equity_lte` (primary)
+- `debt_ratio_lte` (backward-compatible alias mapped to `debt_to_equity_lte`)
 - `pe_gte`
 - `pb_lte`
 - `roa_gte`
 - `limit` (default `100`, max `1000`)
+Sample response:
+```json
+{
+  "count": 2,
+  "data": [
+    {
+      "symbol": "AAPL",
+      "as_of_date": "2025-01-31",
+      "price": 198.33,
+      "market_cap": 2989257150000,
+      "pe": 30.14,
+      "pb": 47.66,
+      "roe": 1.5936,
+      "roa": 0.2840,
+      "debt_to_equity": 4.6112,
+      "revenue_growth": 0.061,
+      "eps_growth": 0.082,
+      "profit_margin": 0.2533,
+      "asset_turnover": 1.1212
+    },
+    {
+      "symbol": "MSFT",
+      "as_of_date": "2025-01-30",
+      "price": 416.75,
+      "market_cap": 3095000000000,
+      "pe": 35.42,
+      "pb": 12.93,
+      "roe": 0.412,
+      "roa": 0.186,
+      "debt_to_equity": 0.48,
+      "revenue_growth": 0.153,
+      "eps_growth": 0.177,
+      "profit_margin": 0.361,
+      "asset_turnover": 0.516
+    }
+  ]
+}
+```
+
+### 5.7 Point-in-time price join for factors
+- factor snapshots use historical trade price as-of the factor date (filing date), not only latest price
+- primary lookup:
+- ClickHouse ticks table (`event_type='t'`, latest `event_time <= as_of_date`)
+- fallback:
+- Redis latest-price cache when historical tick is unavailable
+- this enables point-in-time factor accuracy (`PE_t = price_t / EPS_t`) for backtesting
 
 ## 6. TTM Computation Model
 TTM fields are calculated from the latest 4 quarterly filings:
@@ -201,6 +364,15 @@ Persistence adapter:
 - default table name configurable by `SEC_CLICKHOUSE_TIMESERIES_TABLE`
 - `fundamental_factors` table for screening/ranking
 - default table name configurable by `SEC_CLICKHOUSE_FACTORS_TABLE`
+- `fundamentals_timeseries` schema optimizations:
+- `ReplacingMergeTree(ingested_at)`
+- `PARTITION BY toYear(end_date)`
+- `ORDER BY (symbol, concept, end_date)`
+- `LowCardinality` on repeated string columns
+- `fundamental_factors` includes base + factor fields:
+- base: `revenue`, `net_income`, `assets`, `liabilities`, `equity`, `eps`, `book_value_per_share`
+- valuation/profitability: `price`, `market_cap`, `pe`, `pb`, `roe`, `roa`, `debt_to_equity`, `profit_margin`, `asset_turnover`
+- growth: `revenue_growth`, `eps_growth`
 
 ## 9. Batch Ingestion (Fund-Style)
 Implementation:
@@ -208,13 +380,59 @@ Implementation:
 
 Pipeline behavior:
 - fetch ticker universe from SEC
-- parallel worker ingestion per symbol
-- for each symbol ingest:
-- profile
-- financials reported
-- stock metric
-- basic financials
-- return run summary (`total`, `succeeded`, `failed`)
+- parallel worker ingestion per symbol via `LoadUniverseFundamentals`
+- for each symbol:
+- resolve CIK
+- fetch SEC `companyfacts`
+- normalize + dedupe facts
+- bulk insert `fundamentals_timeseries`
+- compute factor snapshot (from TTM/latest + latest Redis price if available)
+- bulk insert `fundamental_factors`
+- return run summary:
+- `totalSymbols`, `fetched`, `failed`, `rowsInserted`, `factorRowsInserted`
+
+### 9.1 Global stock universe loader
+- async control APIs:
+- `POST /v1/sec/universe/load/start?workers=20&limit=0`
+- `limit=0` means full SEC ticker universe (all available US listed symbols)
+- `POST /v1/sec/universe/load/stop`
+- `GET /v1/sec/universe/load/status`
+- intended use:
+- overnight load of full universe (e.g., ~8500 symbols) into:
+- `fundamentals_timeseries`
+- `fundamental_factors`
+- then query via screener API for factor selection/ranking
+Sample `start` response:
+```json
+{
+  "status": "started",
+  "workers": 20,
+  "limit": 0
+}
+```
+
+Sample `stop` response:
+```json
+{
+  "status": "stopped"
+}
+```
+
+Sample `status` response:
+```json
+{
+  "running": true,
+  "started_at": "2026-03-08T10:22:11.123456789Z",
+  "completed_at": "0001-01-01T00:00:00Z",
+  "uptime_seconds": 312,
+  "last_error": "",
+  "summary": {
+    "totalSymbols": 8500,
+    "succeeded": 8234,
+    "failed": 266
+  }
+}
+```
 
 ## 10. Known Gaps
 - market cap is `null` when no recent Redis trade price exists for the symbol
@@ -241,6 +459,11 @@ Environment keys:
 - `ALPACA_REDIS_LATEST_PRICE_KEY` (default `market.alpaca.latest_price`)
 - timeseries storage key:
 - `SEC_CLICKHOUSE_TIMESERIES_TABLE` (default `fundamentals_timeseries`)
+- factors storage key:
+- `SEC_CLICKHOUSE_FACTORS_TABLE` (default `fundamental_factors`)
+- ticks lookup for point-in-time price join:
+- `SEC_CLICKHOUSE_TICKS_DATABASE` (fallback `CLICKHOUSE_DATABASE`, default `market_stream`)
+- `SEC_CLICKHOUSE_TICKS_TABLE` (fallback `CLICKHOUSE_TICKS_TABLE`, default `ticks`)
 
 ## 12. Operational Checks
 - SEC request rate and retry frequency

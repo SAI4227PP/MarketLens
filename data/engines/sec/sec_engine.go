@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -31,6 +32,8 @@ type SECFinancialEngineConfig struct {
 	ClickHouseEndpoint   string
 	ClickHouseDatabase   string
 	ClickHouseRestTable  string
+	ClickHouseTicksDB    string
+	ClickHouseTicksTable string
 	TimeseriesTable      string
 	FactorsTable         string
 	FactsCacheTTL        time.Duration
@@ -44,6 +47,7 @@ type SECFinancialEngine struct {
 	client       *http.Client
 	redisClient  *redis.Client
 	chClient     *http.Client
+	rateTicker   *time.Ticker
 	rateLimiter  <-chan time.Time
 	store        storage.RecordStore
 	initErr      error
@@ -108,6 +112,52 @@ type normalizedFact struct {
 	Value   float64
 }
 
+type timeseriesRow struct {
+	Symbol       string  `json:"symbol"`
+	Concept      string  `json:"concept"`
+	Value        float64 `json:"value"`
+	FiscalYear   int     `json:"fiscal_year"`
+	FiscalPeriod string  `json:"fiscal_period"`
+	EndDate      string  `json:"end_date"`
+	FiledDate    string  `json:"filed_date"`
+	Form         string  `json:"form"`
+	Taxonomy     string  `json:"taxonomy"`
+	Unit         string  `json:"unit"`
+	IngestedAt   string  `json:"ingested_at"`
+}
+
+type factorRow struct {
+	Symbol            string  `json:"symbol"`
+	AsOfDate          string  `json:"as_of_date"`
+	Revenue           float64 `json:"revenue"`
+	NetIncome         float64 `json:"net_income"`
+	Assets            float64 `json:"assets"`
+	Liabilities       float64 `json:"liabilities"`
+	Equity            float64 `json:"equity"`
+	EPS               float64 `json:"eps"`
+	BookValuePerShare float64 `json:"book_value_per_share"`
+	Price             float64 `json:"price"`
+	MarketCap         float64 `json:"market_cap"`
+	PE                float64 `json:"pe"`
+	PB                float64 `json:"pb"`
+	ROE               float64 `json:"roe"`
+	ROA               float64 `json:"roa"`
+	DebtToEquity      float64 `json:"debt_to_equity"`
+	RevenueGrowth     float64 `json:"revenue_growth"`
+	EPSGrowth         float64 `json:"eps_growth"`
+	ProfitMargin      float64 `json:"profit_margin"`
+	AssetTurnover     float64 `json:"asset_turnover"`
+	IngestedAt        string  `json:"ingested_at"`
+}
+
+type UniverseLoadSummary struct {
+	TotalSymbols int64 `json:"totalSymbols"`
+	Fetched      int64 `json:"fetched"`
+	Failed       int64 `json:"failed"`
+	RowsInserted int64 `json:"rowsInserted"`
+	FactorRows   int64 `json:"factorRowsInserted"`
+}
+
 func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancialEngine {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://data.sec.gov"
@@ -135,6 +185,12 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 	}
 	if cfg.ClickHouseRestTable == "" {
 		cfg.ClickHouseRestTable = "rest_data"
+	}
+	if strings.TrimSpace(cfg.ClickHouseTicksDB) == "" {
+		cfg.ClickHouseTicksDB = cfg.ClickHouseDatabase
+	}
+	if strings.TrimSpace(cfg.ClickHouseTicksTable) == "" {
+		cfg.ClickHouseTicksTable = "ticks"
 	}
 	if cfg.FactsCacheTTL <= 0 {
 		cfg.FactsCacheTTL = 12 * time.Hour
@@ -172,12 +228,14 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		composed = storage.NewCompositeStore(redisStore, pgStore)
 	}
 
+	rateTicker := time.NewTicker(120 * time.Millisecond)
 	engine := &SECFinancialEngine{
 		cfg:         cfg,
 		client:      &http.Client{Timeout: 20 * time.Second},
 		redisClient: redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}),
 		chClient:    &http.Client{Timeout: 15 * time.Second},
-		rateLimiter: time.Tick(120 * time.Millisecond),
+		rateTicker:  rateTicker,
+		rateLimiter: rateTicker.C,
 		store:       composed,
 		initErr:     initErr,
 		tickerToCIK: map[string]string{},
@@ -186,7 +244,7 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 }
 
 func (s *SECFinancialEngine) FetchFinancialsReported(ctx context.Context, symbol, from, to string) (map[string]any, error) {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	cik, err := s.resolveCIK(ctx, symbol)
 	if err != nil {
 		return nil, err
@@ -241,7 +299,7 @@ func (s *SECFinancialEngine) FetchFinancialsReported(ctx context.Context, symbol
 }
 
 func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol string) (map[string]any, error) {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	cik, err := s.resolveCIK(ctx, symbol)
 	if err != nil {
 		return nil, err
@@ -259,7 +317,7 @@ func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol str
 	}
 	sharesOutstanding := s.valueByConcepts(
 		facts,
-		[]string{"WeightedAverageNumberOfSharesOutstandingBasic", "EntityCommonStockSharesOutstanding"},
+		[]string{"EntityCommonStockSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"},
 	)
 	var marketCap any = nil
 	if latestPrice, ok, priceErr := s.getLatestTradePriceFromRedis(ctx, symbol); priceErr == nil && ok && sharesOutstanding > 0 {
@@ -291,7 +349,7 @@ func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol str
 }
 
 func (s *SECFinancialEngine) FetchStockMetric(ctx context.Context, symbol string) (map[string]any, error) {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	cik, err := s.resolveCIK(ctx, symbol)
 	if err != nil {
 		return nil, err
@@ -304,50 +362,7 @@ func (s *SECFinancialEngine) FetchStockMetric(ctx context.Context, symbol string
 		return nil, err
 	}
 
-	revenue := s.valueByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
-	netIncome := s.valueByConcepts(facts, []string{"NetIncomeLoss", "ProfitLoss"})
-	assets := s.valueByConcepts(facts, []string{"Assets"})
-	liabilities := s.valueByConcepts(facts, []string{"Liabilities"})
-	equity := s.valueByConcepts(facts, []string{"StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"})
-	shares := s.valueByConcepts(facts, []string{"WeightedAverageNumberOfSharesOutstandingBasic", "EntityCommonStockSharesOutstanding"})
-	eps := s.valueByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
-	revenueTTM := s.ttmByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
-	netIncomeTTM := s.ttmByConcepts(facts, []string{"NetIncomeLoss", "ProfitLoss"})
-	epsTTM := s.ttmByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
-	if revenueTTM == 0 {
-		revenueTTM = revenue
-	}
-	if netIncomeTTM == 0 {
-		netIncomeTTM = netIncome
-	}
-	if epsTTM == 0 {
-		epsTTM = eps
-	}
-
-	if equity == 0 && assets > 0 && liabilities > 0 {
-		equity = assets - liabilities
-	}
-
-	roe := safeRatio(netIncomeTTM, equity)
-	debtToEquity := safeRatio(liabilities, equity)
-	bookValuePerShare := safeRatio(equity, shares)
-
-	metric := map[string]any{
-		"revenueTTM":       revenueTTM,
-		"netIncomeTTM":     netIncomeTTM,
-		"totalAssets":      assets,
-		"totalLiabilities": liabilities,
-		"totalEquity":      equity,
-		"roeTTM":           roe,
-		"roeTTMPercent":    roe * 100.0,
-		"debtToEquity":     debtToEquity,
-		"epsTTM":           epsTTM,
-		"revenueLatest":    revenue,
-		"netIncomeLatest":  netIncome,
-		"epsLatest":        eps,
-		"bookValuePerShareAnnual": bookValuePerShare,
-		"sharesOutstanding":       shares,
-	}
+	metric := s.computeMetricFromFacts(facts)
 	if err := s.storeFactorSnapshot(ctx, symbol, facts, metric); err != nil {
 		return nil, err
 	}
@@ -417,16 +432,16 @@ type FundamentalSeriesPoint struct {
 }
 
 type FactorScreenFilter struct {
-	ROEGTE       *float64
-	DebtRatioLTE *float64
-	PEGTE        *float64
-	PBLTE        *float64
-	ROAGTE       *float64
-	Limit        int
+	ROEGTE          *float64
+	DebtToEquityLTE *float64
+	PEGTE           *float64
+	PBLTE           *float64
+	ROAGTE          *float64
+	Limit           int
 }
 
 func (s *SECFinancialEngine) FetchFundamentalTimeseries(ctx context.Context, symbol, concept string, limit int) (map[string]any, error) {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	concept = strings.TrimSpace(concept)
 	if symbol == "" {
 		return nil, errors.New("symbol is required")
@@ -479,6 +494,102 @@ func (s *SECFinancialEngine) FetchFundamentalTimeseries(ctx context.Context, sym
 	}, nil
 }
 
+func (s *SECFinancialEngine) LoadUniverseFundamentals(ctx context.Context, symbols []string, workers int) (UniverseLoadSummary, error) {
+	unique := uniqueSymbols(symbols)
+	if len(unique) == 0 {
+		return UniverseLoadSummary{}, nil
+	}
+	if workers <= 0 {
+		workers = 20
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan string, workers*2)
+	rows := make(chan timeseriesRow, workers*256)
+	factorRows := make([]factorRow, 0, len(unique))
+	var factorMu sync.Mutex
+	var fetched atomic.Int64
+	var failed atomic.Int64
+	var wg sync.WaitGroup
+
+	worker := func() {
+		defer wg.Done()
+		for symbol := range jobs {
+			if runCtx.Err() != nil {
+				return
+			}
+			cik, err := s.resolveCIK(runCtx, symbol)
+			if err != nil {
+				failed.Add(1)
+				continue
+			}
+			facts, err := s.fetchCompanyFacts(runCtx, cik)
+			if err != nil {
+				failed.Add(1)
+				continue
+			}
+			extracted := s.extractTimeseriesRows(symbol, facts)
+			for _, row := range extracted {
+				select {
+				case <-runCtx.Done():
+					return
+				case rows <- row:
+				}
+			}
+			factor, ferr := s.buildFactorRow(runCtx, symbol, facts)
+			if ferr != nil {
+				failed.Add(1)
+				continue
+			}
+			factorMu.Lock()
+			factorRows = append(factorRows, factor)
+			factorMu.Unlock()
+			fetched.Add(1)
+		}
+	}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go worker()
+	}
+
+	go func() {
+		defer close(jobs)
+		for _, symbol := range unique {
+			select {
+			case <-runCtx.Done():
+				return
+			case jobs <- symbol:
+			}
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(rows)
+	}()
+
+	timeseriesInserted, timeseriesErr := s.bulkInsertRows(runCtx, rows, 5000)
+	cancel()
+	wg.Wait()
+	factorInserted, factorsErr := s.bulkInsertFactorRowsSlice(ctx, factorRows, 1000)
+	summary := UniverseLoadSummary{
+		TotalSymbols: int64(len(unique)),
+		Fetched:      fetched.Load(),
+		Failed:       failed.Load(),
+		RowsInserted: timeseriesInserted,
+		FactorRows:   factorInserted,
+	}
+	if timeseriesErr != nil {
+		return summary, timeseriesErr
+	}
+	if factorsErr != nil {
+		return summary, factorsErr
+	}
+	return summary, nil
+}
+
 func (s *SECFinancialEngine) ScreenFactors(ctx context.Context, filter FactorScreenFilter) (map[string]any, error) {
 	limit := filter.Limit
 	if limit <= 0 {
@@ -494,9 +605,9 @@ func (s *SECFinancialEngine) ScreenFactors(ctx context.Context, filter FactorScr
 		conditions = append(conditions, "roe >= {roe_gte:Float64}")
 		params["roe_gte"] = formatFloatParam(*filter.ROEGTE)
 	}
-	if filter.DebtRatioLTE != nil {
-		conditions = append(conditions, "debt_ratio <= {debt_ratio_lte:Float64}")
-		params["debt_ratio_lte"] = formatFloatParam(*filter.DebtRatioLTE)
+	if filter.DebtToEquityLTE != nil {
+		conditions = append(conditions, "debt_to_equity <= {debt_to_equity_lte:Float64}")
+		params["debt_to_equity_lte"] = formatFloatParam(*filter.DebtToEquityLTE)
 	}
 	if filter.PEGTE != nil {
 		conditions = append(conditions, "pe >= {pe_gte:Float64}")
@@ -520,7 +631,7 @@ pe,
 pb,
 roe,
 roa,
-debt_ratio,
+debt_to_equity,
 revenue_growth,
 eps_growth,
 profit_margin,
@@ -535,7 +646,7 @@ FROM (
     pb,
     roe,
     roa,
-    debt_ratio,
+    debt_to_equity,
     revenue_growth,
     eps_growth,
     profit_margin,
@@ -565,6 +676,9 @@ FORMAT JSONEachRow`,
 }
 
 func (s *SECFinancialEngine) Close() error {
+	if s.rateTicker != nil {
+		s.rateTicker.Stop()
+	}
 	if s.redisClient != nil {
 		_ = s.redisClient.Close()
 	}
@@ -753,7 +867,7 @@ func ttmByConcept(facts secCompanyFacts, concept string) (float64, int) {
 }
 
 func (s *SECFinancialEngine) resolveCIK(ctx context.Context, symbol string) (string, error) {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	if symbol == "" {
 		return "", errors.New("symbol is required")
 	}
@@ -778,7 +892,7 @@ func (s *SECFinancialEngine) resolveCIK(ctx context.Context, symbol string) (str
 
 	next := make(map[string]string, len(payload))
 	for _, row := range payload {
-		ticker := strings.ToUpper(strings.TrimSpace(row.Ticker))
+		ticker := normalizeSymbol(row.Ticker)
 		if ticker == "" {
 			continue
 		}
@@ -802,7 +916,7 @@ func (s *SECFinancialEngine) fetchSubmissions(ctx context.Context, cik string) (
 
 func (s *SECFinancialEngine) fetchCompanyFacts(ctx context.Context, cik string) (secCompanyFacts, error) {
 	var out secCompanyFacts
-	cacheKey := "sec:facts:v1:CIK" + strings.TrimSpace(cik)
+	cacheKey := "sec:facts:v2:CIK" + strings.TrimSpace(cik)
 	if cached, ok := s.getCachedJSON(ctx, cacheKey); ok && cached != "" {
 		if err := json.Unmarshal([]byte(cached), &out); err == nil {
 			return out, nil
@@ -818,11 +932,11 @@ func (s *SECFinancialEngine) fetchCompanyFacts(ctx context.Context, cik string) 
 }
 
 func (s *SECFinancialEngine) ensureTimeseriesCached(ctx context.Context, symbol string, facts secCompanyFacts) error {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	if symbol == "" {
 		return nil
 	}
-	markerKey := "sec:facts_processed:v1:" + symbol
+	markerKey := "sec:facts_processed:v2:" + symbol
 	if s.redisClient != nil {
 		if _, err := s.redisClient.Get(ctx, markerKey).Result(); err == nil {
 			return nil
@@ -1141,26 +1255,18 @@ func buildLogoURL(siteURL string) string {
 }
 
 func (s *SECFinancialEngine) storeTimeseriesFromFacts(ctx context.Context, symbol string, facts secCompanyFacts) error {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	extracted := s.extractTimeseriesRows(symbol, facts)
+	if len(extracted) == 0 {
+		return nil
+	}
+	return s.bulkInsertTimeseriesSlice(ctx, extracted, 1000)
+}
+
+func (s *SECFinancialEngine) extractTimeseriesRows(symbol string, facts secCompanyFacts) []timeseriesRow {
+	symbol = normalizeSymbol(symbol)
 	if symbol == "" {
 		return nil
 	}
-
-	type timeseriesRow struct {
-		Symbol       string  `json:"symbol"`
-		Concept      string  `json:"concept"`
-		Value        float64 `json:"value"`
-		FiscalYear   int     `json:"fiscal_year"`
-		FiscalPeriod string  `json:"fiscal_period"`
-		EndDate      string  `json:"end_date"`
-		FiledDate    string  `json:"filed_date"`
-		Form         string  `json:"form"`
-		Taxonomy     string  `json:"taxonomy"`
-		Unit         string  `json:"unit"`
-		IngestedAt   string  `json:"ingested_at"`
-	}
-
-	// Deduplicate locally by (symbol, concept, end_date), preferring newer filed_date.
 	dedup := map[string]timeseriesRow{}
 	for taxonomy, concepts := range facts.Facts {
 		if taxonomy != "us-gaap" && taxonomy != "dei" {
@@ -1207,49 +1313,93 @@ func (s *SECFinancialEngine) storeTimeseriesFromFacts(ctx context.Context, symbo
 	if len(dedup) == 0 {
 		return nil
 	}
-
-	const batchSize = 1000
-	rowsInBatch := 0
-	var b strings.Builder
-	flush := func() error {
-		if rowsInBatch == 0 {
-			return nil
-		}
-		query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.TimeseriesTable)
-		if err := s.clickhouseExec(ctx, query, []byte(b.String())); err != nil {
-			return err
-		}
-		b.Reset()
-		rowsInBatch = 0
-		return nil
-	}
-
 	keys := make([]string, 0, len(dedup))
 	for k := range dedup {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-
+	out := make([]timeseriesRow, 0, len(keys))
 	for _, k := range keys {
-		row := dedup[k]
-		raw, err := json.Marshal(row)
-		if err != nil {
+		out = append(out, dedup[k])
+	}
+	return out
+}
+
+func (s *SECFinancialEngine) bulkInsertTimeseriesSlice(ctx context.Context, rows []timeseriesRow, batchSize int) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	rowsCh := make(chan timeseriesRow, len(rows))
+	for _, row := range rows {
+		rowsCh <- row
+	}
+	close(rowsCh)
+	_, err := s.bulkInsertRows(ctx, rowsCh, batchSize)
+	return err
+}
+
+func (s *SECFinancialEngine) bulkInsertFactorRowsSlice(ctx context.Context, rows []factorRow, batchSize int) (int64, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	rowsCh := make(chan factorRow, len(rows))
+	for _, row := range rows {
+		rowsCh <- row
+	}
+	close(rowsCh)
+	return s.bulkInsertFactorRows(ctx, rowsCh, batchSize)
+}
+
+func (s *SECFinancialEngine) bulkInsertRows(ctx context.Context, rows <-chan timeseriesRow, batchSize int) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+	var (
+		buffer bytes.Buffer
+		count  int
+		total  int64
+	)
+	flush := func() error {
+		if count == 0 {
+			return nil
+		}
+		query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.TimeseriesTable)
+		if err := s.clickhouseExec(ctx, query, buffer.Bytes()); err != nil {
 			return err
 		}
-		b.Write(raw)
-		b.WriteByte('\n')
-		rowsInBatch++
-		if rowsInBatch >= batchSize {
+		total += int64(count)
+		buffer.Reset()
+		count = 0
+		return nil
+	}
+	for row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return total, err
+		}
+		buffer.Write(raw)
+		buffer.WriteByte('\n')
+		count++
+		if count >= batchSize {
 			if err := flush(); err != nil {
-				return err
+				return total, err
 			}
 		}
 	}
-	return flush()
+	if err := flush(); err != nil {
+		return total, err
+	}
+	return total, nil
 }
 
 func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol string, facts secCompanyFacts, metric map[string]any) error {
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	if symbol == "" {
 		return nil
 	}
@@ -1265,7 +1415,9 @@ func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol str
 	netIncomeTTM := toFloat(metric["netIncomeTTM"])
 	totalAssets := toFloat(metric["totalAssets"])
 	totalLiabilities := toFloat(metric["totalLiabilities"])
+	totalEquity := toFloat(metric["totalEquity"])
 	roe := toFloat(metric["roeTTM"])
+	debtToEquity := toFloat(metric["debtToEquity"])
 
 	revenueGrowth, _ := growthByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
 	epsGrowth, _ := growthByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
@@ -1284,25 +1436,31 @@ func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol str
 		pb = price / bookValuePerShare
 	}
 	roa := safeRatio(netIncomeTTM, totalAssets)
-	debtRatio := safeRatio(totalLiabilities, totalAssets)
 	profitMargin := safeRatio(netIncomeTTM, revenueTTM)
 	assetTurnover := safeRatio(revenueTTM, totalAssets)
 
 	row := map[string]any{
-		"symbol":         symbol,
-		"as_of_date":     time.Now().UTC().Format("2006-01-02"),
-		"price":          price,
-		"market_cap":     marketCap,
-		"pe":             pe,
-		"pb":             pb,
-		"roe":            roe,
-		"roa":            roa,
-		"debt_ratio":     debtRatio,
-		"revenue_growth": revenueGrowth,
-		"eps_growth":     epsGrowth,
-		"profit_margin":  profitMargin,
-		"asset_turnover": assetTurnover,
-		"ingested_at":    time.Now().UTC().Format(time.RFC3339),
+		"symbol":               symbol,
+		"as_of_date":           time.Now().UTC().Format("2006-01-02"),
+		"revenue":              revenueTTM,
+		"net_income":           netIncomeTTM,
+		"assets":               totalAssets,
+		"liabilities":          totalLiabilities,
+		"equity":               totalEquity,
+		"eps":                  epsTTM,
+		"book_value_per_share": bookValuePerShare,
+		"price":                price,
+		"market_cap":           marketCap,
+		"pe":                   pe,
+		"pb":                   pb,
+		"roe":                  roe,
+		"roa":                  roa,
+		"debt_to_equity":       debtToEquity,
+		"revenue_growth":       revenueGrowth,
+		"eps_growth":           epsGrowth,
+		"profit_margin":        profitMargin,
+		"asset_turnover":       assetTurnover,
+		"ingested_at":          time.Now().UTC().Format(time.RFC3339),
 	}
 
 	raw, err := json.Marshal(row)
@@ -1311,6 +1469,175 @@ func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol str
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
 	return s.clickhouseExec(ctx, query, append(raw, '\n'))
+}
+
+func (s *SECFinancialEngine) buildFactorRow(ctx context.Context, symbol string, facts secCompanyFacts) (factorRow, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return factorRow{}, nil
+	}
+
+	metric := s.computeMetricFromFacts(facts)
+	asOfDate := latestFundamentalFiledDate(facts)
+	if asOfDate == "" {
+		asOfDate = time.Now().UTC().Format("2006-01-02")
+	}
+	price, hasPrice, err := s.getPriceAsOfDateFromClickHouse(ctx, symbol, asOfDate)
+	if err != nil {
+		return factorRow{}, err
+	}
+	if !hasPrice {
+		latestPrice, ok, latestErr := s.getLatestTradePriceFromRedis(ctx, symbol)
+		if latestErr != nil {
+			return factorRow{}, latestErr
+		}
+		if ok {
+			price = latestPrice
+			hasPrice = true
+		}
+	}
+	sharesOutstanding := toFloat(metric["sharesOutstanding"])
+	epsTTM := toFloat(metric["epsTTM"])
+	bookValuePerShare := toFloat(metric["bookValuePerShareAnnual"])
+	revenueTTM := toFloat(metric["revenueTTM"])
+	netIncomeTTM := toFloat(metric["netIncomeTTM"])
+	totalAssets := toFloat(metric["totalAssets"])
+	totalLiabilities := toFloat(metric["totalLiabilities"])
+	totalEquity := toFloat(metric["totalEquity"])
+	roe := toFloat(metric["roeTTM"])
+	debtToEquity := toFloat(metric["debtToEquity"])
+
+	revenueGrowth, _ := growthByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
+	epsGrowth, _ := growthByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
+
+	marketCap := 0.0
+	if hasPrice && sharesOutstanding > 0 {
+		marketCap = price * sharesOutstanding
+	}
+
+	pe := 0.0
+	if hasPrice && epsTTM > 0 {
+		pe = price / epsTTM
+	}
+	pb := 0.0
+	if hasPrice && bookValuePerShare > 0 {
+		pb = price / bookValuePerShare
+	}
+	roa := safeRatio(netIncomeTTM, totalAssets)
+	profitMargin := safeRatio(netIncomeTTM, revenueTTM)
+	assetTurnover := safeRatio(revenueTTM, totalAssets)
+
+	return factorRow{
+		Symbol:            symbol,
+		AsOfDate:          asOfDate,
+		Revenue:           revenueTTM,
+		NetIncome:         netIncomeTTM,
+		Assets:            totalAssets,
+		Liabilities:       totalLiabilities,
+		Equity:            totalEquity,
+		EPS:               epsTTM,
+		BookValuePerShare: bookValuePerShare,
+		Price:             price,
+		MarketCap:         marketCap,
+		PE:                pe,
+		PB:                pb,
+		ROE:               roe,
+		ROA:               roa,
+		DebtToEquity:      debtToEquity,
+		RevenueGrowth:     revenueGrowth,
+		EPSGrowth:         epsGrowth,
+		ProfitMargin:      profitMargin,
+		AssetTurnover:     assetTurnover,
+		IngestedAt:        time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func (s *SECFinancialEngine) computeMetricFromFacts(facts secCompanyFacts) map[string]any {
+	revenue := s.valueByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
+	netIncome := s.valueByConcepts(facts, []string{"NetIncomeLoss", "ProfitLoss"})
+	assets := s.valueByConcepts(facts, []string{"Assets"})
+	liabilities := s.valueByConcepts(facts, []string{"Liabilities"})
+	equity := s.valueByConcepts(facts, []string{"StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"})
+	shares := s.valueByConcepts(facts, []string{"EntityCommonStockSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"})
+	eps := s.valueByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
+	revenueTTM := s.ttmByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
+	netIncomeTTM := s.ttmByConcepts(facts, []string{"NetIncomeLoss", "ProfitLoss"})
+	epsTTM := s.ttmByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
+	if revenueTTM == 0 {
+		revenueTTM = revenue
+	}
+	if netIncomeTTM == 0 {
+		netIncomeTTM = netIncome
+	}
+	if epsTTM == 0 {
+		epsTTM = eps
+	}
+	if equity == 0 && assets > 0 && liabilities > 0 {
+		equity = assets - liabilities
+	}
+	roe := safeRatio(netIncomeTTM, equity)
+	debtToEquity := safeRatio(liabilities, equity)
+	bookValuePerShare := safeRatio(equity, shares)
+
+	return map[string]any{
+		"revenueTTM":             revenueTTM,
+		"netIncomeTTM":           netIncomeTTM,
+		"totalAssets":            assets,
+		"totalLiabilities":       liabilities,
+		"totalEquity":            equity,
+		"roeTTM":                 roe,
+		"roeTTMPercent":          roe * 100.0,
+		"debtToEquity":           debtToEquity,
+		"epsTTM":                 epsTTM,
+		"revenueLatest":          revenue,
+		"netIncomeLatest":        netIncome,
+		"epsLatest":              eps,
+		"bookValuePerShareAnnual": bookValuePerShare,
+		"sharesOutstanding":       shares,
+	}
+}
+
+func (s *SECFinancialEngine) bulkInsertFactorRows(ctx context.Context, rows <-chan factorRow, batchSize int) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	var (
+		buffer bytes.Buffer
+		count  int
+		total  int64
+	)
+	flush := func() error {
+		if count == 0 {
+			return nil
+		}
+		query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
+		if err := s.clickhouseExec(ctx, query, buffer.Bytes()); err != nil {
+			return err
+		}
+		total += int64(count)
+		buffer.Reset()
+		count = 0
+		return nil
+	}
+
+	for row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return total, err
+		}
+		buffer.Write(raw)
+		buffer.WriteByte('\n')
+		count++
+		if count >= batchSize {
+			if err := flush(); err != nil {
+				return total, err
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return total, err
+	}
+	return total, nil
 }
 
 func growthByConcepts(facts secCompanyFacts, concepts []string) (float64, bool) {
@@ -1332,8 +1659,11 @@ func growthByConcept(facts secCompanyFacts, concept string) (float64, bool) {
 		end   string
 		filed string
 		value float64
+		fy    int
+		fp    string
+		form  string
 	}
-	bestByEnd := map[string]point{}
+	bestByPeriod := map[string]point{}
 
 	for taxonomy, concepts := range facts.Facts {
 		if taxonomy != "us-gaap" && taxonomy != "dei" {
@@ -1356,17 +1686,25 @@ func growthByConcept(facts secCompanyFacts, concept string) (float64, bool) {
 				if !ok {
 					continue
 				}
-				p := point{end: entry.End, filed: entry.Filed, value: v}
-				prev, exists := bestByEnd[p.end]
+				p := point{
+					end:   entry.End,
+					filed: entry.Filed,
+					value: v,
+					fy:    entry.FY,
+					fp:    strings.TrimSpace(strings.ToUpper(entry.FP)),
+					form:  form,
+				}
+				periodKey := fmt.Sprintf("%d|%s", p.fy, p.fp)
+				prev, exists := bestByPeriod[periodKey]
 				if !exists || parseDate(p.filed).After(parseDate(prev.filed)) {
-					bestByEnd[p.end] = p
+					bestByPeriod[periodKey] = p
 				}
 			}
 		}
 	}
 
-	points := make([]point, 0, len(bestByEnd))
-	for _, p := range bestByEnd {
+	points := make([]point, 0, len(bestByPeriod))
+	for _, p := range bestByPeriod {
 		points = append(points, p)
 	}
 	sort.Slice(points, func(i, j int) bool {
@@ -1375,12 +1713,132 @@ func growthByConcept(facts secCompanyFacts, concept string) (float64, bool) {
 	if len(points) < 2 {
 		return 0, false
 	}
-	current := points[0].value
-	previous := points[1].value
-	if previous == 0 {
+	current := points[0]
+	var previous *point
+	// YoY preference: same fiscal period in previous fiscal year.
+	if current.fy > 0 && current.fp != "" {
+		key := fmt.Sprintf("%d|%s", current.fy-1, current.fp)
+		if p, ok := bestByPeriod[key]; ok {
+			previous = &p
+		}
+	}
+	// Fallback to most recent prior period if YoY peer is unavailable.
+	if previous == nil {
+		for i := 1; i < len(points); i++ {
+			if parseDate(points[i].end).Before(parseDate(current.end)) {
+				previous = &points[i]
+				break
+			}
+		}
+	}
+	if previous == nil || previous.value <= 0 {
 		return 0, false
 	}
-	return (current - previous) / previous, true
+	return (current.value - previous.value) / previous.value, true
+}
+
+func latestFundamentalFiledDate(facts secCompanyFacts) string {
+	target := []string{
+		"Revenues",
+		"RevenueFromContractWithCustomerExcludingAssessedTax",
+		"NetIncomeLoss",
+		"ProfitLoss",
+		"Assets",
+		"Liabilities",
+		"StockholdersEquity",
+		"StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+		"EarningsPerShareBasic",
+		"EarningsPerShareDiluted",
+	}
+	best := ""
+	bestTS := time.Time{}
+	for _, concept := range target {
+		f := pickLatestFactAcrossTaxonomies(facts, concept)
+		if f == nil {
+			continue
+		}
+		ts := parseDate(f.Filed)
+		if ts.IsZero() {
+			continue
+		}
+		if best == "" || ts.After(bestTS) {
+			best = f.Filed
+			bestTS = ts
+		}
+	}
+	return best
+}
+
+func pickLatestFactAcrossTaxonomies(facts secCompanyFacts, concept string) *normalizedFact {
+	best := (*normalizedFact)(nil)
+	bestTS := time.Time{}
+	for taxonomy, concepts := range facts.Facts {
+		if taxonomy != "us-gaap" && taxonomy != "dei" {
+			continue
+		}
+		container, ok := concepts[concept]
+		if !ok {
+			continue
+		}
+		for unit, entries := range container.Units {
+			for _, entry := range entries {
+				form := strings.TrimSpace(entry.Form)
+				if form != "" && !strings.HasPrefix(form, "10-Q") && !strings.HasPrefix(form, "10-K") {
+					continue
+				}
+				filedTS := parseDate(entry.Filed)
+				if filedTS.IsZero() {
+					continue
+				}
+				n := &normalizedFact{
+					Concept: concept,
+					Label:   container.Label,
+					Unit:    unit,
+					Form:    entry.Form,
+					End:     entry.End,
+					Filed:   entry.Filed,
+					Value:   toFloat(entry.Val),
+				}
+				if best == nil || filedTS.After(bestTS) {
+					best = n
+					bestTS = filedTS
+				}
+			}
+		}
+	}
+	return best
+}
+
+func (s *SECFinancialEngine) getPriceAsOfDateFromClickHouse(ctx context.Context, symbol, asOfDate string) (float64, bool, error) {
+	symbol = normalizeSymbol(symbol)
+	asOfTS, err := time.Parse("2006-01-02", strings.TrimSpace(asOfDate))
+	if err != nil || symbol == "" {
+		return 0, false, nil
+	}
+	cutoff := asOfTS.Add(24*time.Hour - time.Millisecond).UnixMilli()
+	candidates := symbolLookupCandidates(symbol)
+	for _, candidate := range candidates {
+		query := fmt.Sprintf(
+			"SELECT price FROM %s.%s WHERE symbol = {symbol:String} AND event_type = 't' AND event_time <= {cutoff:Int64} ORDER BY event_time DESC LIMIT 1 FORMAT JSONEachRow",
+			s.cfg.ClickHouseTicksDB,
+			s.cfg.ClickHouseTicksTable,
+		)
+		rows, qErr := s.clickhouseQueryJSONEachRow(ctx, query, map[string]string{
+			"symbol": candidate,
+			"cutoff": strconv.FormatInt(cutoff, 10),
+		})
+		if qErr != nil {
+			continue
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		price, ok := asFloat(rows[0]["price"])
+		if ok && price > 0 {
+			return price, true, nil
+		}
+	}
+	return 0, false, nil
 }
 
 func (s *SECFinancialEngine) clickhouseExec(ctx context.Context, query string, body []byte) error {
@@ -1392,9 +1850,25 @@ func (s *SECFinancialEngine) clickhouseExec(ctx context.Context, query string, b
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	var (
+		requestBody []byte
+		isGzipped   bool
+	)
+	if len(body) > 0 {
+		compressed, cErr := gzipCompress(body)
+		if cErr == nil {
+			requestBody = compressed
+			isGzipped = true
+		} else {
+			requestBody = body
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(requestBody))
 	if err != nil {
 		return err
+	}
+	if isGzipped {
+		req.Header.Set("Content-Encoding", "gzip")
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
@@ -1443,6 +1917,8 @@ func (s *SECFinancialEngine) clickhouseQueryJSONEachRow(ctx context.Context, que
 
 	rows := []map[string]any{}
 	scanner := bufio.NewScanner(resp.Body)
+	buf := make([]byte, 0, 1024*1024)
+	scanner.Buffer(buf, 10*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -1487,7 +1963,7 @@ func (s *SECFinancialEngine) getLatestTradePriceFromRedis(ctx context.Context, s
 	if s.redisClient == nil {
 		return 0, false, nil
 	}
-	symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	symbol = normalizeSymbol(symbol)
 	if symbol == "" {
 		return 0, false, nil
 	}
@@ -1496,34 +1972,36 @@ func (s *SECFinancialEngine) getLatestTradePriceFromRedis(ctx context.Context, s
 	if stream == "" {
 		return 0, false, nil
 	}
-	raw, err := s.redisClient.HGet(ctx, stream, symbol).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return 0, false, nil
+	for _, candidate := range symbolLookupCandidates(symbol) {
+		raw, err := s.redisClient.HGet(ctx, stream, candidate).Result()
+		if err != nil {
+			if errors.Is(err, redis.Nil) {
+				continue
+			}
+			return 0, false, err
 		}
-		return 0, false, err
-	}
-	if strings.TrimSpace(raw) == "" {
-		return 0, false, nil
-	}
-	// Fast path: if value is directly numeric (HSET market.price AAPL 191.22).
-	if direct, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && direct > 0 {
-		return direct, true, nil
-	}
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		// Fast path: if value is directly numeric (HSET market.price AAPL 191.22).
+		if direct, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && direct > 0 {
+			return direct, true, nil
+		}
 
-	payload := map[string]any{}
-	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		return 0, false, err
+		payload := map[string]any{}
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return 0, false, err
+		}
+		eventType := strings.TrimSpace(strings.ToLower(asString(payload["event_type"])))
+		if eventType != "" && eventType != "t" {
+			continue
+		}
+		price, ok := asFloat(payload["price"])
+		if ok && price > 0 {
+			return price, true, nil
+		}
 	}
-	eventType := strings.TrimSpace(strings.ToLower(asString(payload["event_type"])))
-	if eventType != "" && eventType != "t" {
-		return 0, false, nil
-	}
-	price, ok := asFloat(payload["price"])
-	if !ok || price <= 0 {
-		return 0, false, nil
-	}
-	return price, true, nil
+	return 0, false, nil
 }
 
 func (s *SECFinancialEngine) getCachedJSON(ctx context.Context, key string) (string, bool) {
@@ -1603,6 +2081,44 @@ func formatFloatParam(v float64) string {
 
 func rowsLen(rows []map[string]any) int {
 	return len(rows)
+}
+
+func uniqueSymbols(symbols []string) []string {
+	set := make(map[string]struct{}, len(symbols))
+	for _, symbol := range symbols {
+		normalized := normalizeSymbol(symbol)
+		if normalized == "" {
+			continue
+		}
+		set[normalized] = struct{}{}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for symbol := range set {
+		out = append(out, symbol)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeSymbol(symbol string) string {
+	s := strings.ToUpper(strings.TrimSpace(symbol))
+	s = strings.ReplaceAll(s, ".", "-")
+	return s
+}
+
+func symbolLookupCandidates(symbol string) []string {
+	normalized := normalizeSymbol(symbol)
+	candidates := []string{normalized}
+	if strings.Contains(normalized, "-") {
+		alt := strings.ReplaceAll(normalized, "-", ".")
+		if alt != normalized {
+			candidates = append(candidates, alt)
+		}
+	}
+	return candidates
 }
 
 func gzipCompress(data []byte) ([]byte, error) {

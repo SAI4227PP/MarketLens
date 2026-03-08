@@ -2,6 +2,8 @@ package routes
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"marketlens/data/engines/sec"
 	"net/http"
 	"os"
@@ -14,7 +16,18 @@ import (
 var (
 	secEngineOnce sync.Once
 	secEngineInst *secengine.SECFinancialEngine
+	secUniverseJob = &secUniverseLoaderRuntime{}
 )
+
+type secUniverseLoaderRuntime struct {
+	mu          sync.Mutex
+	running     bool
+	startedAt   time.Time
+	completedAt time.Time
+	lastError   string
+	summary     secengine.IngestSummary
+	cancel      context.CancelFunc
+}
 
 func getSECEngine() *secengine.SECFinancialEngine {
 	secEngineOnce.Do(func() {
@@ -33,6 +46,8 @@ func getSECEngine() *secengine.SECFinancialEngine {
 			ClickHouseEndpoint:  envOrDefault("SEC_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
 			ClickHouseDatabase:  envOrDefault("SEC_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
 			ClickHouseRestTable: envOrDefault("SEC_CLICKHOUSE_REST_TABLE", envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data")),
+			ClickHouseTicksDB:   envOrDefault("SEC_CLICKHOUSE_TICKS_DATABASE", envOrDefault("CLICKHOUSE_DATABASE", "market_stream")),
+			ClickHouseTicksTable: envOrDefault("SEC_CLICKHOUSE_TICKS_TABLE", envOrDefault("CLICKHOUSE_TICKS_TABLE", "ticks")),
 			TimeseriesTable:     envOrDefault("SEC_CLICKHOUSE_TIMESERIES_TABLE", "fundamentals_timeseries"),
 			FactorsTable:        envOrDefault("SEC_CLICKHOUSE_FACTORS_TABLE", "fundamental_factors"),
 		}
@@ -146,16 +161,53 @@ func SECFactorsScreenerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := secengine.FactorScreenFilter{
-		ROEGTE:       queryFloatPtr(r, "roe_gte"),
-		DebtRatioLTE: queryFloatPtr(r, "debt_ratio_lte"),
-		PEGTE:        queryFloatPtr(r, "pe_gte"),
-		PBLTE:        queryFloatPtr(r, "pb_lte"),
-		ROAGTE:       queryFloatPtr(r, "roa_gte"),
-		Limit:        intEnvWithFallback(r.URL.Query().Get("limit"), 100),
+		ROEGTE:          queryFloatPtr(r, "roe_gte"),
+		DebtToEquityLTE: firstFloatPtr(queryFloatPtr(r, "debt_to_equity_lte"), queryFloatPtr(r, "debt_ratio_lte")),
+		PEGTE:           queryFloatPtr(r, "pe_gte"),
+		PBLTE:           queryFloatPtr(r, "pb_lte"),
+		ROAGTE:          queryFloatPtr(r, "roa_gte"),
+		Limit:           intEnvWithFallback(r.URL.Query().Get("limit"), 100),
 	}
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
 		return e.ScreenFactors(ctx, filter)
 	})
+}
+
+func SECUniverseLoadStartHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodPost) {
+		return
+	}
+	workers := intEnvWithFallback(r.URL.Query().Get("workers"), 20)
+	limit := 0
+	if strings.TrimSpace(r.URL.Query().Get("limit")) != "" {
+		limit = intEnvWithFallback(r.URL.Query().Get("limit"), 0)
+	}
+	engine := getSECEngine()
+	ingestor := secengine.NewDailyFundamentalIngestor(engine)
+	if err := secUniverseJob.start(ingestor, workers, limit); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":  "started",
+		"workers": workers,
+		"limit":   limit,
+	})
+}
+
+func SECUniverseLoadStopHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodPost) {
+		return
+	}
+	secUniverseJob.stop()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "stopped"})
+}
+
+func SECUniverseLoadStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	writeJSON(w, http.StatusOK, secUniverseJob.status())
 }
 
 func intEnvWithFallback(raw string, fallback int) int {
@@ -179,4 +231,70 @@ func queryFloatPtr(r *http.Request, key string) *float64 {
 		return nil
 	}
 	return &v
+}
+
+func firstFloatPtr(values ...*float64) *float64 {
+	for _, v := range values {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func (j *secUniverseLoaderRuntime) start(ingestor *secengine.DailyFundamentalIngestor, workers, limit int) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.running {
+		return fmt.Errorf("sec universe loader is already running")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	j.running = true
+	j.startedAt = time.Now().UTC()
+	j.completedAt = time.Time{}
+	j.lastError = ""
+	j.summary = secengine.IngestSummary{}
+	j.cancel = cancel
+
+	go func() {
+		summary, err := ingestor.Run(ctx, workers, limit)
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			j.lastError = err.Error()
+		}
+		j.summary = summary
+		j.completedAt = time.Now().UTC()
+		j.running = false
+		j.cancel = nil
+	}()
+	return nil
+}
+
+func (j *secUniverseLoaderRuntime) stop() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.cancel != nil {
+		j.cancel()
+	}
+	j.running = false
+	j.cancel = nil
+}
+
+func (j *secUniverseLoaderRuntime) status() map[string]any {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	uptime := int64(0)
+	if j.running {
+		uptime = int64(time.Since(j.startedAt).Seconds())
+	}
+	return map[string]any{
+		"running":        j.running,
+		"started_at":     j.startedAt,
+		"completed_at":   j.completedAt,
+		"uptime_seconds": uptime,
+		"last_error":     j.lastError,
+		"summary":        j.summary,
+	}
 }

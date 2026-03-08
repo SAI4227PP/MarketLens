@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -80,13 +81,20 @@ ORDER BY (symbol, concept, end_date)`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamental_factors (
 symbol String,
 as_of_date Date,
+revenue Float64,
+net_income Float64,
+assets Float64,
+liabilities Float64,
+equity Float64,
+eps Float64,
+book_value_per_share Float64,
 price Float64,
 market_cap Float64,
 pe Float64,
 pb Float64,
 roe Float64,
 roa Float64,
-debt_ratio Float64,
+debt_to_equity Float64,
 revenue_growth Float64,
 eps_growth Float64,
 profit_margin Float64,
@@ -95,6 +103,14 @@ ingested_at DateTime
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(as_of_date)
 ORDER BY (symbol, as_of_date)`, c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS assets Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS liabilities Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS equity Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS eps Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS book_value_per_share Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS debt_to_equity Float64", c.database),
 	}
 	for _, q := range queries {
 		if err := c.exec(ctx, q, nil); err != nil {
@@ -162,9 +178,25 @@ ORDER BY (symbol, event_time, sequence)`, c.database, table)
 
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {
 	u := c.endpoint
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	var (
+		requestBody []byte
+		isGzipped   bool
+	)
+	if len(body) > 0 {
+		compressed, cErr := gzipCompressBytes(body)
+		if cErr == nil {
+			requestBody = compressed
+			isGzipped = true
+		} else {
+			requestBody = body
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(requestBody))
 	if err != nil {
 		return err
+	}
+	if isGzipped {
+		req.Header.Set("Content-Encoding", "gzip")
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
@@ -182,3 +214,16 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 }
 
 func (c *ClickHouseRecordStore) Close() error { return nil }
+
+func gzipCompressBytes(data []byte) ([]byte, error) {
+	var b bytes.Buffer
+	zw := gzip.NewWriter(&b)
+	if _, err := zw.Write(data); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}

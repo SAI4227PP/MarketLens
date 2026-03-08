@@ -60,6 +60,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/sec/basic-financials", SECBasicFinancialsHandler)
 	mux.HandleFunc("/v1/sec/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
 	mux.HandleFunc("/v1/sec/stocks/screener", SECFactorsScreenerHandler)
+	mux.HandleFunc("/v1/sec/universe/load/start", SECUniverseLoadStartHandler)
+	mux.HandleFunc("/v1/sec/universe/load/stop", SECUniverseLoadStopHandler)
+	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {
