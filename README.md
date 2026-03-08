@@ -27,6 +27,12 @@ Implementation and release standards are defined in:
 
 This guide is mandatory for feature development, validation, and production rollout.
 
+Engine-specific implementation references:
+- [Screener Engine Guide](c:\MarketLens\doc\screener-engine-professional-guide.md)
+- [FRED Engine Guide](c:\MarketLens\doc\fred-engine-professional-guide.md)
+- [Search Engine Guide](c:\MarketLens\doc\search-engine-professional-guide.md)
+- [Time Series Engine Guide](c:\MarketLens\doc\timeseries-engine-professional-guide.md)
+
 ## Quant Workflow (Required)
 1. Define hypothesis, scope, horizon, and acceptance criteria.
 2. Specify data contracts and failure modes.
@@ -78,3 +84,36 @@ Commands:
   - rolling VPIN-like imbalance metric
 - Python sentiment engine:
   - lexicon-based headline sentiment scoring and aggregation
+
+## Active API Endpoints (Go)
+- Health:
+  - `/health`
+- Search and analytics:
+  - `/v1/search`
+  - `/v1/timeseries` (supports `metric=`, multi-metric `metrics=roe,pe,market_cap`, and `forward_fill=true`)
+  - `/v1/screener`
+  - `/v1/screener/cross-asset`
+- Macro (FRED):
+  - `/v1/fred/economic`
+  - `/v1/macro/indicators`
+  - `/v1/macro/signals`
+  - `/v1/macro/regime`
+  - `/v1/macro/hmm-regime`
+  - `/v1/macro/crash-probability`
+- Earnings (Nasdaq):
+  - `/v1/nasdaq/calendar-earnings`
+  - `/v1/nasdaq/stock-earnings`
+  - `/v1/nasdaq/earnings-estimate`
+
+## ClickHouse Baseline
+Production storage currently includes:
+- Fundamentals and factors:
+  - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
+  - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
+  - `daily_prices`, `factor_snapshot`, `asset_factors_daily`
+- Earnings:
+  - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
+- Macro:
+  - `macro_data`, `macro_features_daily`, `macro_signals_daily`
+- Search:
+  - `symbol_master`

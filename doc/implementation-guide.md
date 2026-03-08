@@ -225,4 +225,57 @@ Release Plan:
 ```
 
 ## 16. Change Log
+- 2026-03-08: Added concrete implementation baseline for search, screener, macro, and timeseries APIs.
 - 2026-03-08: Replaced baseline template with professional quant engineering standard.
+
+## 17. Current Implementation Baseline (Go + ClickHouse)
+This section tracks production-relevant components currently implemented in this repository.
+
+### 17.1 API Surfaces
+- Search:
+  - `GET /v1/search`
+- Time series analytics:
+  - `GET /v1/timeseries`
+- Quant screener:
+  - `GET /v1/screener`
+  - `GET /v1/screener/cross-asset`
+- Macro (FRED):
+  - `GET /v1/fred/economic`
+  - `GET /v1/macro/indicators`
+  - `GET /v1/macro/signals`
+  - `GET /v1/macro/regime`
+  - `GET /v1/macro/hmm-regime`
+  - `GET /v1/macro/crash-probability`
+
+### 17.2 ClickHouse Data Model
+- Core factors:
+  - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
+  - aggregate tables: `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
+  - derived tables/views: `daily_prices`, `factor_snapshot`, `asset_factors_daily`
+- Earnings:
+  - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
+- Macro:
+  - `macro_data`, `macro_features_daily`, `macro_signals_daily`
+- Search:
+  - `symbol_master`
+
+### 17.3 Query/Engine Standards in Current Implementation
+- Search engine:
+  - parameterized ClickHouse queries with symbol/name matching and rank ordering
+  - text indexes (`tokenbf_v1`) on `symbol_master` fields
+- Screener engine:
+  - allowlisted sort fields and macro-regime validation
+  - parameterized filters with pagination and score modes
+  - pre-joined `factor_snapshot` to avoid heavy runtime joins
+- Time series engine:
+  - allowlisted metrics only
+  - interval-aware routing:
+  - `price` from `daily_prices` (`1d/1w/1mo`) or factor aggregates (`1m/5m/1h`)
+  - non-price metrics from `factor_timeseries`
+  - `PREWHERE` symbol filtering for reduced I/O
+
+### 17.4 Implementation Docs
+- Screener: `doc/screener-engine-professional-guide.md`
+- FRED: `doc/fred-engine-professional-guide.md`
+- Search: `doc/search-engine-professional-guide.md`
+- Time series: `doc/timeseries-engine-professional-guide.md`

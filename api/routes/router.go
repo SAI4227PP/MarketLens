@@ -86,6 +86,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 
 	// Asset symbol search endpoint.
 	mux.HandleFunc("/v1/search", SearchHandler)
+
+	// Time-series analytics endpoint.
+	mux.HandleFunc("/v1/timeseries", TimeSeriesHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {
