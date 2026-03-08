@@ -1,7 +1,13 @@
 alpaca:
-  endpoint: "wss://stream.data.alpaca.markets/v2/sip"
+  endpoint: "wss://stream.data.alpaca.markets/v2/iex"
+  rest_endpoint: "https://data.alpaca.markets"
+  trading_endpoint: "https://api.alpaca.markets"
   key_env: "ALPACA_API_KEY"
   secret_env: "ALPACA_API_SECRET"
+  clickhouse_endpoint: "http://localhost:8123"
+  clickhouse_database: "market_stream"
+  clickhouse_ticks_table: "ticks"
+  max_symbols: 50
   symbol_mode: "all"
   symbols: []
   universe_filters:

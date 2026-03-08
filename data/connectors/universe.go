@@ -9,6 +9,8 @@ type UniverseFilters struct {
 type UniverseConfig struct {
 	SymbolMode      string          `yaml:"symbol_mode"`
 	Symbols         []string        `yaml:"symbols"`
+	IncludeSymbols  []string        `yaml:"include_symbols"`
+	MaxSymbols      int             `yaml:"max_symbols"`
 	UniverseFilters UniverseFilters `yaml:"universe_filters"`
 }
 
@@ -16,6 +18,9 @@ func ResolveUniverse(cfg UniverseConfig, providerUniverse []string) []string {
 	mode := strings.ToLower(strings.TrimSpace(cfg.SymbolMode))
 
 	base := cfg.Symbols
+	if len(base) == 0 && len(cfg.IncludeSymbols) > 0 {
+		base = cfg.IncludeSymbols
+	}
 	if mode == "all" || len(base) == 0 {
 		base = providerUniverse
 	}
@@ -45,8 +50,26 @@ func ResolveUniverse(cfg UniverseConfig, providerUniverse []string) []string {
 		out = append(out, key)
 	}
 
+	if cfg.MaxSymbols > 0 && len(out) > cfg.MaxSymbols {
+		out = out[:cfg.MaxSymbols]
+	}
+
 	if len(out) == 0 {
-		return []string{"SPY"}
+		// Respect exclusions even for fallback path.
+		for _, s := range providerUniverse {
+			key := strings.ToUpper(strings.TrimSpace(s))
+			if key == "" {
+				continue
+			}
+			if _, found := excluded[key]; found {
+				continue
+			}
+			return []string{key}
+		}
+		if _, found := excluded["SPY"]; !found {
+			return []string{"SPY"}
+		}
+		return []string{}
 	}
 	return out
 }
@@ -71,4 +94,3 @@ func defaultFinnhubUniverse() []string {
 		"SPY", "QQQ", "IWM", "DIA", "VTI", "XLK", "XLF", "XLE", "TLT", "HYG",
 	}
 }
-

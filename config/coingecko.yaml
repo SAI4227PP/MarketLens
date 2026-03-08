@@ -1,0 +1,18 @@
+coingecko:
+  rest_endpoint: "https://api.coingecko.com/api/v3"
+  api_key_env: "COINGECKO_API_KEY"
+  redis_addr: "localhost:6379"
+  redis_ttl_seconds: 21600
+  postgres_dsn: "postgres://marketlens:marketlens@localhost:5432/coingecko_market?sslmode=disable"
+  clickhouse_endpoint: "http://localhost:8123"
+  clickhouse_database: "coingecko_market"
+  clickhouse_rest_table: "rest_data"
+  status_updates_defaults:
+    per_page: 50
+    page: 1
+  market_defaults:
+    vs_currency: "usd"
+    order: "market_cap_desc"
+    per_page: 50
+    page: 1
+    sparkline: false

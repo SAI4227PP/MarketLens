@@ -1,0 +1,9 @@
+tunnel: 8ba7f2be-c1b9-4764-9ba2-0e450f3c0ab9
+credentials-file: /etc/cloudflared/tunnel.json
+
+ingress:
+  - hostname: backend.trackeatfit.me
+    service: http://nginx:80
+  - hostname: app.trackeatfit.me
+    service: http://nginx:80
+  - service: http_status:404

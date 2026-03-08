@@ -1,16 +1,230 @@
 package streaming
 
-import "marketlens/data/connectors"
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"marketlens/data/connectors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/linkedin/goavro/v2"
+	"github.com/segmentio/kafka-go"
+)
 
 type KafkaStream struct {
-	Topic string
-	Buf   []connectors.MarketEvent
+	TopicPrefix string
+	brokers     []string
+	writers     map[string]*kafka.Writer
+	codecs      map[string]*goavro.Codec
+	schemaIDs   map[string]int
+	mu          sync.Mutex
 }
 
-func NewKafkaStream(topic string) *KafkaStream {
-	return &KafkaStream{Topic: topic, Buf: make([]connectors.MarketEvent, 0, 1024)}
+func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
+	if topicPrefix == "" {
+		topicPrefix = "market"
+	}
+	return &KafkaStream{
+		TopicPrefix: topicPrefix,
+		brokers:     brokers,
+		writers:     make(map[string]*kafka.Writer),
+		codecs:      make(map[string]*goavro.Codec),
+		schemaIDs: map[string]int{
+			"trades": 1001,
+			"quotes": 1002,
+			"bars":   1003,
+			"meta":   1004,
+		},
+	}
 }
 
-func (k *KafkaStream) Publish(evt connectors.MarketEvent) {
-	k.Buf = append(k.Buf, evt)
+func (k *KafkaStream) Publish(ctx context.Context, evt connectors.MarketEvent) error {
+	channel := eventTypeTopic(evt.EventType)
+	payload, err := k.encodeAvroConfluent(channel, evt)
+	if err != nil {
+		return err
+	}
+
+	topic := k.resolveTopic(evt, channel)
+	writer := k.writerForTopic(topic)
+
+	msg := kafka.Message{
+		Key:   []byte(evt.Symbol),
+		Value: payload,
+		Time:  time.Now().UTC(),
+	}
+	return writer.WriteMessages(ctx, msg)
+}
+
+func (k *KafkaStream) Close() error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	var errs []string
+	for topic, writer := range k.writers {
+		if err := writer.Close(); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", topic, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("kafka close errors: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (k *KafkaStream) resolveTopic(evt connectors.MarketEvent, channel string) string {
+	source := strings.ToLower(strings.TrimSpace(evt.Source))
+	if source == "" {
+		source = "unknown"
+	}
+	return fmt.Sprintf("%s.%s.%s", k.TopicPrefix, source, channel)
+}
+
+// CanonicalTopicsForSource returns the standard four topics for a market data source.
+// Example:
+// - finnhub -> market.finnhub.trades, market.finnhub.quotes, market.finnhub.bars, market.finnhub.meta
+// - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.bars,  market.alpaca.meta
+func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	return []string{
+		fmt.Sprintf("%s.%s.trades", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.quotes", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.bars", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.meta", k.TopicPrefix, src),
+	}
+}
+
+func (k *KafkaStream) writerForTopic(topic string) *kafka.Writer {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if writer, ok := k.writers[topic]; ok {
+		return writer
+	}
+
+	writer := &kafka.Writer{
+		Addr:                   kafka.TCP(k.brokers...),
+		Topic:                  topic,
+		Balancer:               &kafka.Hash{},
+		RequiredAcks:           kafka.RequireAll,
+		BatchSize:              1000,
+		BatchTimeout:           10 * time.Millisecond,
+		CompressionCodec:       kafka.Snappy,
+		AllowAutoTopicCreation: true,
+	}
+	k.writers[topic] = writer
+	return writer
+}
+
+func eventTypeTopic(eventType string) string {
+	// Topic mapping:
+	// - market.<source>.trades: t, c, x
+	// - market.<source>.quotes: q, l
+	// - market.<source>.bars:   b, u, d
+	// - market.<source>.meta:   s and unknown fallback
+	switch eventType {
+	case "t":
+		return "trades"
+	case "x":
+		return "trades" // cancel-errors merged into trades
+	case "c":
+		return "trades" // corrections merged into trades
+	case "q":
+		return "quotes"
+	case "l":
+		return "quotes" // LULD merged into quotes
+	case "b":
+		return "bars"
+	case "u":
+		return "bars" // updated-bars merged into bars
+	case "d":
+		return "bars" // daily-bars merged into bars
+	case "s":
+		return "meta" // statuses/halts/notices
+	default:
+		return "meta"
+	}
+}
+
+func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketEvent) ([]byte, error) {
+	codec, err := k.codecForChannel(channel)
+	if err != nil {
+		return nil, err
+	}
+	schemaID, ok := k.schemaIDs[channel]
+	if !ok {
+		schemaID = k.schemaIDs["meta"]
+	}
+
+	record := map[string]any{
+		"symbol":       evt.Symbol,
+		"source":       evt.Source,
+		"event_type":   evt.EventType,
+		"event_time":   evt.EventTime,
+		"ingest_time":  evt.IngestTime,
+		"sequence":     evt.Sequence,
+		"price":        evt.Price,
+		"size":         evt.Size,
+		"bid":          evt.Bid,
+		"ask":          evt.Ask,
+		"quality":      evt.Quality,
+		"schema_ver":   int32(1),
+	}
+
+	binaryPayload, err := codec.BinaryFromNative(nil, record)
+	if err != nil {
+		return nil, err
+	}
+
+	// Confluent wire format: magic-byte(0) + schema-id(4-bytes BE) + avro payload.
+	wire := make([]byte, 1+4+len(binaryPayload))
+	wire[0] = 0
+	binary.BigEndian.PutUint32(wire[1:5], uint32(schemaID))
+	copy(wire[5:], binaryPayload)
+	return wire, nil
+}
+
+func (k *KafkaStream) codecForChannel(channel string) (*goavro.Codec, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if codec, ok := k.codecs[channel]; ok {
+		return codec, nil
+	}
+
+	schema := schemaForChannel(channel)
+	codec, err := goavro.NewCodec(schema)
+	if err != nil {
+		return nil, fmt.Errorf("avro codec init failed channel=%s: %w", channel, err)
+	}
+	k.codecs[channel] = codec
+	return codec, nil
+}
+
+func schemaForChannel(channel string) string {
+	_ = channel
+	return `{
+	  "type":"record",
+	  "name":"MarketEventV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"symbol","type":"string"},
+	    {"name":"source","type":"string"},
+	    {"name":"event_type","type":"string"},
+	    {"name":"event_time","type":"long"},
+	    {"name":"ingest_time","type":"long"},
+	    {"name":"sequence","type":"long"},
+	    {"name":"price","type":"double"},
+	    {"name":"size","type":"double"},
+	    {"name":"bid","type":"double"},
+	    {"name":"ask","type":"double"},
+	    {"name":"quality","type":"string"},
+	    {"name":"schema_ver","type":"int"}
+	  ]
+	}`
 }

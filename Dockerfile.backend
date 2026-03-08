@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1.7
+
+FROM golang:1.22-alpine AS go-builder
+
+WORKDIR /src
+
+RUN apk add --no-cache ca-certificates tzdata
+
+COPY go.mod ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod download
+
+COPY api ./api
+COPY data ./data
+COPY monitoring ./monitoring
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w -buildid=" -o /out/marketlens-api ./api
+
+FROM rust:1.78-alpine AS rust-builder
+
+WORKDIR /src
+RUN apk add --no-cache musl-dev pkgconfig
+
+COPY Cargo.toml ./
+COPY main.rs ./
+COPY analysis ./analysis
+COPY data/storage ./data/storage
+COPY features/momentum ./features/momentum
+COPY features/volatility ./features/volatility
+COPY monitoring/latency_monitor.rs ./monitoring/latency_monitor.rs
+COPY services ./services
+COPY utils ./utils
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --bin marketlens
+
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates tzdata \
+    && adduser -D -H -u 10001 appuser
+
+WORKDIR /app
+COPY --from=go-builder /out/marketlens-api /app/marketlens-api
+COPY --from=rust-builder /src/target/release/marketlens /app/marketlens-rs
+
+EXPOSE 8080
+USER appuser
+
+ENTRYPOINT ["/app/marketlens-api"]

@@ -1,0 +1,26 @@
+.git
+.gitignore
+
+# Build and cache artifacts
+bin/
+dist/
+target/
+tmp/
+*.log
+
+# Python/Node local artifacts
+__pycache__/
+.pytest_cache/
+node_modules/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Docs and local ops files not needed for backend image
+doc/
+research/
+cloudflared/
+docker-compose.yml
+nginx.conf

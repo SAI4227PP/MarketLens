@@ -5,23 +5,36 @@ use crate::momentum_engine::{MomentumEngine, MomentumSignal};
 use crate::regime_detection::{detect_regime, MarketRegime};
 use crate::volatility_engine::{RollingVolatility, VolatilitySignal};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TickInput {
-    pub symbol: &'static str,
+    pub symbol: String,
     pub price: f64,
     pub volume: f64,
     pub benchmark_return: f64,
     pub book: OrderBookSnapshot,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+pub struct StreamEvent {
+    pub symbol: String,
+    pub price: f64,
+    pub volume: f64,
+    pub bid: f64,
+    pub ask: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct AnalysisSnapshot {
-    pub symbol: &'static str,
+    pub symbol: String,
     pub volatility: Option<VolatilitySignal>,
     pub momentum: Option<MomentumSignal>,
     pub liquidity: Option<LiquiditySignal>,
     pub correlation: Option<f64>,
     pub regime: MarketRegime,
+}
+
+pub trait StreamConsumer {
+    fn next_event(&mut self) -> Option<StreamEvent>;
 }
 
 pub struct AnalysisService {
@@ -80,5 +93,38 @@ impl AnalysisService {
             correlation: corr,
             regime,
         }
+    }
+
+    pub fn consume_next_from_stream<C: StreamConsumer>(
+        &mut self,
+        consumer: &mut C,
+        benchmark_return: f64,
+    ) -> Option<AnalysisSnapshot> {
+        let event = consumer.next_event()?;
+
+        let book = if event.bid > 0.0 && event.ask > event.bid {
+            OrderBookSnapshot {
+                best_bid: event.bid,
+                best_ask: event.ask,
+                bid_size: event.volume / 2.0,
+                ask_size: event.volume / 2.0,
+            }
+        } else {
+            // Trade-only event fallback for analysis paths expecting market structure.
+            OrderBookSnapshot {
+                best_bid: event.price * 0.9999,
+                best_ask: event.price * 1.0001,
+                bid_size: event.volume / 2.0,
+                ask_size: event.volume / 2.0,
+            }
+        };
+
+        Some(self.on_tick(TickInput {
+            symbol: event.symbol,
+            price: event.price,
+            volume: event.volume,
+            benchmark_return,
+            book,
+        }))
     }
 }

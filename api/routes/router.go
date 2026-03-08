@@ -1,0 +1,61 @@
+package routes
+
+import "net/http"
+
+func NewMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	RegisterRoutes(mux)
+	return mux
+}
+
+func RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/health", HealthHandler)
+
+	// Separate websocket ingestion controls.
+	mux.HandleFunc("/v1/ws/alpaca/start", AlpacaStartHandler)
+	mux.HandleFunc("/v1/ws/alpaca/stop", AlpacaStopHandler)
+	mux.HandleFunc("/v1/ws/alpaca/status", AlpacaStatusHandler)
+	mux.HandleFunc("/v1/ws/finnhub/start", FinnhubStartHandler)
+	mux.HandleFunc("/v1/ws/finnhub/stop", FinnhubStopHandler)
+	mux.HandleFunc("/v1/ws/finnhub/status", FinnhubStatusHandler)
+
+	// Finnhub REST data endpoints.
+	mux.HandleFunc("/v1/finnhub/quote", FinnhubQuoteHandler)
+	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)
+	mux.HandleFunc("/v1/finnhub/metric", FinnhubMetricHandler)
+	mux.HandleFunc("/v1/finnhub/company-profile", FinnhubCompanyProfileHandler)
+	mux.HandleFunc("/v1/finnhub/basic-financials", FinnhubBasicFinancialsHandler)
+	mux.HandleFunc("/v1/finnhub/calendar-earnings", FinnhubCalendarEarningsHandler)
+	mux.HandleFunc("/v1/finnhub/stock-earnings", FinnhubStockEarningsHandler)
+	mux.HandleFunc("/v1/finnhub/earnings-estimate", FinnhubEarningsEstimateHandler)
+	mux.HandleFunc("/v1/finnhub/recommendation", FinnhubRecommendationHandler)
+	mux.HandleFunc("/v1/finnhub/price-target", FinnhubPriceTargetHandler)
+	mux.HandleFunc("/v1/finnhub/news", FinnhubNewsHandler)
+	mux.HandleFunc("/v1/finnhub/company-news", FinnhubCompanyNewsHandler)
+	mux.HandleFunc("/v1/finnhub/news-sentiment", FinnhubNewsSentimentHandler)
+	mux.HandleFunc("/v1/finnhub/insider-transactions", FinnhubInsiderTransactionsHandler)
+	mux.HandleFunc("/v1/finnhub/insider-sentiment", FinnhubInsiderSentimentHandler)
+	mux.HandleFunc("/v1/finnhub/economic", FinnhubEconomicHandler)
+
+	// Alpaca REST data endpoints.
+	mux.HandleFunc("/v1/alpaca/historical-bars", AlpacaHistoricalBarsHandler)
+	mux.HandleFunc("/v1/alpaca/snapshots", AlpacaSnapshotsHandler)
+	mux.HandleFunc("/v1/alpaca/assets", AlpacaAssetsHandler)
+
+	// CoinGecko crypto REST data endpoints.
+	mux.HandleFunc("/v1/coingecko/coins-markets", CoinGeckoCoinsMarketsHandler)
+	mux.HandleFunc("/v1/coingecko/coin-details", CoinGeckoCoinDetailsHandler)
+	mux.HandleFunc("/v1/coingecko/market-chart", CoinGeckoMarketChartHandler)
+	mux.HandleFunc("/v1/coingecko/exchanges", CoinGeckoExchangesHandler)
+	mux.HandleFunc("/v1/coingecko/tickers", CoinGeckoTickersHandler)
+	mux.HandleFunc("/v1/coingecko/global", CoinGeckoGlobalHandler)
+	mux.HandleFunc("/v1/coingecko/categories", CoinGeckoCategoriesHandler)
+	mux.HandleFunc("/v1/coingecko/trending", CoinGeckoTrendingHandler)
+	mux.HandleFunc("/v1/coingecko/history", CoinGeckoHistoryHandler)
+	mux.HandleFunc("/v1/coingecko/status-updates", CoinGeckoStatusUpdatesHandler)
+}
+
+func HealthHandler(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok"))
+}

@@ -31,7 +31,7 @@ fn main() {
     let mut svc = AnalysisService::new(32);
 
     let tick = TickInput {
-        symbol: "AAPL",
+        symbol: "AAPL".to_string(),
         price: 188.42,
         volume: 12_500.0,
         benchmark_return: 0.0006,

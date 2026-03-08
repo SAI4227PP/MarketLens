@@ -1,6 +1,7 @@
 providers:
   primary: "alpaca"
   secondary: "finnhub"
+  crypto: "coingecko"
   universe:
     symbol_mode: "all"
     include_symbols: []
@@ -17,3 +18,24 @@ features:
   volatility_window: 64
   momentum_window: 32
   correlation_window: 64
+
+streaming:
+  kafka:
+    brokers_env: "KAFKA_BROKERS"
+    topic_prefix: "market"
+  clickhouse:
+    endpoint: "http://localhost:8123"
+    database: "market_stream"
+    ticks_table: "ticks"
+
+storage:
+  redis:
+    addr: "localhost:6379"
+    ttl_seconds: 21600
+  postgres:
+    finnhub_dsn: "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
+    coingecko_dsn: "postgres://marketlens:marketlens@localhost:5432/coingecko_market?sslmode=disable"
+  clickhouse:
+    finnhub_database: "finnhub_market"
+    coingecko_database: "coingecko_market"
+    rest_table: "rest_data"
