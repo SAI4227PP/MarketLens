@@ -79,6 +79,10 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/macro/regime", MacroRegimeHandler)
 	mux.HandleFunc("/v1/macro/hmm-regime", MacroHMMRegimeHandler)
 	mux.HandleFunc("/v1/macro/crash-probability", MacroCrashProbabilityHandler)
+
+	// Quant screener endpoints.
+	mux.HandleFunc("/v1/screener", ScreenerHandler)
+	mux.HandleFunc("/v1/screener/cross-asset", CrossAssetScreenerHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

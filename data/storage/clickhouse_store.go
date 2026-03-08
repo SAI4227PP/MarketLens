@@ -83,6 +83,9 @@ eps Float64 CODEC(ZSTD(3)),
 book_value_per_share Float64 CODEC(ZSTD(3)),
 price Float64 CODEC(ZSTD(3)),
 market_cap Float64 CODEC(ZSTD(3)),
+sector LowCardinality(String),
+industry LowCardinality(String),
+country LowCardinality(String),
 pe Float64 CODEC(ZSTD(3)),
 pb Float64 CODEC(ZSTD(3)),
 roe Float64 CODEC(ZSTD(3)),
@@ -318,6 +321,26 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(date)
 ORDER BY (date, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_snapshot (
+symbol String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+price Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+sector LowCardinality(String),
+industry LowCardinality(String),
+country LowCardinality(String),
+debt_to_equity Float64 CODEC(ZSTD(3)),
+profit_margin Float64 CODEC(ZSTD(3)),
+revenue_growth Float64 CODEC(ZSTD(3)),
+earnings_momentum Nullable(Float64) CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (date, symbol)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1m
 TO %s.factor_agg_1m AS
 SELECT
@@ -499,6 +522,32 @@ LEFT JOIN (
 	GROUP BY symbol
 ) ea ON ff.symbol = ea.symbol
 LEFT JOIN %s.macro_features_daily mf ON ff.as_of_date = mf.date`, c.database, c.database, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_snapshot
+TO %s.factor_snapshot AS
+SELECT
+	ff.symbol AS symbol,
+	ff.as_of_date AS date,
+	ff.pe AS pe,
+	ff.pb AS pb,
+	ff.roe AS roe,
+	ff.price AS price,
+	ff.market_cap AS market_cap,
+	ff.sector AS sector,
+	ff.industry AS industry,
+	ff.country AS country,
+	ff.debt_to_equity AS debt_to_equity,
+	ff.profit_margin AS profit_margin,
+	ff.revenue_growth AS revenue_growth,
+	ea.earnings_momentum AS earnings_momentum,
+	now() AS ingested_at
+FROM %s.fundamental_factors ff
+LEFT JOIN (
+	SELECT
+		symbol,
+		argMax(earnings_momentum, ingested_at) AS earnings_momentum
+	FROM %s.earnings_analytics
+	GROUP BY symbol
+) ea ON ff.symbol = ea.symbol`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
@@ -508,6 +557,12 @@ LEFT JOIN %s.macro_features_daily mf ON ff.as_of_date = mf.date`, c.database, c.
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS eps Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS book_value_per_share Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS debt_to_equity Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS sector LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS industry LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS country LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_snapshot ADD COLUMN IF NOT EXISTS sector LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_snapshot ADD COLUMN IF NOT EXISTS industry LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_snapshot ADD COLUMN IF NOT EXISTS country LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_timeseries ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS time_classification LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS market_cap_value Nullable(Float64)", c.database),
@@ -531,12 +586,48 @@ ADD PROJECTION IF NOT EXISTS factor_screen
 SELECT symbol, as_of_date, roe, pb, pe, debt_to_equity
 ORDER BY (roe, pb, pe)
 )`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
+ADD INDEX IF NOT EXISTS idx_pe pe TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
+ADD INDEX IF NOT EXISTS idx_roe roe TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
+ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
+ADD INDEX IF NOT EXISTS idx_market_cap market_cap TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
+ADD PROJECTION IF NOT EXISTS screener_projection
+(
+SELECT symbol, as_of_date, pe, pb, roe, market_cap
+ORDER BY (roe DESC, pe ASC, market_cap DESC)
+)`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.asset_factors_daily
 ADD PROJECTION IF NOT EXISTS asset_screen
 (
 SELECT symbol, date, roe, pe, pb, macro_regime
 ORDER BY (macro_regime, roe, pe, pb)
 )`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.asset_factors_daily
+ADD PROJECTION IF NOT EXISTS screener_projection
+(
+SELECT symbol, date, pe, pb, roe, market_cap, earnings_momentum, macro_regime
+ORDER BY (roe DESC, pe ASC, market_cap DESC)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
+ADD PROJECTION IF NOT EXISTS screener_projection
+(
+SELECT symbol, date, pe, pb, roe, market_cap, earnings_momentum, sector, industry, country
+ORDER BY (roe DESC, pe ASC, market_cap DESC)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
+ADD INDEX IF NOT EXISTS idx_pe pe TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
+ADD INDEX IF NOT EXISTS idx_roe roe TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
+ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
+ADD INDEX IF NOT EXISTS idx_market_cap market_cap TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
+ADD INDEX IF NOT EXISTS idx_momentum earnings_momentum TYPE minmax GRANULARITY 4`, c.database),
 	}
 	for _, q := range optional {
 		_ = c.exec(ctx, q, nil)

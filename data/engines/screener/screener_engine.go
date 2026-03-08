@@ -1,0 +1,362 @@
+package screenerengine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type ScreenerEngineConfig struct {
+	ClickHouseEndpoint string
+	ClickHouseDatabase string
+	RequestTimeout     time.Duration
+}
+
+type ScreenerFilter struct {
+	PELT        *float64
+	ROEGT       *float64
+	PBLT        *float64
+	MarketCapGT *float64
+	Sector      string
+	Industry    string
+	Country     string
+	DebtToEquityLT   *float64
+	ProfitMarginGT   *float64
+	RevenueGrowthGT  *float64
+	EarningsMomentumGT *float64
+	Strategy    string
+	SortBy      string
+	SortOrder   string
+	Limit       int
+	Offset      int
+}
+
+type CrossAssetFilter struct {
+	ScreenerFilter
+	MacroRegime        string
+	EarningsMomentumGT *float64
+	Date               string
+}
+
+type ScreenerEngine struct {
+	cfg    ScreenerEngineConfig
+	client *http.Client
+}
+
+func NewScreenerEngineWithConfig(cfg ScreenerEngineConfig) *ScreenerEngine {
+	if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
+		cfg.ClickHouseEndpoint = "http://localhost:8123"
+	}
+	if strings.TrimSpace(cfg.ClickHouseDatabase) == "" {
+		cfg.ClickHouseDatabase = "finnhub_market"
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = 10 * time.Second
+	}
+	return &ScreenerEngine{
+		cfg:    cfg,
+		client: &http.Client{Timeout: cfg.RequestTimeout},
+	}
+}
+
+func (s *ScreenerEngine) ScreenFundamentals(ctx context.Context, f ScreenerFilter) (map[string]any, error) {
+	if f.Limit <= 0 {
+		f.Limit = 50
+	}
+	if f.Limit > 1000 {
+		f.Limit = 1000
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	conditions := make([]string, 0, 15)
+	params := map[string]string{
+		"limit":  strconv.Itoa(f.Limit),
+		"offset": strconv.Itoa(f.Offset),
+	}
+	if f.PELT != nil {
+		conditions = append(conditions, "fs.pe < {pe_lt:Float64}")
+		params["pe_lt"] = floatString(*f.PELT)
+	}
+	if f.ROEGT != nil {
+		conditions = append(conditions, "fs.roe > {roe_gt:Float64}")
+		params["roe_gt"] = floatString(*f.ROEGT)
+	}
+	if f.PBLT != nil {
+		conditions = append(conditions, "fs.pb < {pb_lt:Float64}")
+		params["pb_lt"] = floatString(*f.PBLT)
+	}
+	if f.MarketCapGT != nil {
+		conditions = append(conditions, "fs.market_cap > {market_cap_gt:Float64}")
+		params["market_cap_gt"] = floatString(*f.MarketCapGT)
+	}
+	if strings.TrimSpace(f.Sector) != "" {
+		conditions = append(conditions, "lower(fs.sector) = lower({sector:String})")
+		params["sector"] = strings.TrimSpace(f.Sector)
+	}
+	if strings.TrimSpace(f.Industry) != "" {
+		conditions = append(conditions, "lower(fs.industry) = lower({industry:String})")
+		params["industry"] = strings.TrimSpace(f.Industry)
+	}
+	if strings.TrimSpace(f.Country) != "" {
+		conditions = append(conditions, "upper(fs.country) = upper({country:String})")
+		params["country"] = strings.TrimSpace(f.Country)
+	}
+	if f.DebtToEquityLT != nil {
+		conditions = append(conditions, "fs.debt_to_equity < {debt_to_equity_lt:Float64}")
+		params["debt_to_equity_lt"] = floatString(*f.DebtToEquityLT)
+	}
+	if f.ProfitMarginGT != nil {
+		conditions = append(conditions, "fs.profit_margin > {profit_margin_gt:Float64}")
+		params["profit_margin_gt"] = floatString(*f.ProfitMarginGT)
+	}
+	if f.RevenueGrowthGT != nil {
+		conditions = append(conditions, "fs.revenue_growth > {revenue_growth_gt:Float64}")
+		params["revenue_growth_gt"] = floatString(*f.RevenueGrowthGT)
+	}
+	if f.EarningsMomentumGT != nil {
+		conditions = append(conditions, "ifNull(fs.earnings_momentum, 0) > {earnings_momentum_gt:Float64}")
+		params["earnings_momentum_gt"] = floatString(*f.EarningsMomentumGT)
+	}
+	whereClause := "1 = 1"
+	if len(conditions) > 0 {
+		whereClause += " AND " + strings.Join(conditions, " AND ")
+	}
+	sortExpr := resolveSortExpr(f.SortBy, f.SortOrder, false)
+	selectScore := ""
+	scoreOrder := ""
+	scoreMode := strings.EqualFold(strings.TrimSpace(f.SortBy), "score")
+	if scoreMode {
+		selectScore = `,
+(
+	0.3 * roe +
+	0.2 * profit_margin +
+	0.2 * revenue_growth +
+	0.2 * ifNull(earnings_momentum, 0) -
+	0.1 * pe
+) AS score`
+		scoreOrder = "score DESC, roe DESC, pe ASC, market_cap DESC"
+	}
+	if scoreMode {
+		sortExpr = scoreOrder
+	}
+	query := fmt.Sprintf(`SELECT
+fs.symbol AS symbol,
+toString(fs.date) AS date,
+fs.pe AS pe,
+fs.pb AS pb,
+fs.roe AS roe,
+fs.price AS price,
+fs.market_cap AS market_cap,
+fs.sector AS sector,
+fs.industry AS industry,
+fs.country AS country,
+fs.debt_to_equity AS debt_to_equity,
+fs.profit_margin AS profit_margin,
+fs.revenue_growth AS revenue_growth,
+fs.earnings_momentum AS earnings_momentum%s
+FROM %s.factor_snapshot
+AS fs
+WHERE %s
+ORDER BY %s
+LIMIT {limit:UInt32}
+OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, selectScore, s.cfg.ClickHouseDatabase, whereClause, sortExpr)
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"source": "clickhouse",
+		"count":  len(rows),
+		"strategy": f.Strategy,
+		"sortBy": f.SortBy,
+		"sortOrder": f.SortOrder,
+		"limit":  f.Limit,
+		"offset": f.Offset,
+		"rows":   rows,
+	}, nil
+}
+
+func (s *ScreenerEngine) ScreenCrossAsset(ctx context.Context, f CrossAssetFilter) (map[string]any, error) {
+	if f.Limit <= 0 {
+		f.Limit = 50
+	}
+	if f.Limit > 1000 {
+		f.Limit = 1000
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	conditions := make([]string, 0, 10)
+	params := map[string]string{
+		"limit":  strconv.Itoa(f.Limit),
+		"offset": strconv.Itoa(f.Offset),
+	}
+	if f.PELT != nil {
+		conditions = append(conditions, "pe < {pe_lt:Float64}")
+		params["pe_lt"] = floatString(*f.PELT)
+	}
+	if f.ROEGT != nil {
+		conditions = append(conditions, "roe > {roe_gt:Float64}")
+		params["roe_gt"] = floatString(*f.ROEGT)
+	}
+	if f.PBLT != nil {
+		conditions = append(conditions, "pb < {pb_lt:Float64}")
+		params["pb_lt"] = floatString(*f.PBLT)
+	}
+	if f.MarketCapGT != nil {
+		conditions = append(conditions, "market_cap > {market_cap_gt:Float64}")
+		params["market_cap_gt"] = floatString(*f.MarketCapGT)
+	}
+	if strings.TrimSpace(f.MacroRegime) != "" {
+		if !isValidMacroRegime(f.MacroRegime) {
+			return nil, fmt.Errorf("invalid macro_regime: %s", f.MacroRegime)
+		}
+		conditions = append(conditions, "macro_regime = {macro_regime:String}")
+		params["macro_regime"] = strings.TrimSpace(strings.ToLower(f.MacroRegime))
+	}
+	if f.EarningsMomentumGT != nil {
+		conditions = append(conditions, "earnings_momentum > {earnings_momentum_gt:Float64}")
+		params["earnings_momentum_gt"] = floatString(*f.EarningsMomentumGT)
+	}
+	if strings.TrimSpace(f.Date) != "" {
+		conditions = append(conditions, "date = {date:Date}")
+		params["date"] = strings.TrimSpace(f.Date)
+	}
+	whereClause := "1 = 1"
+	if len(conditions) > 0 {
+		whereClause += " AND " + strings.Join(conditions, " AND ")
+	}
+	selectScore := ""
+	scoreOrder := ""
+	scoreMode := strings.EqualFold(strings.TrimSpace(f.SortBy), "score")
+	if scoreMode {
+		selectScore = `,
+(
+	0.4 * roe +
+	0.3 * ifNull(earnings_momentum, 0) -
+	0.2 * pe
+) AS score`
+		scoreOrder = "score DESC, roe DESC, pe ASC, market_cap DESC"
+	}
+	sortExpr := resolveSortExpr(f.SortBy, f.SortOrder, true)
+	if scoreMode {
+		sortExpr = scoreOrder
+	}
+	query := fmt.Sprintf(`SELECT
+symbol,
+toString(date) AS date,
+pe,
+pb,
+roe,
+price,
+market_cap,
+earnings_momentum,
+macro_regime%s
+FROM %s.asset_factors_daily
+WHERE %s
+ORDER BY %s
+LIMIT {limit:UInt32}
+OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, selectScore, s.cfg.ClickHouseDatabase, whereClause, sortExpr)
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"source": "clickhouse",
+		"count":  len(rows),
+		"sortBy": f.SortBy,
+		"sortOrder": f.SortOrder,
+		"limit":  f.Limit,
+		"offset": f.Offset,
+		"rows":   rows,
+	}, nil
+}
+
+func (s *ScreenerEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
+	endpoint := strings.TrimRight(s.cfg.ClickHouseEndpoint, "/")
+	if endpoint == "" {
+		return nil, errors.New("clickhouse endpoint is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	q := req.URL.Query()
+	q.Set("query", query)
+	for k, v := range params {
+		q.Set("param_"+k, v)
+	}
+	req.URL.RawQuery = q.Encode()
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("clickhouse query failed status=%d query=%s body=%s", resp.StatusCode, query, strings.TrimSpace(string(msg)))
+	}
+	dec := json.NewDecoder(resp.Body)
+	if expectedRows <= 0 {
+		expectedRows = 256
+	}
+	rows := make([]map[string]any, 0, expectedRows)
+	for {
+		row := map[string]any{}
+		if err := dec.Decode(&row); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func floatString(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func resolveSortExpr(sortBy, sortOrder string, crossAsset bool) string {
+	s := strings.ToLower(strings.TrimSpace(sortBy))
+	order := strings.ToUpper(strings.TrimSpace(sortOrder))
+	if order != "ASC" && order != "DESC" {
+		order = "DESC"
+	}
+	allowed := map[string]string{
+		"roe":        "roe",
+		"pe":         "pe",
+		"market_cap": "market_cap",
+		"price":      "price",
+	}
+	if crossAsset {
+		allowed["earnings_momentum"] = "earnings_momentum"
+	}
+	col, ok := allowed[s]
+	if !ok {
+		return "roe DESC, pe ASC, market_cap DESC"
+	}
+	if col == "pe" && sortOrder == "" {
+		order = "ASC"
+	}
+	return fmt.Sprintf("%s %s", col, order)
+}
+
+func isValidMacroRegime(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "expansion", "recession", "stagflation", "disinflation", "unknown":
+		return true
+	default:
+		return false
+	}
+}
