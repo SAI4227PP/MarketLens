@@ -370,13 +370,9 @@ func (f *FinnhubConnector) toMarketEvent(tr finnhubTrade) (MarketEvent, bool) {
 
 func (f *FinnhubConnector) FetchQuote(ctx context.Context, symbol string) (FinnhubQuote, error) {
 	var out FinnhubQuote
-	err := f.getJSON(ctx, "/quote", map[string]string{"symbol": strings.ToUpper(symbol)}, &out)
-	if err == nil {
-		if perr := f.persist(ctx, "fundamentals", "/quote", strings.ToUpper(symbol), out); perr != nil {
-			return FinnhubQuote{}, perr
-		}
-	}
-	return out, err
+	// Quote snapshots are intentionally not persisted.
+	// Real-time pricing is sourced from websocket trade flow.
+	return out, f.getJSON(ctx, "/quote", map[string]string{"symbol": strings.ToUpper(symbol)}, &out)
 }
 
 func (f *FinnhubConnector) FetchFinancialsReported(ctx context.Context, symbol, from, to string) (FinnhubFinancialsReported, error) {

@@ -65,20 +65,6 @@ func withFinnhubConnector(
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func FinnhubQuoteHandler(w http.ResponseWriter, r *http.Request) {
-	if !methodRequired(w, r, http.MethodGet) {
-		return
-	}
-	symbol, err := requireQuery(r, "symbol")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	withFinnhubConnector(w, r, func(ctx context.Context, c *connectors.FinnhubConnector) (any, error) {
-		return c.FetchQuote(ctx, symbol)
-	})
-}
-
 func FinnhubFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
