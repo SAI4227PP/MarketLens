@@ -62,6 +62,39 @@ payload_hash String,
 fetched_at String
 ) ENGINE = ReplacingMergeTree(fetched_at)
 ORDER BY (provider, category, endpoint, symbol)`, c.database, c.restTable),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamentals_timeseries (
+symbol String,
+concept LowCardinality(String),
+value Float64,
+fiscal_year UInt16,
+fiscal_period LowCardinality(String),
+end_date Date,
+filed_date Date,
+form LowCardinality(String),
+taxonomy LowCardinality(String),
+unit LowCardinality(String),
+ingested_at DateTime
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYear(end_date)
+ORDER BY (symbol, concept, end_date)`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamental_factors (
+symbol String,
+as_of_date Date,
+price Float64,
+market_cap Float64,
+pe Float64,
+pb Float64,
+roe Float64,
+roa Float64,
+debt_ratio Float64,
+revenue_growth Float64,
+eps_growth Float64,
+profit_margin Float64,
+asset_turnover Float64,
+ingested_at DateTime
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYear(as_of_date)
+ORDER BY (symbol, as_of_date)`, c.database),
 	}
 	for _, q := range queries {
 		if err := c.exec(ctx, q, nil); err != nil {

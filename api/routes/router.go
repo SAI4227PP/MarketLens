@@ -52,6 +52,14 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/coingecko/trending", CoinGeckoTrendingHandler)
 	mux.HandleFunc("/v1/coingecko/history", CoinGeckoHistoryHandler)
 	mux.HandleFunc("/v1/coingecko/status-updates", CoinGeckoStatusUpdatesHandler)
+
+	// SEC professional fundamentals engine endpoints.
+	mux.HandleFunc("/v1/sec/financials-reported", SECFinancialsReportedHandler)
+	mux.HandleFunc("/v1/sec/metric", SECMetricHandler)
+	mux.HandleFunc("/v1/sec/company-profile", SECCompanyProfileHandler)
+	mux.HandleFunc("/v1/sec/basic-financials", SECBasicFinancialsHandler)
+	mux.HandleFunc("/v1/sec/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
+	mux.HandleFunc("/v1/sec/stocks/screener", SECFactorsScreenerHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

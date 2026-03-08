@@ -2,9 +2,11 @@ package streaming
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"marketlens/data/connectors"
 	"strconv"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -27,6 +29,14 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	if r.client == nil {
 		return errors.New("redis client is not initialized")
 	}
+	// Redis is used as a latest-price cache, not an append-only stream.
+	if strings.ToLower(strings.TrimSpace(evt.EventType)) != "t" {
+		return nil
+	}
+	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
+	if symbol == "" || evt.Price <= 0 {
+		return nil
+	}
 
 	values := map[string]any{
 		"symbol":      evt.Symbol,
@@ -42,10 +52,25 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		"quality":     evt.Quality,
 	}
 
-	return r.client.XAdd(ctx, &redis.XAddArgs{
-		Stream: r.Key,
-		Values: values,
-	}).Err()
+	raw, err := r.client.HGet(ctx, r.Key, symbol).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return err
+	}
+	if raw != "" {
+		prev := map[string]any{}
+		if jsonErr := json.Unmarshal([]byte(raw), &prev); jsonErr == nil {
+			prevEventTime := int64(toFloat(prev["event_time"]))
+			if prevEventTime > evt.EventTime {
+				return nil
+			}
+		}
+	}
+
+	packed, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	return r.client.HSet(ctx, r.Key, symbol, packed).Err()
 }
 
 func (r *RedisStream) Close() error {
@@ -53,4 +78,20 @@ func (r *RedisStream) Close() error {
 		return nil
 	}
 	return r.client.Close()
+}
+
+func toFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int64:
+		return float64(n)
+	case int:
+		return float64(n)
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f
+	default:
+		return 0
+	}
 }

@@ -24,6 +24,7 @@ type wsRuntime struct {
 	cancel    context.CancelFunc
 	connector connectors.Connector
 	kafka     *streaming.KafkaStream
+	redis     *streaming.RedisStream
 	clickhouse *streaming.ClickHouseStream
 }
 
@@ -54,6 +55,8 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 		kafkaStream = streaming.NewKafkaStream(brokers, envOrDefault("KAFKA_TOPIC_PREFIX", "market"))
 		ingestor.AddPublisher(kafkaStream.Publish)
 	}
+	redisStream := streaming.NewRedisStream(redisAddrForSource(r.name), redisLatestPriceKeyForSource(r.name))
+	ingestor.AddPublisher(redisStream.Publish)
 
 	chStream := streaming.NewClickHouseStream(
 		envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
@@ -72,6 +75,7 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	r.cancel = cancel
 	r.connector = conn
 	r.kafka = kafkaStream
+	r.redis = redisStream
 	r.clickhouse = chStream
 
 	go func() {
@@ -87,6 +91,9 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 		if r.kafka != nil {
 			_ = r.kafka.Close()
 		}
+		if r.redis != nil {
+			_ = r.redis.Close()
+		}
 		if r.clickhouse != nil {
 			_ = r.clickhouse.Close()
 		}
@@ -94,6 +101,7 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 		r.cancel = nil
 		r.connector = nil
 		r.kafka = nil
+		r.redis = nil
 		r.clickhouse = nil
 	}()
 
@@ -113,6 +121,9 @@ func (r *wsRuntime) stop() {
 	if r.kafka != nil {
 		_ = r.kafka.Close()
 	}
+	if r.redis != nil {
+		_ = r.redis.Close()
+	}
 	if r.clickhouse != nil {
 		_ = r.clickhouse.Close()
 	}
@@ -120,6 +131,7 @@ func (r *wsRuntime) stop() {
 	r.cancel = nil
 	r.connector = nil
 	r.kafka = nil
+	r.redis = nil
 	r.clickhouse = nil
 }
 
@@ -136,6 +148,7 @@ func (r *wsRuntime) status() map[string]any {
 	if r.kafka != nil {
 		topics = r.kafka.CanonicalTopicsForSource(r.name)
 	}
+	redisKey := redisLatestPriceKeyForSource(r.name)
 
 	return map[string]any{
 		"provider":       r.name,
@@ -144,6 +157,7 @@ func (r *wsRuntime) status() map[string]any {
 		"uptime_seconds": uptimeSeconds,
 		"last_error":     r.lastError,
 		"kafka_topics":   topics,
+		"redis_latest_price_key": redisKey,
 	}
 }
 
@@ -248,4 +262,26 @@ func kafkaBrokersFromEnv() []string {
 		}
 	}
 	return out
+}
+
+func redisAddrForSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "finnhub":
+		return envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379")
+	case "alpaca":
+		return envOrDefault("ALPACA_REDIS_ADDR", envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379"))
+	default:
+		return envOrDefault("REDIS_ADDR", "localhost:6379")
+	}
+}
+
+func redisLatestPriceKeyForSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "finnhub":
+		return envOrDefault("FINNHUB_REDIS_LATEST_PRICE_KEY", envOrDefault("FINNHUB_REDIS_STREAM_KEY", "market.finnhub.latest_price"))
+	case "alpaca":
+		return envOrDefault("ALPACA_REDIS_LATEST_PRICE_KEY", envOrDefault("ALPACA_REDIS_STREAM_KEY", "market.alpaca.latest_price"))
+	default:
+		return envOrDefault("REDIS_LATEST_PRICE_KEY", envOrDefault("REDIS_STREAM_KEY", "market.latest_price"))
+	}
 }
