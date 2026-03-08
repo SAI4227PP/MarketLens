@@ -3,6 +3,7 @@ package routes
 import (
 	"context"
 	"errors"
+	secengine "marketlens/data/engines/sec"
 	"marketlens/data/connectors"
 	"marketlens/data/ingestion"
 	"marketlens/data/streaming"
@@ -69,6 +70,10 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	ingestor.AddPublisher(chStream.Publish)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	var secEngine *secengine.SECFinancialEngine
+	if useSECFundamentalsEngine() {
+		secEngine = getSECEngine()
+	}
 	r.running = true
 	r.startedAt = time.Now().UTC()
 	r.lastError = ""
@@ -79,7 +84,16 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	r.clickhouse = chStream
 
 	go func() {
-		err := ingestor.Run(ctx, func(_ connectors.MarketEvent) {})
+		err := ingestor.Run(ctx, func(evt connectors.MarketEvent) {
+			if secEngine == nil || evt.EventType != "t" || evt.Price <= 0 {
+				return
+			}
+			if updErr := secEngine.UpdateRealtimeFactorsFromTrade(ctx, evt.Symbol, evt.Price, evt.EventTime); updErr != nil {
+				r.mu.Lock()
+				r.lastError = "realtime factor update failed: " + updErr.Error()
+				r.mu.Unlock()
+			}
+		})
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if err != nil && !errors.Is(err, context.Canceled) {

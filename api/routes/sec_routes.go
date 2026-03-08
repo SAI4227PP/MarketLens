@@ -33,7 +33,7 @@ func getSECEngine() *secengine.SECFinancialEngine {
 	secEngineOnce.Do(func() {
 		latestPriceKey := os.Getenv("SEC_LATEST_PRICE_KEY")
 		if latestPriceKey == "" {
-			latestPriceKey = envOrDefault("SEC_TRADE_STREAM_KEY", "market.finnhub.latest_price")
+			latestPriceKey = envOrDefault("SEC_TRADE_STREAM_KEY", "market.price")
 		}
 		cfg := secengine.SECFinancialEngineConfig{
 			BaseURL:             envOrDefault("SEC_BASE_URL", "https://data.sec.gov"),
@@ -50,6 +50,9 @@ func getSECEngine() *secengine.SECFinancialEngine {
 			ClickHouseTicksTable: envOrDefault("SEC_CLICKHOUSE_TICKS_TABLE", envOrDefault("CLICKHOUSE_TICKS_TABLE", "ticks")),
 			TimeseriesTable:     envOrDefault("SEC_CLICKHOUSE_TIMESERIES_TABLE", "fundamentals_timeseries"),
 			FactorsTable:        envOrDefault("SEC_CLICKHOUSE_FACTORS_TABLE", "fundamental_factors"),
+			FactorTimeseriesTable: envOrDefault("SEC_CLICKHOUSE_FACTOR_TIMESERIES_TABLE", "factor_timeseries"),
+			KafkaBrokers:        envOrDefault("SEC_KAFKA_BROKERS", envOrDefault("KAFKA_BROKERS", "")),
+			FilingsTopic:        envOrDefault("SEC_FILINGS_TOPIC", "market.sec.filings"),
 		}
 		secEngineInst = secengine.NewSECFinancialEngineWithConfig(cfg)
 	})
@@ -153,6 +156,64 @@ func SECFundamentalsTimeseriesHandler(w http.ResponseWriter, r *http.Request) {
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 40)
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
 		return e.FetchFundamentalTimeseries(ctx, symbol, concept, limit)
+	})
+}
+
+func SECInsiderTransactionsHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbol, err := requireQuery(r, "symbol")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	from := r.URL.Query().Get("from")
+	to := r.URL.Query().Get("to")
+	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
+		return e.FetchInsiderTransactions(ctx, symbol, from, to)
+	})
+}
+
+func SECInsiderSentimentHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbol, err := requireQuery(r, "symbol")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	from := r.URL.Query().Get("from")
+	to := r.URL.Query().Get("to")
+	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
+		return e.FetchInsiderSentiment(ctx, symbol, from, to)
+	})
+}
+
+func SECFilingsHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbol, err := requireQuery(r, "symbol")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	from := r.URL.Query().Get("from")
+	to := r.URL.Query().Get("to")
+	limitRaw := strings.TrimSpace(r.URL.Query().Get("limit"))
+	limit := 0
+	if limitRaw != "" {
+		parsed, perr := strconv.Atoi(limitRaw)
+		if perr != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "limit must be a non-negative integer")
+			return
+		}
+		limit = parsed
+	}
+	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
+		return e.FetchAllFilings(ctx, symbol, from, to, limit)
 	})
 }
 

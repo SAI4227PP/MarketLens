@@ -11,9 +11,11 @@ type DailyFundamentalIngestor struct {
 }
 
 type IngestSummary struct {
-	TotalSymbols int64 `json:"totalSymbols"`
-	Succeeded    int64 `json:"succeeded"`
-	Failed       int64 `json:"failed"`
+	TotalSymbols      int64 `json:"totalSymbols"`
+	Succeeded         int64 `json:"succeeded"`
+	Failed            int64 `json:"failed"`
+	RowsInserted      int64 `json:"rowsInserted"`
+	FactorRowsInserted int64 `json:"factorRowsInserted"`
 }
 
 func NewDailyFundamentalIngestor(engine *SECFinancialEngine) *DailyFundamentalIngestor {
@@ -35,9 +37,11 @@ func (d *DailyFundamentalIngestor) Run(ctx context.Context, workers int, limit i
 	summary, loadErr := d.engine.LoadUniverseFundamentals(ctx, symbols, workers)
 
 	return IngestSummary{
-		TotalSymbols: summary.TotalSymbols,
-		Succeeded:    summary.Fetched,
-		Failed:       summary.Failed,
+		TotalSymbols:       summary.TotalSymbols,
+		Succeeded:          summary.Fetched,
+		Failed:             summary.Failed,
+		RowsInserted:       summary.RowsInserted,
+		FactorRowsInserted: summary.FactorRows,
 	}, loadErr
 }
 

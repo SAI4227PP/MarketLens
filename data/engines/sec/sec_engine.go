@@ -1,17 +1,21 @@
 package secengine
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/csv"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"marketlens/data/storage"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +24,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/segmentio/kafka-go"
 )
 
 type SECFinancialEngineConfig struct {
@@ -36,11 +41,16 @@ type SECFinancialEngineConfig struct {
 	ClickHouseTicksTable string
 	TimeseriesTable      string
 	FactorsTable         string
+	FactorTimeseriesTable string
 	FactsCacheTTL        time.Duration
+	KafkaBrokers         string
+	FilingsTopic         string
 }
 
 const defaultFundamentalsTimeseriesTable = "fundamentals_timeseries"
 const defaultFundamentalFactorsTable = "fundamental_factors"
+const defaultFactorTimeseriesTable = "factor_timeseries"
+const defaultFactorDeltasTable = "factor_deltas"
 
 type SECFinancialEngine struct {
 	cfg          SECFinancialEngineConfig
@@ -54,6 +64,12 @@ type SECFinancialEngine struct {
 	tickerMapMu  sync.RWMutex
 	tickerToCIK  map[string]string
 	tickerMapTTL time.Time
+	realtimeFactorMu       sync.Mutex
+	lastRealtimeFactorPush map[string]time.Time
+	realtimeFilingMu       sync.Mutex
+	lastRealtimeFilingPush map[string]time.Time
+	kafkaWriterMu          sync.Mutex
+	kafkaWriter            *kafka.Writer
 }
 
 type secTickerRecord struct {
@@ -75,10 +91,83 @@ type secSubmissions struct {
 	InvestorSite string   `json:"investorWebsite"`
 	Filings      struct {
 		Recent struct {
-			Form       []string `json:"form"`
-			FilingDate []string `json:"filingDate"`
+			Form            []string `json:"form"`
+			FilingDate      []string `json:"filingDate"`
+			AccessionNumber []string `json:"accessionNumber"`
+			PrimaryDocument []string `json:"primaryDocument"`
 		} `json:"recent"`
 	} `json:"filings"`
+}
+
+type secForm4 struct {
+	ReportingOwners []struct {
+		ReportingOwnerID struct {
+			Name string `xml:"rptOwnerName"`
+		} `xml:"reportingOwnerId"`
+		ReportingOwnerRelationship struct {
+			OfficerTitle string `xml:"officerTitle"`
+		} `xml:"reportingOwnerRelationship"`
+	} `xml:"reportingOwner"`
+	NonDerivativeTable struct {
+		Transactions []struct {
+			SecurityTitle struct {
+				Value string `xml:"value"`
+			} `xml:"securityTitle"`
+			TransactionDate struct {
+				Value string `xml:"value"`
+			} `xml:"transactionDate"`
+			TransactionCoding struct {
+				TransactionCode string `xml:"transactionCode"`
+			} `xml:"transactionCoding"`
+			TransactionAmounts struct {
+				TransactionShares struct {
+					Value string `xml:"value"`
+				} `xml:"transactionShares"`
+				TransactionPricePerShare struct {
+					Value string `xml:"value"`
+				} `xml:"transactionPricePerShare"`
+				TransactionAcquiredDisposedCode struct {
+					Value string `xml:"value"`
+				} `xml:"transactionAcquiredDisposedCode"`
+			} `xml:"transactionAmounts"`
+			OwnershipNature struct {
+				DirectOrIndirectOwnership struct {
+					Value string `xml:"value"`
+				} `xml:"directOrIndirectOwnership"`
+			} `xml:"ownershipNature"`
+		} `xml:"nonDerivativeTransaction"`
+	} `xml:"nonDerivativeTable"`
+}
+
+type secBulkSubmissionRow struct {
+	Accession string
+	Symbol    string
+	FiledDate string
+	FormType  string
+}
+
+type secBulkOwnerRow struct {
+	Accession string
+	Name      string
+}
+
+type secFilingEvent struct {
+	Symbol    string `json:"symbol"`
+	CIK       string `json:"cik"`
+	Form      string `json:"form"`
+	Filed     string `json:"filed"`
+	Accession string `json:"accession"`
+	Source    string `json:"source"`
+}
+
+type secFilingRecord struct {
+	Symbol          string `json:"symbol"`
+	CIK             string `json:"cik"`
+	Form            string `json:"form"`
+	Filed           string `json:"filed"`
+	Accession       string `json:"accession"`
+	PrimaryDocument string `json:"primaryDocument,omitempty"`
+	Source          string `json:"source"`
 }
 
 type secCompanyFacts struct {
@@ -129,6 +218,7 @@ type timeseriesRow struct {
 type factorRow struct {
 	Symbol            string  `json:"symbol"`
 	AsOfDate          string  `json:"as_of_date"`
+	SharesOutstanding float64 `json:"shares_outstanding"`
 	Revenue           float64 `json:"revenue"`
 	NetIncome         float64 `json:"net_income"`
 	Assets            float64 `json:"assets"`
@@ -148,6 +238,44 @@ type factorRow struct {
 	ProfitMargin      float64 `json:"profit_margin"`
 	AssetTurnover     float64 `json:"asset_turnover"`
 	IngestedAt        string  `json:"ingested_at"`
+}
+
+type factorTimeseriesRow struct {
+	Symbol            string  `json:"symbol"`
+	Timestamp         string  `json:"ts"`
+	AsOfDate          string  `json:"as_of_date"`
+	SharesOutstanding float64 `json:"shares_outstanding"`
+	Revenue           float64 `json:"revenue"`
+	NetIncome         float64 `json:"net_income"`
+	Assets            float64 `json:"assets"`
+	Liabilities       float64 `json:"liabilities"`
+	Equity            float64 `json:"equity"`
+	EPS               float64 `json:"eps"`
+	BookValuePerShare float64 `json:"book_value_per_share"`
+	Price             float64 `json:"price"`
+	MarketCap         float64 `json:"market_cap"`
+	PE                float64 `json:"pe"`
+	PB                float64 `json:"pb"`
+	ROE               float64 `json:"roe"`
+	ROA               float64 `json:"roa"`
+	DebtToEquity      float64 `json:"debt_to_equity"`
+	RevenueGrowth     float64 `json:"revenue_growth"`
+	EPSGrowth         float64 `json:"eps_growth"`
+	ProfitMargin      float64 `json:"profit_margin"`
+	AssetTurnover     float64 `json:"asset_turnover"`
+	UpdateSource      string  `json:"update_source"`
+	IngestedAt        string  `json:"ingested_at"`
+}
+
+type factorDeltaRow struct {
+	Symbol       string  `json:"symbol"`
+	Timestamp    string  `json:"ts"`
+	AsOfDate     string  `json:"as_of_date"`
+	Field        string  `json:"field"`
+	OldValue     float64 `json:"old_value"`
+	NewValue     float64 `json:"new_value"`
+	UpdateSource string  `json:"update_source"`
+	IngestedAt   string  `json:"ingested_at"`
 }
 
 type UniverseLoadSummary struct {
@@ -175,7 +303,7 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
 	}
 	if cfg.TradeStreamKey == "" {
-		cfg.TradeStreamKey = "market.finnhub.latest_price"
+		cfg.TradeStreamKey = "market.price"
 	}
 	if cfg.ClickHouseEndpoint == "" {
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
@@ -195,6 +323,9 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 	if cfg.FactsCacheTTL <= 0 {
 		cfg.FactsCacheTTL = 12 * time.Hour
 	}
+	if strings.TrimSpace(cfg.FilingsTopic) == "" {
+		cfg.FilingsTopic = "market.sec.filings"
+	}
 	// Keep SEC engine aligned with shared ClickHouse bootstrap table naming
 	// unless explicitly overridden by config/env.
 	if strings.TrimSpace(cfg.TimeseriesTable) == "" {
@@ -202,6 +333,9 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 	}
 	if strings.TrimSpace(cfg.FactorsTable) == "" {
 		cfg.FactorsTable = defaultFundamentalFactorsTable
+	}
+	if strings.TrimSpace(cfg.FactorTimeseriesTable) == "" {
+		cfg.FactorTimeseriesTable = defaultFactorTimeseriesTable
 	}
 
 	var (
@@ -239,6 +373,8 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		store:       composed,
 		initErr:     initErr,
 		tickerToCIK: map[string]string{},
+		lastRealtimeFactorPush: map[string]time.Time{},
+		lastRealtimeFilingPush: map[string]time.Time{},
 	}
 	return engine
 }
@@ -339,6 +475,7 @@ func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol str
 		"marketCapitalization": marketCap,
 		"weburl":               firstNonEmpty(sub.Website, sub.InvestorSite),
 		"logo":                 buildLogoURL(firstNonEmpty(sub.Website, sub.InvestorSite)),
+		"logoFallback":         buildLogoFallbackURL(firstNonEmpty(sub.Website, sub.InvestorSite)),
 		"ipoDate":              deriveIPODate(sub),
 		"cik":                  cik,
 	}
@@ -417,6 +554,216 @@ func (s *SECFinancialEngine) FetchBasicFinancials(ctx context.Context, symbol st
 		},
 	}
 	if perr := s.persist(ctx, "fundamentals", "/company/basic-financials", strings.ToUpper(symbol), payload); perr != nil {
+		return nil, perr
+	}
+	return payload, nil
+}
+
+func (s *SECFinancialEngine) PublishFilingEvents(ctx context.Context, symbol, from, to string, limit int) (map[string]any, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil, errors.New("symbol is required")
+	}
+	cik, err := s.resolveCIK(ctx, symbol)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := s.fetchSubmissions(ctx, cik)
+	if err != nil {
+		return nil, err
+	}
+	fromTS, toTS, err := parseOptionalDateRange(from, to)
+	if err != nil {
+		return nil, err
+	}
+	events := extractFilingEventsFromSubmissions(symbol, cik, sub, fromTS, toTS, limit)
+	if len(events) == 0 {
+		return map[string]any{
+			"symbol":   symbol,
+			"topic":    s.cfg.FilingsTopic,
+			"published": 0,
+			"data":     []secFilingEvent{},
+		}, nil
+	}
+	if err := s.publishFilingEventsToKafka(ctx, events); err != nil {
+		return nil, err
+	}
+	payload := map[string]any{
+		"symbol":   symbol,
+		"topic":    s.cfg.FilingsTopic,
+		"published": len(events),
+		"data":     events,
+	}
+	if perr := s.persist(ctx, "filings", "/stock/filings/events", symbol, payload); perr != nil {
+		return nil, perr
+	}
+	return payload, nil
+}
+
+func (s *SECFinancialEngine) FetchAllFilings(ctx context.Context, symbol, from, to string, limit int) (map[string]any, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil, errors.New("symbol is required")
+	}
+	cik, err := s.resolveCIK(ctx, symbol)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := s.fetchSubmissions(ctx, cik)
+	if err != nil {
+		return nil, err
+	}
+	fromTS, toTS, err := parseOptionalDateRange(from, to)
+	if err != nil {
+		return nil, err
+	}
+	forms := sub.Filings.Recent.Form
+	filedDates := sub.Filings.Recent.FilingDate
+	accessions := sub.Filings.Recent.AccessionNumber
+	primaryDocs := sub.Filings.Recent.PrimaryDocument
+
+	n := len(forms)
+	out := make([]secFilingRecord, 0, n)
+	for i := 0; i < n; i++ {
+		form := strings.ToUpper(strings.TrimSpace(safeAt(forms, i)))
+		filed := strings.TrimSpace(safeAt(filedDates, i))
+		accession := strings.TrimSpace(safeAt(accessions, i))
+		if form == "" || filed == "" {
+			continue
+		}
+		if !withinRange(filed, fromTS, toTS) && (fromTS != (time.Time{}) || toTS != (time.Time{})) {
+			continue
+		}
+		out = append(out, secFilingRecord{
+			Symbol:          symbol,
+			CIK:             cik,
+			Form:            form,
+			Filed:           filed,
+			Accession:       accession,
+			PrimaryDocument: strings.TrimSpace(safeAt(primaryDocs, i)),
+			Source:          "sec_submissions",
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Filed > out[j].Filed })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	payload := map[string]any{
+		"symbol": symbol,
+		"cik":    cik,
+		"count":  len(out),
+		"data":   out,
+	}
+	if perr := s.persist(ctx, "filings", "/stock/filings/all", symbol, payload); perr != nil {
+		return nil, perr
+	}
+	return payload, nil
+}
+
+// AutoPublishFilingEventsFromTrade publishes SEC filing events to Kafka for a symbol at most once per interval.
+// It is safe to call from high-frequency trade paths.
+func (s *SECFinancialEngine) AutoPublishFilingEventsFromTrade(ctx context.Context, symbol string) error {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	allowed, err := s.allowRealtimeFilingPublish(ctx, symbol, now, 24*time.Hour)
+	if err != nil || !allowed {
+		return err
+	}
+	from := now.AddDate(0, 0, -45).Format("2006-01-02")
+	_, pubErr := s.PublishFilingEvents(ctx, symbol, from, "", 100)
+	if pubErr != nil {
+		s.clearRealtimeFilingPublishGate(ctx, symbol)
+		return pubErr
+	}
+	return nil
+}
+
+func (s *SECFinancialEngine) FetchInsiderTransactions(ctx context.Context, symbol, from, to string) (map[string]any, error) {
+	symbol = normalizeSymbol(symbol)
+	_, err := s.resolveCIK(ctx, symbol)
+	if err != nil {
+		return nil, err
+	}
+	fromTS, toTS, err := parseOptionalDateRange(from, to)
+	if err != nil {
+		return nil, err
+	}
+	data, bulkErr := s.fetchInsiderTransactionsFromBulk(ctx, symbol, fromTS, toTS)
+	if len(data) == 0 {
+		data, err = s.fetchInsiderTransactionsFromForm4(ctx, symbol, fromTS, toTS)
+		if err != nil {
+			if bulkErr != nil {
+				return nil, fmt.Errorf("bulk insider dataset failed: %v; form4 fallback failed: %w", bulkErr, err)
+			}
+			return nil, err
+		}
+	}
+	sort.Slice(data, func(i, j int) bool {
+		return asString(data[i]["date"]) > asString(data[j]["date"])
+	})
+
+	payload := map[string]any{
+		"symbol": symbol,
+		"data":   data,
+	}
+	if perr := s.persist(ctx, "insider", "/stock/insider-transactions", symbol, payload); perr != nil {
+		return nil, perr
+	}
+	return payload, nil
+}
+
+func (s *SECFinancialEngine) FetchInsiderSentiment(ctx context.Context, symbol, from, to string) (map[string]any, error) {
+	txPayload, err := s.FetchInsiderTransactions(ctx, symbol, from, to)
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := txPayload["data"].([]map[string]any)
+	if rows == nil {
+		tmp, _ := txPayload["data"].([]any)
+		rows = make([]map[string]any, 0, len(tmp))
+		for _, v := range tmp {
+			if m, ok := v.(map[string]any); ok {
+				rows = append(rows, m)
+			}
+		}
+	}
+
+	buyVolume := 0.0
+	sellVolume := 0.0
+	buyCount := 0
+	sellCount := 0
+	for _, row := range rows {
+		tt := strings.ToLower(strings.TrimSpace(asString(row["transactionType"])))
+		shares := toFloat(row["shares"])
+		if tt == "buy" {
+			buyVolume += shares
+			buyCount++
+		} else if tt == "sell" {
+			sellVolume += shares
+			sellCount++
+		}
+	}
+	totalVolume := buyVolume + sellVolume
+	buyRatio := 0.0
+	sellPressure := 0.0
+	if totalVolume > 0 {
+		buyRatio = buyVolume / totalVolume
+		sellPressure = sellVolume / totalVolume
+	}
+	payload := map[string]any{
+		"symbol": symbol,
+		"metric": map[string]any{
+			"insider_buy_volume": buyVolume,
+			"insider_buy_ratio":  buyRatio,
+			"insider_sell_pressure": sellPressure,
+			"buy_count":             buyCount,
+			"sell_count":            sellCount,
+		},
+	}
+	if perr := s.persist(ctx, "insider", "/stock/insider-sentiment", symbol, payload); perr != nil {
 		return nil, perr
 	}
 	return payload, nil
@@ -570,10 +917,40 @@ func (s *SECFinancialEngine) LoadUniverseFundamentals(ctx context.Context, symbo
 		close(rows)
 	}()
 
-	timeseriesInserted, timeseriesErr := s.bulkInsertRows(runCtx, rows, 5000)
+	timeseriesInserted, timeseriesErr := s.bulkInsertRowsParallel(runCtx, rows, 10000, 4)
 	cancel()
 	wg.Wait()
-	factorInserted, factorsErr := s.bulkInsertFactorRowsSlice(ctx, factorRows, 1000)
+	factorInserted, factorsErr := s.bulkInsertFactorRowsSliceParallel(ctx, factorRows, 10000, 4)
+	ftRows := make([]factorTimeseriesRow, 0, len(factorRows))
+	for _, f := range factorRows {
+		ftRows = append(ftRows, factorTimeseriesRow{
+			Symbol:            f.Symbol,
+			Timestamp:         time.Now().UTC().Format(time.RFC3339),
+			AsOfDate:          f.AsOfDate,
+			SharesOutstanding: f.SharesOutstanding,
+			Revenue:           f.Revenue,
+			NetIncome:         f.NetIncome,
+			Assets:            f.Assets,
+			Liabilities:       f.Liabilities,
+			Equity:            f.Equity,
+			EPS:               f.EPS,
+			BookValuePerShare: f.BookValuePerShare,
+			Price:             f.Price,
+			MarketCap:         f.MarketCap,
+			PE:                f.PE,
+			PB:                f.PB,
+			ROE:               f.ROE,
+			ROA:               f.ROA,
+			DebtToEquity:      f.DebtToEquity,
+			RevenueGrowth:     f.RevenueGrowth,
+			EPSGrowth:         f.EPSGrowth,
+			ProfitMargin:      f.ProfitMargin,
+			AssetTurnover:     f.AssetTurnover,
+			UpdateSource:      "sec_refresh",
+			IngestedAt:        time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	factorTsErr := s.insertFactorTimeseriesRows(ctx, ftRows)
 	summary := UniverseLoadSummary{
 		TotalSymbols: int64(len(unique)),
 		Fetched:      fetched.Load(),
@@ -586,6 +963,9 @@ func (s *SECFinancialEngine) LoadUniverseFundamentals(ctx context.Context, symbo
 	}
 	if factorsErr != nil {
 		return summary, factorsErr
+	}
+	if factorTsErr != nil {
+		return summary, factorTsErr
 	}
 	return summary, nil
 }
@@ -622,9 +1002,17 @@ func (s *SECFinancialEngine) ScreenFactors(ctx context.Context, filter FactorScr
 		params["roa_gte"] = formatFloatParam(*filter.ROAGTE)
 	}
 
-	query := fmt.Sprintf(`SELECT
+query := fmt.Sprintf(`SELECT
 symbol,
 as_of_date,
+shares_outstanding,
+revenue,
+net_income,
+assets,
+liabilities,
+equity,
+eps,
+book_value_per_share,
 price,
 market_cap,
 pe,
@@ -640,6 +1028,14 @@ FROM (
     SELECT
     symbol,
     as_of_date,
+    shares_outstanding,
+    revenue,
+    net_income,
+    assets,
+    liabilities,
+    equity,
+    eps,
+    book_value_per_share,
     price,
     market_cap,
     pe,
@@ -678,6 +1074,9 @@ FORMAT JSONEachRow`,
 func (s *SECFinancialEngine) Close() error {
 	if s.rateTicker != nil {
 		s.rateTicker.Stop()
+	}
+	if s.kafkaWriter != nil {
+		_ = s.kafkaWriter.Close()
 	}
 	if s.redisClient != nil {
 		_ = s.redisClient.Close()
@@ -929,6 +1328,436 @@ func (s *SECFinancialEngine) fetchCompanyFacts(ctx context.Context, cik string) 
 		}
 	}
 	return out, err
+}
+
+func (s *SECFinancialEngine) fetchInsiderTransactionsFromBulk(ctx context.Context, symbol string, fromTS, toTS time.Time) ([]map[string]any, error) {
+	quarters := insiderDatasetQuarters(fromTS, toTS)
+	out := make([]map[string]any, 0, 256)
+	var lastErr error
+	for _, q := range quarters {
+		quarterToken := fmt.Sprintf("%dq%d", q.Year, q.Quarter)
+		cacheKey := "sec:insider_dataset:v1:" + quarterToken
+		var zipBytes []byte
+		if cached, ok := s.getCachedBytes(ctx, cacheKey); ok && len(cached) > 0 {
+			zipBytes = cached
+		}
+		if len(zipBytes) == 0 {
+		url := fmt.Sprintf("https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets/%dq%d_form345.zip", q.Year, q.Quarter)
+			downloaded, err := s.fetchURLBytes(ctx, url, "application/zip,application/octet-stream,*/*")
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			zipBytes = downloaded
+			// Quarterly datasets are immutable after release; cache for long reuse.
+			s.setCachedBytes(ctx, cacheKey, zipBytes, 30*24*time.Hour)
+		}
+		rows, err := parseInsiderBulkZip(zipBytes, symbol, fromTS, toTS)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		out = append(out, rows...)
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return out, nil
+}
+
+func (s *SECFinancialEngine) fetchInsiderTransactionsFromForm4(ctx context.Context, symbol string, fromTS, toTS time.Time) ([]map[string]any, error) {
+	cik, err := s.resolveCIK(ctx, symbol)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := s.fetchSubmissions(ctx, cik)
+	if err != nil {
+		return nil, err
+	}
+	forms := sub.Filings.Recent.Form
+	filedDates := sub.Filings.Recent.FilingDate
+	accessions := sub.Filings.Recent.AccessionNumber
+	docs := sub.Filings.Recent.PrimaryDocument
+	n := minInt(len(forms), len(filedDates), len(accessions))
+	if len(docs) < n {
+		n = len(docs)
+	}
+	data := make([]map[string]any, 0, 64)
+	cikNoZeros := strings.TrimLeft(cik, "0")
+	if cikNoZeros == "" {
+		cikNoZeros = "0"
+	}
+	maxForm4 := 60
+	form4Seen := 0
+	for i := 0; i < n; i++ {
+		form := strings.ToUpper(strings.TrimSpace(forms[i]))
+		if form != "4" && form != "4/A" {
+			continue
+		}
+		filed := strings.TrimSpace(filedDates[i])
+		if !withinRange(filed, fromTS, toTS) && (fromTS != (time.Time{}) || toTS != (time.Time{})) {
+			continue
+		}
+		acc := strings.ReplaceAll(strings.TrimSpace(accessions[i]), "-", "")
+		if acc == "" {
+			continue
+		}
+		doc := strings.TrimSpace(docs[i])
+		if doc == "" {
+			doc = "form4.xml"
+		}
+		xmlURL := fmt.Sprintf("https://www.sec.gov/Archives/edgar/data/%s/%s/%s", cikNoZeros, acc, path.Base(doc))
+		form4, ferr := s.fetchForm4XML(ctx, xmlURL)
+		if ferr != nil {
+			continue
+		}
+		ownerName := ""
+		if len(form4.ReportingOwners) > 0 {
+			ownerName = strings.TrimSpace(form4.ReportingOwners[0].ReportingOwnerID.Name)
+		}
+		for _, tx := range form4.NonDerivativeTable.Transactions {
+			date := strings.TrimSpace(tx.TransactionDate.Value)
+			if !withinRange(date, fromTS, toTS) && (fromTS != (time.Time{}) || toTS != (time.Time{})) {
+				continue
+			}
+			shares, _ := strconv.ParseFloat(strings.TrimSpace(tx.TransactionAmounts.TransactionShares.Value), 64)
+			price, _ := strconv.ParseFloat(strings.TrimSpace(tx.TransactionAmounts.TransactionPricePerShare.Value), 64)
+			ad := strings.ToUpper(strings.TrimSpace(tx.TransactionAmounts.TransactionAcquiredDisposedCode.Value))
+			tt := "Unknown"
+			if ad == "A" {
+				tt = "Buy"
+			} else if ad == "D" {
+				tt = "Sell"
+			}
+			own := strings.ToUpper(strings.TrimSpace(tx.OwnershipNature.DirectOrIndirectOwnership.Value))
+			ownType := "Unknown"
+			if own == "D" {
+				ownType = "Direct"
+			} else if own == "I" {
+				ownType = "Indirect"
+			}
+			data = append(data, map[string]any{
+				"symbol":          symbol,
+				"insider":         ownerName,
+				"transactionType": tt,
+				"shares":          shares,
+				"price":           price,
+				"date":            date,
+				"ownershipType":   ownType,
+				"form":            form,
+				"transactionCode": strings.TrimSpace(tx.TransactionCoding.TransactionCode),
+				"securityTitle":   strings.TrimSpace(tx.SecurityTitle.Value),
+				"filedDate":       filed,
+				"source":          "sec_form4",
+			})
+		}
+		form4Seen++
+		if form4Seen >= maxForm4 {
+			break
+		}
+	}
+	return data, nil
+}
+
+func parseInsiderBulkZip(zipBytes []byte, symbol string, fromTS, toTS time.Time) ([]map[string]any, error) {
+	reader, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]*zip.File{}
+	for _, f := range reader.File {
+		files[strings.ToUpper(path.Base(f.Name))] = f
+	}
+	subFile := files["SUBMISSION.tsv"]
+	ownerFile := files["REPORTINGOWNER.tsv"]
+	txFile := files["NONDERIV_TRANS.tsv"]
+	if subFile == nil || txFile == nil {
+		return nil, errors.New("bulk insider zip missing required TSV files")
+	}
+	subRows, err := parseSecTSV(subFile)
+	if err != nil {
+		return nil, err
+	}
+	ownerRows := []map[string]string{}
+	if ownerFile != nil {
+		ownerRows, _ = parseSecTSV(ownerFile)
+	}
+	txRows, err := parseSecTSV(txFile)
+	if err != nil {
+		return nil, err
+	}
+	symbol = normalizeSymbol(symbol)
+	subByAccession := make(map[string]secBulkSubmissionRow, len(subRows))
+	for _, row := range subRows {
+		acc := cleanAccession(firstNonEmpty(row["ACCESSION_NUMBER"], row["ACCESSION-NUMBER"]))
+		if acc == "" {
+			continue
+		}
+		subByAccession[acc] = secBulkSubmissionRow{
+			Accession: acc,
+			Symbol:    normalizeSymbol(firstNonEmpty(row["ISSUERTRADINGSYMBOL"], row["ISSUER_TRADING_SYMBOL"])),
+			FiledDate: normalizeSecDate(firstNonEmpty(row["FILING_DATE"], row["FILED_DATE"])),
+			FormType:  strings.ToUpper(strings.TrimSpace(firstNonEmpty(row["DOCUMENT_TYPE"], row["FORM_TYPE"]))),
+		}
+	}
+	ownerByAccession := make(map[string]secBulkOwnerRow, len(ownerRows))
+	for _, row := range ownerRows {
+		acc := cleanAccession(firstNonEmpty(row["ACCESSION_NUMBER"], row["ACCESSION-NUMBER"]))
+		if acc == "" {
+			continue
+		}
+		if _, exists := ownerByAccession[acc]; exists {
+			continue
+		}
+		ownerByAccession[acc] = secBulkOwnerRow{
+			Accession: acc,
+			Name:      strings.TrimSpace(firstNonEmpty(row["RPTOWNERNAME"], row["REPORTING_OWNER_NAME"])),
+		}
+	}
+	out := make([]map[string]any, 0, len(txRows))
+	for _, row := range txRows {
+		acc := cleanAccession(firstNonEmpty(row["ACCESSION_NUMBER"], row["ACCESSION-NUMBER"]))
+		if acc == "" {
+			continue
+		}
+		sub := subByAccession[acc]
+		if sub.Symbol == "" || sub.Symbol != symbol {
+			continue
+		}
+		date := normalizeSecDate(firstNonEmpty(row["TRANS_DATE"], row["TRANSACTION_DATE"]))
+		if !withinRange(date, fromTS, toTS) && (fromTS != (time.Time{}) || toTS != (time.Time{})) {
+			continue
+		}
+		if sub.FormType != "" && sub.FormType != "4" && sub.FormType != "4/A" {
+			continue
+		}
+		txCode := strings.ToUpper(strings.TrimSpace(firstNonEmpty(row["TRANS_CODE"], row["TRANSACTION_CODE"])))
+		transactionType := mapTransactionCode(txCode)
+		shares := parseFlexibleFloat(firstNonEmpty(row["TRANS_SHARES"], row["TRANSACTION_SHARES"]))
+		price := parseFlexibleFloat(firstNonEmpty(row["TRANS_PRICEPERSHARE"], row["TRANS_PRICE_PER_SHARE"]))
+		own := strings.ToUpper(strings.TrimSpace(firstNonEmpty(
+			row["DIRECT_OR_INDIRECT_OWNERSHIP"],
+			row["DIRECT_INDIRECT_OWNERSHIP"],
+			row["OWNERSHIP_NATURE"],
+		)))
+		ownershipType := "Unknown"
+		if own == "D" {
+			ownershipType = "Direct"
+		} else if own == "I" {
+			ownershipType = "Indirect"
+		}
+		insider := ownerByAccession[acc].Name
+		out = append(out, map[string]any{
+			"symbol":          symbol,
+			"insider":         insider,
+			"transactionType": transactionType,
+			"shares":          shares,
+			"price":           price,
+			"date":            date,
+			"ownershipType":   ownershipType,
+			"form":            sub.FormType,
+			"transactionCode": txCode,
+			"securityTitle":   strings.TrimSpace(firstNonEmpty(row["SECURITY_TITLE"], row["SECURITYTITLE"])),
+			"filedDate":       sub.FiledDate,
+			"accession":       acc,
+			"source":          "sec_bulk",
+		})
+	}
+	return out, nil
+}
+
+func parseSecTSV(zf *zip.File) ([]map[string]string, error) {
+	rc, err := zf.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	reader := csv.NewReader(rc)
+	reader.Comma = '\t'
+	reader.FieldsPerRecord = -1
+	reader.LazyQuotes = true
+	header, err := reader.Read()
+	if err != nil {
+		return nil, err
+	}
+	for i := range header {
+		header[i] = strings.TrimSpace(strings.ToUpper(header[i]))
+	}
+	out := make([]map[string]string, 0, 1024)
+	for {
+		row, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		item := map[string]string{}
+		for i := 0; i < len(header) && i < len(row); i++ {
+			item[header[i]] = strings.TrimSpace(row[i])
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *SECFinancialEngine) fetchURLBytes(ctx context.Context, fullURL, accept string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := waitForRateLimit(ctx, s.rateLimiter); err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", s.cfg.UserAgent)
+		req.Header.Set("Accept", accept)
+		resp, err := s.client.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt < 2 {
+				_ = sleepWithContext(ctx, time.Second)
+			}
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			msg, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("request failed status=%d url=%s body=%s", resp.StatusCode, fullURL, strings.TrimSpace(string(msg)))
+			if attempt < 2 {
+				_ = sleepWithContext(ctx, time.Second)
+			}
+			continue
+		}
+		raw, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rErr != nil {
+			lastErr = rErr
+			if attempt < 2 {
+				_ = sleepWithContext(ctx, time.Second)
+			}
+			continue
+		}
+		return raw, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("request failed")
+	}
+	return nil, lastErr
+}
+
+func extractFilingEventsFromSubmissions(symbol, cik string, sub secSubmissions, fromTS, toTS time.Time, limit int) []secFilingEvent {
+	forms := sub.Filings.Recent.Form
+	filedDates := sub.Filings.Recent.FilingDate
+	accessions := sub.Filings.Recent.AccessionNumber
+	n := minInt(len(forms), len(filedDates), len(accessions))
+	if n == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	allowed := map[string]struct{}{
+		"10-K": {},
+		"10-Q": {},
+		"8-K":  {},
+	}
+	out := make([]secFilingEvent, 0, minInt(limit, n))
+	for i := 0; i < n; i++ {
+		form := strings.ToUpper(strings.TrimSpace(forms[i]))
+		if _, ok := allowed[form]; !ok {
+			continue
+		}
+		filed := strings.TrimSpace(filedDates[i])
+		if !withinRange(filed, fromTS, toTS) && (fromTS != (time.Time{}) || toTS != (time.Time{})) {
+			continue
+		}
+		acc := strings.TrimSpace(accessions[i])
+		if acc == "" {
+			continue
+		}
+		out = append(out, secFilingEvent{
+			Symbol:    symbol,
+			CIK:       cik,
+			Form:      form,
+			Filed:     filed,
+			Accession: acc,
+			Source:    "sec_submissions",
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Filed > out[j].Filed })
+	return out
+}
+
+func (s *SECFinancialEngine) publishFilingEventsToKafka(ctx context.Context, events []secFilingEvent) error {
+	writer, err := s.getKafkaWriter()
+	if err != nil {
+		return err
+	}
+	msgs := make([]kafka.Message, 0, len(events))
+	for _, ev := range events {
+		raw, mErr := json.Marshal(ev)
+		if mErr != nil {
+			return mErr
+		}
+		msgs = append(msgs, kafka.Message{
+			Key:   []byte(ev.Symbol),
+			Value: raw,
+			Time:  time.Now().UTC(),
+		})
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	return writer.WriteMessages(ctx, msgs...)
+}
+
+func (s *SECFinancialEngine) getKafkaWriter() (*kafka.Writer, error) {
+	s.kafkaWriterMu.Lock()
+	defer s.kafkaWriterMu.Unlock()
+	if s.kafkaWriter != nil {
+		return s.kafkaWriter, nil
+	}
+	brokers := splitAndTrimCSV(s.cfg.KafkaBrokers)
+	if len(brokers) == 0 {
+		return nil, errors.New("kafka brokers are not configured")
+	}
+	topic := strings.TrimSpace(s.cfg.FilingsTopic)
+	if topic == "" {
+		return nil, errors.New("kafka filings topic is not configured")
+	}
+	s.kafkaWriter = &kafka.Writer{
+		Addr:         kafka.TCP(brokers...),
+		Topic:        topic,
+		Balancer:     &kafka.LeastBytes{},
+		RequiredAcks: kafka.RequireOne,
+		BatchSize:    200,
+		BatchTimeout: 200 * time.Millisecond,
+		Async:        false,
+	}
+	return s.kafkaWriter, nil
+}
+
+func (s *SECFinancialEngine) fetchForm4XML(ctx context.Context, fullURL string) (secForm4, error) {
+	var out secForm4
+	raw, err := s.fetchURLBytes(ctx, fullURL, "application/xml,text/xml,*/*")
+	if err != nil {
+		return out, err
+	}
+	if err := xml.Unmarshal(raw, &out); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func (s *SECFinancialEngine) ensureTimeseriesCached(ctx context.Context, symbol string, facts secCompanyFacts) error {
@@ -1254,6 +2083,24 @@ func buildLogoURL(siteURL string) string {
 	return "https://logo.clearbit.com/" + host
 }
 
+func buildLogoFallbackURL(siteURL string) string {
+	siteURL = strings.TrimSpace(siteURL)
+	if siteURL == "" {
+		return ""
+	}
+	u, err := url.Parse(siteURL)
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimSpace(strings.ToLower(u.Hostname()))
+	host = strings.TrimPrefix(host, "www.")
+	if host == "" {
+		return ""
+	}
+	// Lightweight fallback if the primary logo provider rate-limits.
+	return "https://www.google.com/s2/favicons?sz=128&domain=" + host
+}
+
 func (s *SECFinancialEngine) storeTimeseriesFromFacts(ctx context.Context, symbol string, facts secCompanyFacts) error {
 	extracted := s.extractTimeseriesRows(symbol, facts)
 	if len(extracted) == 0 {
@@ -1356,6 +2203,161 @@ func (s *SECFinancialEngine) bulkInsertFactorRowsSlice(ctx context.Context, rows
 	return s.bulkInsertFactorRows(ctx, rowsCh, batchSize)
 }
 
+func (s *SECFinancialEngine) bulkInsertFactorRowsSliceParallel(ctx context.Context, rows []factorRow, batchSize, workers int) (int64, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = 10000
+	}
+	if workers <= 0 {
+		workers = 4
+	}
+	batches := make(chan []byte, workers*2)
+	errCh := make(chan error, 1)
+	var total atomic.Int64
+	var wg sync.WaitGroup
+	workerFn := func() {
+		defer wg.Done()
+		query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
+		for batch := range batches {
+			if err := s.clickhouseExec(ctx, query, batch); err != nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+				return
+			}
+			lines := int64(bytes.Count(batch, []byte{'\n'}))
+			total.Add(lines)
+		}
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go workerFn()
+	}
+	sendErr := func(err error) (int64, error) {
+		close(batches)
+		wg.Wait()
+		return total.Load(), err
+	}
+	var buf bytes.Buffer
+	count := 0
+	for _, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return sendErr(err)
+		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+		count++
+		if count >= batchSize {
+			payload := make([]byte, buf.Len())
+			copy(payload, buf.Bytes())
+			select {
+			case err := <-errCh:
+				return sendErr(err)
+			case batches <- payload:
+			}
+			buf.Reset()
+			count = 0
+		}
+	}
+	if count > 0 {
+		payload := make([]byte, buf.Len())
+		copy(payload, buf.Bytes())
+		select {
+		case err := <-errCh:
+			return sendErr(err)
+		case batches <- payload:
+		}
+	}
+	close(batches)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return total.Load(), err
+	default:
+		return total.Load(), nil
+	}
+}
+
+func (s *SECFinancialEngine) bulkInsertRowsParallel(ctx context.Context, rows <-chan timeseriesRow, batchSize, workers int) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = 10000
+	}
+	if workers <= 0 {
+		workers = 4
+	}
+	batches := make(chan []byte, workers*2)
+	errCh := make(chan error, 1)
+	var total atomic.Int64
+	var wg sync.WaitGroup
+	workerFn := func() {
+		defer wg.Done()
+		query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.TimeseriesTable)
+		for batch := range batches {
+			if err := s.clickhouseExec(ctx, query, batch); err != nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+				return
+			}
+			lines := int64(bytes.Count(batch, []byte{'\n'}))
+			total.Add(lines)
+		}
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go workerFn()
+	}
+	sendErr := func(err error) (int64, error) {
+		close(batches)
+		wg.Wait()
+		return total.Load(), err
+	}
+	var buf bytes.Buffer
+	count := 0
+	for row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return sendErr(err)
+		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+		count++
+		if count >= batchSize {
+			payload := make([]byte, buf.Len())
+			copy(payload, buf.Bytes())
+			select {
+			case err := <-errCh:
+				return sendErr(err)
+			case batches <- payload:
+			}
+			buf.Reset()
+			count = 0
+		}
+	}
+	if count > 0 {
+		payload := make([]byte, buf.Len())
+		copy(payload, buf.Bytes())
+		select {
+		case err := <-errCh:
+			return sendErr(err)
+		case batches <- payload:
+		}
+	}
+	close(batches)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return total.Load(), err
+	default:
+		return total.Load(), nil
+	}
+}
+
 func (s *SECFinancialEngine) bulkInsertRows(ctx context.Context, rows <-chan timeseriesRow, batchSize int) (int64, error) {
 	if batchSize <= 0 {
 		batchSize = 5000
@@ -1421,6 +2423,10 @@ func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol str
 
 	revenueGrowth, _ := growthByConcepts(facts, []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"})
 	epsGrowth, _ := growthByConcepts(facts, []string{"EarningsPerShareBasic", "EarningsPerShareDiluted"})
+	asOfDate := latestFundamentalFiledDate(facts)
+	if asOfDate == "" {
+		asOfDate = time.Now().UTC().Format("2006-01-02")
+	}
 
 	marketCap := 0.0
 	if hasPrice && sharesOutstanding > 0 {
@@ -1441,7 +2447,8 @@ func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol str
 
 	row := map[string]any{
 		"symbol":               symbol,
-		"as_of_date":           time.Now().UTC().Format("2006-01-02"),
+		"as_of_date":           asOfDate,
+		"shares_outstanding":   sharesOutstanding,
 		"revenue":              revenueTTM,
 		"net_income":           netIncomeTTM,
 		"assets":               totalAssets,
@@ -1468,7 +2475,167 @@ func (s *SECFinancialEngine) storeFactorSnapshot(ctx context.Context, symbol str
 		return err
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
-	return s.clickhouseExec(ctx, query, append(raw, '\n'))
+	if err := s.clickhouseExec(ctx, query, append(raw, '\n')); err != nil {
+		return err
+	}
+	prevQuery := fmt.Sprintf(`SELECT
+price,market_cap,pe,pb,roe,roa,debt_to_equity,revenue_growth,eps_growth,profit_margin,asset_turnover
+FROM %s.%s
+WHERE symbol = {symbol:String}
+ORDER BY as_of_date DESC, ingested_at DESC
+LIMIT 1,1
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
+	prevRows, _ := s.clickhouseQueryJSONEachRow(ctx, prevQuery, map[string]string{"symbol": symbol})
+	if len(prevRows) > 0 {
+		deltas := buildFactorDeltasFromRow(symbol, asString(row["as_of_date"]), time.Now().UTC(), "sec_refresh", prevRows[0], row)
+		if err := s.insertFactorDeltas(ctx, deltas); err != nil {
+			return err
+		}
+	}
+	ft := factorTimeseriesRow{
+		Symbol:            symbol,
+		Timestamp:         time.Now().UTC().Format(time.RFC3339),
+		AsOfDate:          asString(row["as_of_date"]),
+		SharesOutstanding: toFloat(row["shares_outstanding"]),
+		Revenue:           toFloat(row["revenue"]),
+		NetIncome:         toFloat(row["net_income"]),
+		Assets:            toFloat(row["assets"]),
+		Liabilities:       toFloat(row["liabilities"]),
+		Equity:            toFloat(row["equity"]),
+		EPS:               toFloat(row["eps"]),
+		BookValuePerShare: toFloat(row["book_value_per_share"]),
+		Price:             toFloat(row["price"]),
+		MarketCap:         toFloat(row["market_cap"]),
+		PE:                toFloat(row["pe"]),
+		PB:                toFloat(row["pb"]),
+		ROE:               toFloat(row["roe"]),
+		ROA:               toFloat(row["roa"]),
+		DebtToEquity:      toFloat(row["debt_to_equity"]),
+		RevenueGrowth:     toFloat(row["revenue_growth"]),
+		EPSGrowth:         toFloat(row["eps_growth"]),
+		ProfitMargin:      toFloat(row["profit_margin"]),
+		AssetTurnover:     toFloat(row["asset_turnover"]),
+		UpdateSource:      "sec_refresh",
+		IngestedAt:        time.Now().UTC().Format(time.RFC3339),
+	}
+	return s.insertFactorTimeseriesRows(ctx, []factorTimeseriesRow{ft})
+}
+
+// UpdateRealtimeFactorsFromTrade recalculates price-sensitive factor fields from incoming trade ticks.
+func (s *SECFinancialEngine) UpdateRealtimeFactorsFromTrade(ctx context.Context, symbol string, price float64, eventTime int64) error {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" || price <= 0 {
+		return nil
+	}
+	// Auto-publish filing events stream in the background trade path (throttled per symbol).
+	_ = s.AutoPublishFilingEventsFromTrade(ctx, symbol)
+	ts := time.UnixMilli(eventTime).UTC()
+	if eventTime <= 0 {
+		ts = time.Now().UTC()
+	}
+	allowed, allowErr := s.allowRealtimeFactorUpdate(ctx, symbol, ts, 5*time.Second)
+	if allowErr != nil {
+		return allowErr
+	}
+	if !allowed {
+		return nil
+	}
+	query := fmt.Sprintf(`SELECT
+as_of_date,shares_outstanding,revenue,net_income,assets,liabilities,equity,eps,book_value_per_share,
+price,market_cap,pe,pb,roe,roa,debt_to_equity,revenue_growth,eps_growth,profit_margin,asset_turnover
+FROM %s.%s
+WHERE symbol = {symbol:String}
+ORDER BY as_of_date DESC, ingested_at DESC
+LIMIT 1
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	prev := rows[0]
+	sharesOutstanding := toFloat(prev["shares_outstanding"])
+	prevMarketCap := toFloat(prev["market_cap"])
+	marketCap := prevMarketCap
+	if sharesOutstanding > 0 {
+		marketCap = sharesOutstanding * price
+	}
+	eps := toFloat(prev["eps"])
+	bvps := toFloat(prev["book_value_per_share"])
+	pe := 0.0
+	if eps > 0 {
+		pe = price / eps
+	}
+	pb := 0.0
+	if bvps > 0 {
+		pb = price / bvps
+	}
+	asOfDate := strings.TrimSpace(asString(prev["as_of_date"]))
+	if asOfDate == "" {
+		asOfDate = ts.Format("2006-01-02")
+	}
+	row := factorRow{
+		Symbol:            symbol,
+		AsOfDate:          asOfDate,
+		SharesOutstanding: sharesOutstanding,
+		Revenue:           toFloat(prev["revenue"]),
+		NetIncome:         toFloat(prev["net_income"]),
+		Assets:            toFloat(prev["assets"]),
+		Liabilities:       toFloat(prev["liabilities"]),
+		Equity:            toFloat(prev["equity"]),
+		EPS:               eps,
+		BookValuePerShare: bvps,
+		Price:             price,
+		MarketCap:         marketCap,
+		PE:                pe,
+		PB:                pb,
+		ROE:               toFloat(prev["roe"]),
+		ROA:               toFloat(prev["roa"]),
+		DebtToEquity:      toFloat(prev["debt_to_equity"]),
+		RevenueGrowth:     toFloat(prev["revenue_growth"]),
+		EPSGrowth:         toFloat(prev["eps_growth"]),
+		ProfitMargin:      toFloat(prev["profit_margin"]),
+		AssetTurnover:     toFloat(prev["asset_turnover"]),
+		IngestedAt:        time.Now().UTC().Format(time.RFC3339),
+	}
+	raw, mErr := json.Marshal(row)
+	if mErr != nil {
+		return mErr
+	}
+	insertFactorsQuery := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.FactorsTable)
+	if err := s.clickhouseExec(ctx, insertFactorsQuery, append(raw, '\n')); err != nil {
+		return err
+	}
+	deltas := buildFactorDeltasFromFactor(symbol, asOfDate, ts, "trade_recalc", prev, row)
+	if err := s.insertFactorDeltas(ctx, deltas); err != nil {
+		return err
+	}
+	tsRow := factorTimeseriesRow{
+		Symbol:            row.Symbol,
+		Timestamp:         ts.Format(time.RFC3339),
+		AsOfDate:          row.AsOfDate,
+		SharesOutstanding: row.SharesOutstanding,
+		Revenue:           row.Revenue,
+		NetIncome:         row.NetIncome,
+		Assets:            row.Assets,
+		Liabilities:       row.Liabilities,
+		Equity:            row.Equity,
+		EPS:               row.EPS,
+		BookValuePerShare: row.BookValuePerShare,
+		Price:             row.Price,
+		MarketCap:         row.MarketCap,
+		PE:                row.PE,
+		PB:                row.PB,
+		ROE:               row.ROE,
+		ROA:               row.ROA,
+		DebtToEquity:      row.DebtToEquity,
+		RevenueGrowth:     row.RevenueGrowth,
+		EPSGrowth:         row.EPSGrowth,
+		ProfitMargin:      row.ProfitMargin,
+		AssetTurnover:     row.AssetTurnover,
+		UpdateSource:      "trade_recalc",
+		IngestedAt:        time.Now().UTC().Format(time.RFC3339),
+	}
+	return s.insertFactorTimeseriesRows(ctx, []factorTimeseriesRow{tsRow})
 }
 
 func (s *SECFinancialEngine) buildFactorRow(ctx context.Context, symbol string, facts secCompanyFacts) (factorRow, error) {
@@ -1530,6 +2697,7 @@ func (s *SECFinancialEngine) buildFactorRow(ctx context.Context, symbol string, 
 	return factorRow{
 		Symbol:            symbol,
 		AsOfDate:          asOfDate,
+		SharesOutstanding: sharesOutstanding,
 		Revenue:           revenueTTM,
 		NetIncome:         netIncomeTTM,
 		Assets:            totalAssets,
@@ -1638,6 +2806,95 @@ func (s *SECFinancialEngine) bulkInsertFactorRows(ctx context.Context, rows <-ch
 		return total, err
 	}
 	return total, nil
+}
+
+func (s *SECFinancialEngine) insertFactorTimeseriesRows(ctx context.Context, rows []factorTimeseriesRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	for _, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, s.cfg.FactorTimeseriesTable)
+	return s.clickhouseExec(ctx, query, []byte(b.String()))
+}
+
+func (s *SECFinancialEngine) insertFactorDeltas(ctx context.Context, rows []factorDeltaRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	for _, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.cfg.ClickHouseDatabase, defaultFactorDeltasTable)
+	return s.clickhouseExec(ctx, query, []byte(b.String()))
+}
+
+func buildFactorDeltasFromFactor(symbol, asOfDate string, ts time.Time, source string, prev map[string]any, next factorRow) []factorDeltaRow {
+	nextMap := map[string]float64{
+		"price":          next.Price,
+		"market_cap":     next.MarketCap,
+		"pe":             next.PE,
+		"pb":             next.PB,
+		"roe":            next.ROE,
+		"roa":            next.ROA,
+		"debt_to_equity": next.DebtToEquity,
+		"revenue_growth": next.RevenueGrowth,
+		"eps_growth":     next.EPSGrowth,
+		"profit_margin":  next.ProfitMargin,
+		"asset_turnover": next.AssetTurnover,
+	}
+	return buildFactorDeltas(symbol, asOfDate, ts, source, prev, nextMap)
+}
+
+func buildFactorDeltasFromRow(symbol, asOfDate string, ts time.Time, source string, prev map[string]any, next map[string]any) []factorDeltaRow {
+	nextMap := map[string]float64{
+		"price":          toFloat(next["price"]),
+		"market_cap":     toFloat(next["market_cap"]),
+		"pe":             toFloat(next["pe"]),
+		"pb":             toFloat(next["pb"]),
+		"roe":            toFloat(next["roe"]),
+		"roa":            toFloat(next["roa"]),
+		"debt_to_equity": toFloat(next["debt_to_equity"]),
+		"revenue_growth": toFloat(next["revenue_growth"]),
+		"eps_growth":     toFloat(next["eps_growth"]),
+		"profit_margin":  toFloat(next["profit_margin"]),
+		"asset_turnover": toFloat(next["asset_turnover"]),
+	}
+	return buildFactorDeltas(symbol, asOfDate, ts, source, prev, nextMap)
+}
+
+func buildFactorDeltas(symbol, asOfDate string, ts time.Time, source string, prev map[string]any, next map[string]float64) []factorDeltaRow {
+	out := make([]factorDeltaRow, 0, len(next))
+	for field, newValue := range next {
+		oldValue := toFloat(prev[field])
+		if almostEqualFloat(oldValue, newValue) {
+			continue
+		}
+		out = append(out, factorDeltaRow{
+			Symbol:       symbol,
+			Timestamp:    ts.UTC().Format(time.RFC3339),
+			AsOfDate:     asOfDate,
+			Field:        field,
+			OldValue:     oldValue,
+			NewValue:     newValue,
+			UpdateSource: source,
+			IngestedAt:   time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	return out
 }
 
 func growthByConcepts(facts secCompanyFacts, concepts []string) (float64, bool) {
@@ -1968,37 +3225,57 @@ func (s *SECFinancialEngine) getLatestTradePriceFromRedis(ctx context.Context, s
 		return 0, false, nil
 	}
 
-	stream := strings.TrimSpace(s.cfg.TradeStreamKey)
-	if stream == "" {
-		return 0, false, nil
+	streams := []string{}
+	primary := strings.TrimSpace(s.cfg.TradeStreamKey)
+	if primary != "" {
+		streams = append(streams, primary)
 	}
-	for _, candidate := range symbolLookupCandidates(symbol) {
-		raw, err := s.redisClient.HGet(ctx, stream, candidate).Result()
-		if err != nil {
-			if errors.Is(err, redis.Nil) {
+	// Backward compatibility for legacy deployments and provider-specific websocket keys.
+	streams = append(
+		streams,
+		"market.trades.latest",
+		"market.alpaca.latest_price",
+		"market.finnhub.latest_price",
+		"market.latest_price",
+	)
+	seen := map[string]struct{}{}
+	for _, stream := range streams {
+		stream = strings.TrimSpace(stream)
+		if stream == "" {
+			continue
+		}
+		if _, ok := seen[stream]; ok {
+			continue
+		}
+		seen[stream] = struct{}{}
+		for _, candidate := range symbolLookupCandidates(symbol) {
+			raw, err := s.redisClient.HGet(ctx, stream, candidate).Result()
+			if err != nil {
+				if errors.Is(err, redis.Nil) {
+					continue
+				}
+				return 0, false, err
+			}
+			if strings.TrimSpace(raw) == "" {
 				continue
 			}
-			return 0, false, err
-		}
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		// Fast path: if value is directly numeric (HSET market.price AAPL 191.22).
-		if direct, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && direct > 0 {
-			return direct, true, nil
-		}
+			// Fast path: if value is directly numeric (HSET market.price AAPL 191.22).
+			if direct, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && direct > 0 {
+				return direct, true, nil
+			}
 
-		payload := map[string]any{}
-		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-			return 0, false, err
-		}
-		eventType := strings.TrimSpace(strings.ToLower(asString(payload["event_type"])))
-		if eventType != "" && eventType != "t" {
-			continue
-		}
-		price, ok := asFloat(payload["price"])
-		if ok && price > 0 {
-			return price, true, nil
+			payload := map[string]any{}
+			if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+				return 0, false, err
+			}
+			eventType := strings.TrimSpace(strings.ToLower(asString(payload["event_type"])))
+			if eventType != "" && eventType != "t" {
+				continue
+			}
+			price, ok := asFloat(payload["price"])
+			if ok && price > 0 {
+				return price, true, nil
+			}
 		}
 	}
 	return 0, false, nil
@@ -2032,6 +3309,35 @@ func (s *SECFinancialEngine) setCachedJSON(ctx context.Context, key, raw string,
 	compressed, err := gzipCompress([]byte(raw))
 	if err != nil {
 		_ = s.redisClient.Set(ctx, key, raw, ttl).Err()
+		return
+	}
+	_ = s.redisClient.Set(ctx, key, compressed, ttl).Err()
+}
+
+func (s *SECFinancialEngine) getCachedBytes(ctx context.Context, key string) ([]byte, bool) {
+	if s.redisClient == nil || strings.TrimSpace(key) == "" {
+		return nil, false
+	}
+	raw, err := s.redisClient.Get(ctx, key).Bytes()
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	if decoded, derr := gzipDecompressBytes(raw); derr == nil && len(decoded) > 0 {
+		return decoded, true
+	}
+	return raw, true
+}
+
+func (s *SECFinancialEngine) setCachedBytes(ctx context.Context, key string, data []byte, ttl time.Duration) {
+	if s.redisClient == nil || strings.TrimSpace(key) == "" || len(data) == 0 {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	compressed, err := gzipCompress(data)
+	if err != nil {
+		_ = s.redisClient.Set(ctx, key, data, ttl).Err()
 		return
 	}
 	_ = s.redisClient.Set(ctx, key, compressed, ttl).Err()
@@ -2083,6 +3389,145 @@ func rowsLen(rows []map[string]any) int {
 	return len(rows)
 }
 
+func safeAt(values []string, idx int) string {
+	if idx < 0 || idx >= len(values) {
+		return ""
+	}
+	return values[idx]
+}
+
+type yearQuarter struct {
+	Year    int
+	Quarter int
+}
+
+func insiderDatasetQuarters(fromTS, toTS time.Time) []yearQuarter {
+	now := time.Now().UTC()
+	if toTS.IsZero() || toTS.After(now) {
+		toTS = now
+	}
+	if fromTS.IsZero() {
+		fromTS = toTS.AddDate(0, -6, 0)
+	}
+	if fromTS.After(toTS) {
+		fromTS, toTS = toTS, fromTS
+	}
+	start := time.Date(fromTS.Year(), quarterStartMonth(fromTS), 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(toTS.Year(), quarterStartMonth(toTS), 1, 0, 0, 0, 0, time.UTC)
+	out := make([]yearQuarter, 0, 8)
+	for d := start; !d.After(end); d = d.AddDate(0, 3, 0) {
+		out = append(out, yearQuarter{Year: d.Year(), Quarter: quarterNumber(d)})
+	}
+	// SEC often publishes with some delay; include previous quarter for resiliency.
+	if len(out) > 0 {
+		first := out[0]
+		prev := previousQuarter(first)
+		out = append([]yearQuarter{prev}, out...)
+	}
+	// Keep work bounded for large ranges.
+	if len(out) > 12 {
+		out = out[len(out)-12:]
+	}
+	return out
+}
+
+func quarterStartMonth(t time.Time) time.Month {
+	switch {
+	case t.Month() <= 3:
+		return 1
+	case t.Month() <= 6:
+		return 4
+	case t.Month() <= 9:
+		return 7
+	default:
+		return 10
+	}
+}
+
+func quarterNumber(t time.Time) int {
+	switch {
+	case t.Month() <= 3:
+		return 1
+	case t.Month() <= 6:
+		return 2
+	case t.Month() <= 9:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func previousQuarter(q yearQuarter) yearQuarter {
+	if q.Quarter > 1 {
+		return yearQuarter{Year: q.Year, Quarter: q.Quarter - 1}
+	}
+	return yearQuarter{Year: q.Year - 1, Quarter: 4}
+}
+
+func cleanAccession(v string) string {
+	return strings.ReplaceAll(strings.TrimSpace(v), "-", "")
+}
+
+func normalizeSecDate(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		return t.Format("2006-01-02")
+	}
+	if t, err := time.Parse("02-Jan-2006", raw); err == nil {
+		return t.Format("2006-01-02")
+	}
+	if t, err := time.Parse("02-JAN-2006", strings.ToUpper(raw)); err == nil {
+		return t.Format("2006-01-02")
+	}
+	return raw
+}
+
+func mapTransactionCode(code string) string {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	switch code {
+	case "P":
+		return "Buy"
+	case "S":
+		return "Sell"
+	default:
+		return "Unknown"
+	}
+}
+
+func parseFlexibleFloat(raw string) float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	raw = strings.ReplaceAll(raw, ",", "")
+	f, _ := strconv.ParseFloat(raw, 64)
+	return f
+}
+
+func minInt(values ...int) int {
+	if len(values) == 0 {
+		return 0
+	}
+	m := values[0]
+	for i := 1; i < len(values); i++ {
+		if values[i] < m {
+			m = values[i]
+		}
+	}
+	return m
+}
+
+func almostEqualFloat(a, b float64) bool {
+	const eps = 1e-9
+	if a > b {
+		return a-b <= eps
+	}
+	return b-a <= eps
+}
+
 func uniqueSymbols(symbols []string) []string {
 	set := make(map[string]struct{}, len(symbols))
 	for _, symbol := range symbols {
@@ -2121,6 +3566,82 @@ func symbolLookupCandidates(symbol string) []string {
 	return candidates
 }
 
+func splitAndTrimCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		v := strings.TrimSpace(p)
+		if v == "" {
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *SECFinancialEngine) allowRealtimeFactorUpdate(ctx context.Context, symbol string, now time.Time, minInterval time.Duration) (bool, error) {
+	if minInterval <= 0 {
+		minInterval = 5 * time.Second
+	}
+	if s.redisClient != nil {
+		key := "sec:factor_update:v1:" + normalizeSymbol(symbol)
+		ok, err := s.redisClient.SetNX(ctx, key, now.UnixMilli(), minInterval).Result()
+		if err != nil {
+			return false, err
+		}
+		return ok, nil
+	}
+
+	s.realtimeFactorMu.Lock()
+	defer s.realtimeFactorMu.Unlock()
+	last, exists := s.lastRealtimeFactorPush[symbol]
+	if exists && now.Sub(last) < minInterval {
+		return false, nil
+	}
+	s.lastRealtimeFactorPush[symbol] = now
+	return true, nil
+}
+
+func (s *SECFinancialEngine) allowRealtimeFilingPublish(ctx context.Context, symbol string, now time.Time, minInterval time.Duration) (bool, error) {
+	if minInterval <= 0 {
+		minInterval = 24 * time.Hour
+	}
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return false, nil
+	}
+	if s.redisClient != nil {
+		key := "sec:filings_publish:v1:" + symbol
+		ok, err := s.redisClient.SetNX(ctx, key, now.UnixMilli(), minInterval).Result()
+		if err != nil {
+			return false, err
+		}
+		return ok, nil
+	}
+	s.realtimeFilingMu.Lock()
+	defer s.realtimeFilingMu.Unlock()
+	last, exists := s.lastRealtimeFilingPush[symbol]
+	if exists && now.Sub(last) < minInterval {
+		return false, nil
+	}
+	s.lastRealtimeFilingPush[symbol] = now
+	return true, nil
+}
+
+func (s *SECFinancialEngine) clearRealtimeFilingPublishGate(ctx context.Context, symbol string) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return
+	}
+	if s.redisClient != nil {
+		_ = s.redisClient.Del(ctx, "sec:filings_publish:v1:"+symbol).Err()
+		return
+	}
+	s.realtimeFilingMu.Lock()
+	defer s.realtimeFilingMu.Unlock()
+	delete(s.lastRealtimeFilingPush, symbol)
+}
+
 func gzipCompress(data []byte) ([]byte, error) {
 	var b bytes.Buffer
 	zw := gzip.NewWriter(&b)
@@ -2145,4 +3666,13 @@ func gzipDecompress(data []byte) (string, error) {
 		return "", err
 	}
 	return string(decoded), nil
+}
+
+func gzipDecompressBytes(data []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
 }

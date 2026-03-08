@@ -53,56 +53,177 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 func (c *ClickHouseRecordStore) Setup(ctx context.Context) error {
 	queries := []string{
 		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
-provider String,
-category String,
-endpoint String,
-symbol String,
-payload String,
-payload_hash String,
-fetched_at String
-) ENGINE = ReplacingMergeTree(fetched_at)
-ORDER BY (provider, category, endpoint, symbol)`, c.database, c.restTable),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamentals_timeseries (
-symbol String,
+symbol String CODEC(ZSTD(3)),
 concept LowCardinality(String),
-value Float64,
-fiscal_year UInt16,
+value Float64 CODEC(ZSTD(3)),
+fiscal_year UInt16 CODEC(Delta(2), ZSTD(3)),
 fiscal_period LowCardinality(String),
-end_date Date,
-filed_date Date,
+end_date Date CODEC(Delta(2), ZSTD(3)),
+filed_date Date CODEC(Delta(2), ZSTD(3)),
 form LowCardinality(String),
 taxonomy LowCardinality(String),
 unit LowCardinality(String),
-ingested_at DateTime
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(end_date)
-ORDER BY (symbol, concept, end_date)`, c.database),
+ORDER BY (symbol, concept, end_date)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamental_factors (
-symbol String,
-as_of_date Date,
-revenue Float64,
-net_income Float64,
-assets Float64,
-liabilities Float64,
-equity Float64,
-eps Float64,
-book_value_per_share Float64,
-price Float64,
-market_cap Float64,
-pe Float64,
-pb Float64,
-roe Float64,
-roa Float64,
-debt_to_equity Float64,
-revenue_growth Float64,
-eps_growth Float64,
-profit_margin Float64,
-asset_turnover Float64,
-ingested_at DateTime
+symbol String CODEC(ZSTD(3)),
+as_of_date Date CODEC(Delta(2), ZSTD(3)),
+shares_outstanding Float64 CODEC(ZSTD(3)),
+revenue Float64 CODEC(ZSTD(3)),
+net_income Float64 CODEC(ZSTD(3)),
+assets Float64 CODEC(ZSTD(3)),
+liabilities Float64 CODEC(ZSTD(3)),
+equity Float64 CODEC(ZSTD(3)),
+eps Float64 CODEC(ZSTD(3)),
+book_value_per_share Float64 CODEC(ZSTD(3)),
+price Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+roa Float64 CODEC(ZSTD(3)),
+debt_to_equity Float64 CODEC(ZSTD(3)),
+revenue_growth Float64 CODEC(ZSTD(3)),
+eps_growth Float64 CODEC(ZSTD(3)),
+profit_margin Float64 CODEC(ZSTD(3)),
+asset_turnover Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(as_of_date)
-ORDER BY (symbol, as_of_date)`, c.database),
+ORDER BY (symbol, as_of_date)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_timeseries (
+symbol String CODEC(ZSTD(3)),
+ts DateTime CODEC(Delta(4), ZSTD(3)),
+as_of_date Date CODEC(Delta(2), ZSTD(3)),
+shares_outstanding Float64 CODEC(ZSTD(3)),
+revenue Float64 CODEC(ZSTD(3)),
+net_income Float64 CODEC(ZSTD(3)),
+assets Float64 CODEC(ZSTD(3)),
+liabilities Float64 CODEC(ZSTD(3)),
+equity Float64 CODEC(ZSTD(3)),
+eps Float64 CODEC(ZSTD(3)),
+book_value_per_share Float64 CODEC(ZSTD(3)),
+price Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+roa Float64 CODEC(ZSTD(3)),
+debt_to_equity Float64 CODEC(ZSTD(3)),
+revenue_growth Float64 CODEC(ZSTD(3)),
+eps_growth Float64 CODEC(ZSTD(3)),
+profit_margin Float64 CODEC(ZSTD(3)),
+asset_turnover Float64 CODEC(ZSTD(3)),
+update_source LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toDate(ts)
+ORDER BY (symbol, ts)
+TTL ts + INTERVAL 180 DAY
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_deltas (
+symbol String CODEC(ZSTD(3)),
+ts DateTime CODEC(Delta(4), ZSTD(3)),
+as_of_date Date CODEC(Delta(2), ZSTD(3)),
+field LowCardinality(String),
+old_value Float64 CODEC(ZSTD(3)),
+new_value Float64 CODEC(ZSTD(3)),
+update_source LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = MergeTree
+PARTITION BY toDate(ts)
+ORDER BY (symbol, ts, field)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_agg_1m (
+symbol String,
+bucket DateTime,
+pe_avg_state AggregateFunction(avg, Float64),
+pe_std_state AggregateFunction(stddevSamp, Float64),
+pb_avg_state AggregateFunction(avg, Float64),
+pb_std_state AggregateFunction(stddevSamp, Float64),
+price_avg_state AggregateFunction(avg, Float64),
+price_std_state AggregateFunction(stddevSamp, Float64),
+samples_state AggregateFunction(count, UInt64)
+) ENGINE = AggregatingMergeTree
+PARTITION BY toDate(bucket)
+ORDER BY (symbol, bucket)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_agg_5m (
+symbol String,
+bucket DateTime,
+pe_avg_state AggregateFunction(avg, Float64),
+pe_std_state AggregateFunction(stddevSamp, Float64),
+pb_avg_state AggregateFunction(avg, Float64),
+pb_std_state AggregateFunction(stddevSamp, Float64),
+price_avg_state AggregateFunction(avg, Float64),
+price_std_state AggregateFunction(stddevSamp, Float64),
+samples_state AggregateFunction(count, UInt64)
+) ENGINE = AggregatingMergeTree
+PARTITION BY toDate(bucket)
+ORDER BY (symbol, bucket)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_agg_1h (
+symbol String,
+bucket DateTime,
+pe_avg_state AggregateFunction(avg, Float64),
+pe_std_state AggregateFunction(stddevSamp, Float64),
+pb_avg_state AggregateFunction(avg, Float64),
+pb_std_state AggregateFunction(stddevSamp, Float64),
+price_avg_state AggregateFunction(avg, Float64),
+price_std_state AggregateFunction(stddevSamp, Float64),
+samples_state AggregateFunction(count, UInt64)
+) ENGINE = AggregatingMergeTree
+PARTITION BY toDate(bucket)
+ORDER BY (symbol, bucket)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1m
+TO %s.factor_agg_1m AS
+SELECT
+symbol,
+toStartOfMinute(ts) AS bucket,
+avgState(pe) AS pe_avg_state,
+stddevSampState(pe) AS pe_std_state,
+avgState(pb) AS pb_avg_state,
+stddevSampState(pb) AS pb_std_state,
+avgState(price) AS price_avg_state,
+stddevSampState(price) AS price_std_state,
+countState() AS samples_state
+FROM %s.factor_timeseries
+GROUP BY symbol, bucket`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_5m
+TO %s.factor_agg_5m AS
+SELECT
+symbol,
+toStartOfInterval(ts, INTERVAL 5 minute) AS bucket,
+avgState(pe) AS pe_avg_state,
+stddevSampState(pe) AS pe_std_state,
+avgState(pb) AS pb_avg_state,
+stddevSampState(pb) AS pb_std_state,
+avgState(price) AS price_avg_state,
+stddevSampState(price) AS price_std_state,
+countState() AS samples_state
+FROM %s.factor_timeseries
+GROUP BY symbol, bucket`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1h
+TO %s.factor_agg_1h AS
+SELECT
+symbol,
+toStartOfHour(ts) AS bucket,
+avgState(pe) AS pe_avg_state,
+stddevSampState(pe) AS pe_std_state,
+avgState(pb) AS pb_avg_state,
+stddevSampState(pb) AS pb_std_state,
+avgState(price) AS price_avg_state,
+stddevSampState(price) AS price_std_state,
+countState() AS samples_state
+FROM %s.factor_timeseries
+GROUP BY symbol, bucket`, c.database, c.database, c.database),
+		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS assets Float64", c.database),
@@ -111,11 +232,26 @@ ORDER BY (symbol, as_of_date)`, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS eps Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS book_value_per_share Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS debt_to_equity Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_timeseries ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
+	}
+	if err := c.createRestTable(ctx); err != nil {
+		return err
 	}
 	for _, q := range queries {
 		if err := c.exec(ctx, q, nil); err != nil {
 			return err
 		}
+	}
+	optional := []string{
+		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
+ADD PROJECTION IF NOT EXISTS factor_screen
+(
+SELECT symbol, as_of_date, roe, pb, pe, debt_to_equity
+ORDER BY (roe, pb, pe)
+)`, c.database),
+	}
+	for _, q := range optional {
+		_ = c.exec(ctx, q, nil)
 	}
 	return nil
 }
@@ -172,7 +308,9 @@ bid Float64,
 ask Float64,
 quality String
 ) ENGINE = MergeTree
-ORDER BY (symbol, event_time, sequence)`, c.database, table)
+PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
+ORDER BY (symbol, event_time, sequence)
+SETTINGS index_granularity = 8192`, c.database, table)
 	return c.exec(ctx, query, nil)
 }
 
@@ -214,6 +352,36 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 }
 
 func (c *ClickHouseRecordStore) Close() error { return nil }
+
+func (c *ClickHouseRecordStore) createRestTable(ctx context.Context) error {
+	jsonDDL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+provider String CODEC(ZSTD(3)),
+category String CODEC(ZSTD(3)),
+endpoint String CODEC(ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+payload JSON,
+payload_hash String CODEC(ZSTD(3)),
+fetched_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(fetched_at)
+ORDER BY (provider, category, endpoint, symbol)
+SETTINGS index_granularity = 8192`, c.database, c.restTable)
+	if err := c.exec(ctx, jsonDDL, nil); err == nil {
+		return nil
+	}
+	// Backward-compatible fallback for older ClickHouse versions.
+	fallbackDDL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+provider String CODEC(ZSTD(3)),
+category String CODEC(ZSTD(3)),
+endpoint String CODEC(ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+payload String CODEC(ZSTD(3)),
+payload_hash String CODEC(ZSTD(3)),
+fetched_at String CODEC(ZSTD(3))
+) ENGINE = ReplacingMergeTree(fetched_at)
+ORDER BY (provider, category, endpoint, symbol)
+SETTINGS index_granularity = 8192`, c.database, c.restTable)
+	return c.exec(ctx, fallbackDDL, nil)
+}
 
 func gzipCompressBytes(data []byte) ([]byte, error) {
 	var b bytes.Buffer

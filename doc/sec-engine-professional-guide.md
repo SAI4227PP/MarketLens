@@ -73,7 +73,8 @@ Company Metadata Parser       XBRL Facts Parser
 
 ## 4. Production Controls
 ### 4.1 Rate limiting
-- request pacing via `time.Tick(120 * time.Millisecond)` in `getJSON`
+- request pacing via `time.NewTicker(120 * time.Millisecond)` in engine initialization
+- ticker channel is consumed by `getJSON`
 - enforces SEC-safe request cadence
 
 ### 4.2 Retry policy
@@ -106,6 +107,9 @@ Registered SEC endpoints:
 - `/v1/sec/company-profile`
 - `/v1/sec/basic-financials`
 - `/v1/sec/fundamentals/timeseries`
+- `/v1/sec/insider-transactions`
+- `/v1/sec/insider-sentiment`
+- `/v1/sec/filings` (GET)
 - `/v1/sec/stocks/screener`
 - `/v1/sec/universe/load/start` (POST)
 - `/v1/sec/universe/load/stop` (POST)
@@ -284,6 +288,14 @@ Sample response:
     {
       "symbol": "AAPL",
       "as_of_date": "2025-01-31",
+      "shares_outstanding": 15123000000,
+      "revenue": 395321000000,
+      "net_income": 100145000000,
+      "assets": 352583000000,
+      "liabilities": 289741000000,
+      "equity": 62842000000,
+      "eps": 6.58,
+      "book_value_per_share": 4.16,
       "price": 198.33,
       "market_cap": 2989257150000,
       "pe": 30.14,
@@ -299,6 +311,14 @@ Sample response:
     {
       "symbol": "MSFT",
       "as_of_date": "2025-01-30",
+      "shares_outstanding": 7420000000,
+      "revenue": 254120000000,
+      "net_income": 91700000000,
+      "assets": 478200000000,
+      "liabilities": 162900000000,
+      "equity": 315300000000,
+      "eps": 11.77,
+      "book_value_per_share": 32.23,
       "price": 416.75,
       "market_cap": 3095000000000,
       "pe": 35.42,
@@ -315,7 +335,109 @@ Sample response:
 }
 ```
 
-### 5.7 Point-in-time price join for factors
+### 5.7 Insider transactions (SEC Form 4)
+- Engine method: `FetchInsiderTransactions`
+- Endpoint: `/v1/sec/insider-transactions`
+- Query params:
+- `symbol` (required)
+- `from` (optional `YYYY-MM-DD`)
+- `to` (optional `YYYY-MM-DD`)
+Sample response:
+```json
+{
+  "symbol": "AAPL",
+  "data": [
+    {
+      "symbol": "AAPL",
+      "insider": "Timothy D. Cook",
+      "transactionType": "Buy",
+      "shares": 50000,
+      "price": 185.2,
+      "date": "2026-03-01",
+      "ownershipType": "Direct",
+      "form": "4",
+      "transactionCode": "P",
+      "securityTitle": "Common Stock",
+      "filedDate": "2026-03-02",
+      "source": "sec"
+    }
+  ]
+}
+```
+
+### 5.8 Insider sentiment
+- Engine method: `FetchInsiderSentiment`
+- Endpoint: `/v1/sec/insider-sentiment`
+- Derived from SEC Form 4 transaction stream
+Sample response:
+```json
+{
+  "symbol": "AAPL",
+  "metric": {
+    "insider_buy_volume": 125000,
+    "insider_buy_ratio": 0.71,
+    "insider_sell_pressure": 0.29,
+    "buy_count": 4,
+    "sell_count": 2
+  }
+}
+```
+
+### 5.9 SEC filing events stream (10-K / 10-Q / 8-K)
+- Engine method: `PublishFilingEvents` (automatic) + `FetchAllFilings` (API read)
+- Endpoint: `/v1/sec/filings` (`GET`)
+- Query params:
+- `symbol` (required)
+- `from` (optional `YYYY-MM-DD`)
+- `to` (optional `YYYY-MM-DD`)
+- `limit` (optional; all available recent filings when omitted)
+- Source: `submissions/CIK{cik}.json`
+- Kafka topic: `market.sec.filings` (configurable)
+- Auto trigger:
+- when websocket ingestion is running and SEC engine mode is enabled, trade flow calls a throttled auto-publisher (`<=1 publish per symbol per 24h`)
+- `GET` response returns all available recent filings for the stock from SEC submissions feed (not only 10-K/10-Q/8-K).
+Sample `GET /v1/sec/filings?symbol=AAPL&limit=2` response:
+```json
+{
+  "symbol": "AAPL",
+  "cik": "0000320193",
+  "count": 2,
+  "data": [
+    {
+      "symbol": "AAPL",
+      "cik": "0000320193",
+      "form": "8-K",
+      "filed": "2026-03-05",
+      "accession": "0000320193-26-000045",
+      "primaryDocument": "aapl-20260305x8k.htm",
+      "source": "sec_submissions"
+    },
+    {
+      "symbol": "AAPL",
+      "cik": "0000320193",
+      "form": "10-Q",
+      "filed": "2026-02-01",
+      "accession": "0000320193-26-000012",
+      "primaryDocument": "aapl-20251228x10q.htm",
+      "source": "sec_submissions"
+    }
+  ]
+}
+```
+
+Sample Kafka event payload (`market.sec.filings`):
+```json
+{
+  "symbol": "AAPL",
+  "cik": "0000320193",
+  "form": "10-K",
+  "filed": "2026-02-01",
+  "accession": "0000320193-26-000012",
+  "source": "sec_submissions"
+}
+```
+
+### 5.10 Point-in-time price join for factors
 - factor snapshots use historical trade price as-of the factor date (filing date), not only latest price
 - primary lookup:
 - ClickHouse ticks table (`event_type='t'`, latest `event_time <= as_of_date`)
@@ -348,7 +470,7 @@ Persistence adapter:
 - key structure via `RedisRecordStore`
 - hot cache with configurable TTL
 - SEC market-cap lookup uses a separate latest-price hash key populated by websocket ingestion:
-- hash key example: `market.finnhub.latest_price`
+- hash key example: `market.price`
 - field: `<SYMBOL>` (example `AAPL`)
 - value: JSON payload containing `symbol`, `event_type`, `event_time`, `price`, and metadata
 - SEC facts response cache stores gzip-compressed JSON blobs keyed by versioned CIK keys
@@ -364,6 +486,8 @@ Persistence adapter:
 - default table name configurable by `SEC_CLICKHOUSE_TIMESERIES_TABLE`
 - `fundamental_factors` table for screening/ranking
 - default table name configurable by `SEC_CLICKHOUSE_FACTORS_TABLE`
+- `factor_timeseries` table for historical factor snapshots (backtesting/momentum)
+- default table name configurable by `SEC_CLICKHOUSE_FACTOR_TIMESERIES_TABLE`
 - `fundamentals_timeseries` schema optimizations:
 - `ReplacingMergeTree(ingested_at)`
 - `PARTITION BY toYear(end_date)`
@@ -373,6 +497,19 @@ Persistence adapter:
 - base: `revenue`, `net_income`, `assets`, `liabilities`, `equity`, `eps`, `book_value_per_share`
 - valuation/profitability: `price`, `market_cap`, `pe`, `pb`, `roe`, `roa`, `debt_to_equity`, `profit_margin`, `asset_turnover`
 - growth: `revenue_growth`, `eps_growth`
+- `factor_timeseries` stores the same factor columns plus:
+- `ts` (event/snapshot timestamp)
+- `update_source` (`sec_refresh` or `trade_recalc`)
+- recommended partition/order (new deployments):
+- `PARTITION BY toDate(ts)`
+- `ORDER BY (symbol, ts)`
+- `factor_deltas` stores change-only updates for factor fields (`field`, `old_value`, `new_value`)
+- `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h` store aggregate states for:
+- `pe` avg/std
+- `pb` avg/std
+- `price` avg/std
+- sample count
+- materialized views continuously populate aggregates from `factor_timeseries`
 
 ## 9. Batch Ingestion (Fund-Style)
 Implementation:
@@ -389,7 +526,7 @@ Pipeline behavior:
 - compute factor snapshot (from TTM/latest + latest Redis price if available)
 - bulk insert `fundamental_factors`
 - return run summary:
-- `totalSymbols`, `fetched`, `failed`, `rowsInserted`, `factorRowsInserted`
+- `totalSymbols`, `succeeded`, `failed`, `rowsInserted`, `factorRowsInserted`
 
 ### 9.1 Global stock universe loader
 - async control APIs:
@@ -402,6 +539,19 @@ Pipeline behavior:
 - `fundamentals_timeseries`
 - `fundamental_factors`
 - then query via screener API for factor selection/ranking
+
+### 9.2 Real-time factor recalculation on trade stream
+- websocket trade events (`event_type=t`) trigger incremental price-sensitive factor updates
+- updates are throttled per symbol (5-second minimum interval) to avoid factor-row explosion on high-frequency symbols
+- update path:
+- trade tick -> recompute `price`, `market_cap`, `pe`, `pb` using latest factor baseline
+- `market_cap` uses persisted `shares_outstanding * trade_price` when shares are available
+- `as_of_date` remains the filing snapshot date; only `ts` changes for realtime updates
+- write fresh row to:
+- `fundamental_factors` (for latest screener view)
+- `factor_timeseries` (for historical factor evolution)
+- `factor_deltas` (change-only event trail)
+- if SEC engine is active (`FINANCIALS_ENGINE=sec`), this runs continuously while WS ingestors are running
 Sample `start` response:
 ```json
 {
@@ -429,7 +579,9 @@ Sample `status` response:
   "summary": {
     "totalSymbols": 8500,
     "succeeded": 8234,
-    "failed": 266
+    "failed": 266,
+    "rowsInserted": 4123000,
+    "factorRowsInserted": 8234
   }
 }
 ```
@@ -450,6 +602,11 @@ Read path in SEC engine:
 - `FetchCompanyProfile` -> `getLatestTradePriceFromRedis`
 - reads `HGET <latest_price_key> <SYMBOL>`
 - parses `price` and computes market cap
+- fallback read keys also include provider-specific defaults:
+- `market.alpaca.latest_price`
+- `market.finnhub.latest_price`
+- `market.trades.latest`
+- `market.latest_price`
 
 Environment keys:
 - `SEC_LATEST_PRICE_KEY` (preferred for SEC engine)
@@ -457,10 +614,15 @@ Environment keys:
 - writer-side defaults:
 - `FINNHUB_REDIS_LATEST_PRICE_KEY` (default `market.finnhub.latest_price`)
 - `ALPACA_REDIS_LATEST_PRICE_KEY` (default `market.alpaca.latest_price`)
+- SEC filing stream:
+- `SEC_KAFKA_BROKERS` (fallback `KAFKA_BROKERS`)
+- `SEC_FILINGS_TOPIC` (default `market.sec.filings`)
 - timeseries storage key:
 - `SEC_CLICKHOUSE_TIMESERIES_TABLE` (default `fundamentals_timeseries`)
 - factors storage key:
 - `SEC_CLICKHOUSE_FACTORS_TABLE` (default `fundamental_factors`)
+- factor history table:
+- `SEC_CLICKHOUSE_FACTOR_TIMESERIES_TABLE` (default `factor_timeseries`)
 - ticks lookup for point-in-time price join:
 - `SEC_CLICKHOUSE_TICKS_DATABASE` (fallback `CLICKHOUSE_DATABASE`, default `market_stream`)
 - `SEC_CLICKHOUSE_TICKS_TABLE` (fallback `CLICKHOUSE_TICKS_TABLE`, default `ticks`)
