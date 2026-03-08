@@ -147,6 +147,10 @@ Sample response:
 - ClickHouse first (`nasdaq_earnings_estimate`)
 - Redis estimate cache fallback (`nasdaq:earnings:estimate:<SYMBOL>`)
 - Nasdaq API last (calendar + stock earnings)
+- when Nasdaq API fallback is needed for estimate composition:
+- calendar dependency order: ClickHouse range rows (`today` to `today + 7d`) -> Redis day caches across the same range -> Nasdaq API
+- stock earnings dependency order: ClickHouse rows -> Nasdaq API
+- Nasdaq calendar API fallback scans each day in-window (`today` to `today + 7d`) and caches the fetched day rows
 - includes analytics from historical surprises:
 - Redis analytics cache first (`nasdaq:earnings:analytics:<SYMBOL>`)
 - ClickHouse materialized analytics table (`earnings_analytics`)
@@ -155,8 +159,21 @@ Sample response:
 - `confidenceModel` block (`volatility`, `samples`, formula)
 - includes surprise statistics block:
 - `surpriseStats` (`meanSurprise`, `stdSurprise`, `earningsEdge`, `earningsDrift`)
+- additional quality factors:
+- `beatRate` (positive surprise ratio)
+- `earningsMomentum = meanSurprise * log(samples + 1) * confidence`
+- post-earnings drift signals:
+- `postEarningsDrift5D` (average 5-day move after earnings report date, %)
+- `directionalDrift5D` (5-day move adjusted by `sign(surprisePercent)`, %)
+- `marketDrift5D` (SPY 5-day move on same earnings dates, %)
+- `relativeDrift5D = postEarningsDrift5D - marketDrift5D`
+- `expectedPostEarningsDrift5D` (directional drift scaled by confidence and mean surprise sign)
+- `driftSamples` (historical sample count with valid +5 day price pair)
 - `earningsEdge` uses a guarded denominator (`stdSurprise > 0.0001`) and is clamped to `[-10, 10]`
 - `earningsDrift = meanSurprise * confidence`
+- for ClickHouse-served estimate payloads, `marketCapitalization` is populated from:
+- `latest_market_cap` materialized table (primary path)
+- fallback query to latest row in `nasdaq_earnings_calendar`
 - top-level `earningsEdge`
 - top-level `earningsDrift`
 Sample response:
@@ -201,10 +218,16 @@ Sample response:
     "stdSurprise": 0.08,
     "earningsEdge": 0.38,
     "earningsDrift": 0.0282,
+    "postEarningsDrift5D": 1.8,
+    "directionalDrift5D": 1.2,
+    "expectedPostEarningsDrift5D": 0.95,
+    "driftSamples": 10,
     "error": ""
   },
   "earningsEdge": 0.38,
   "earningsDrift": 0.0282,
+  "postEarningsDrift5D": 1.8,
+  "expectedPostEarningsDrift5D": 0.95,
   "note": "Nasdaq public data provides partial estimate coverage vs full paid estimate datasets.",
   "supported": [
     "epsAvg",
@@ -285,6 +308,10 @@ Defined in `ClickHouseRecordStore.Setup`:
 - `nasdaq_earnings_estimate`
 - `earnings_analytics` (precomputed per-symbol earnings analytics)
 - `mv_earnings_analytics` (materialized view into `earnings_analytics`)
+- `daily_prices` (symbol daily close series)
+- `mv_daily_prices` (materialized view from `factor_timeseries`)
+- `latest_market_cap` (precomputed latest market cap per symbol)
+- `mv_latest_market_cap` (materialized view into `latest_market_cap`)
 
 Schema characteristics:
 - `ReplacingMergeTree(ingested_at)`

@@ -181,6 +181,15 @@ samples_state AggregateFunction(count, UInt64)
 PARTITION BY toDate(bucket)
 ORDER BY (symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.daily_prices (
+symbol String CODEC(ZSTD(3)),
+d Date CODEC(Delta(2), ZSTD(3)),
+close_price Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(d)
+ORDER BY (symbol, d)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_earnings_calendar (
 symbol String CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
@@ -243,9 +252,18 @@ volatility Float64 CODEC(ZSTD(3)),
 mean_surprise Float64 CODEC(ZSTD(3)),
 std_surprise Float64 CODEC(ZSTD(3)),
 samples UInt32 CODEC(ZSTD(3)),
+beat_rate Float64 CODEC(ZSTD(3)),
+earnings_momentum Float64 CODEC(ZSTD(3)),
 confidence Float64 CODEC(ZSTD(3)),
 earnings_edge Float64 CODEC(ZSTD(3)),
 earnings_drift Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+ORDER BY symbol
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.latest_market_cap (
+symbol String CODEC(ZSTD(3)),
+market_cap String CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 ORDER BY symbol
@@ -292,6 +310,16 @@ stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
 GROUP BY symbol, bucket`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_daily_prices
+TO %s.daily_prices AS
+SELECT
+symbol,
+toDate(ts) AS d,
+argMax(price, ts) AS close_price,
+now() AS ingested_at
+FROM %s.factor_timeseries
+WHERE price > 0
+GROUP BY symbol, d`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_earnings_analytics
 TO %s.earnings_analytics AS
 SELECT
@@ -300,6 +328,12 @@ stddevSamp(surprise_percent) AS volatility,
 avg(surprise) AS mean_surprise,
 stddevSamp(surprise) AS std_surprise,
 toUInt32(countIf(surprise_percent != 0)) AS samples,
+if(countIf(surprise_percent != 0) > 0, countIf(surprise > 0) / countIf(surprise_percent != 0), 0) AS beat_rate,
+(
+	avg(surprise)
+	* log(toFloat64(countIf(surprise_percent != 0)) + 1)
+	* if(countIf(surprise_percent != 0) > 1, 1 / (1 + (stddevSamp(surprise_percent) / 100)), 0)
+) AS earnings_momentum,
 if(countIf(surprise_percent != 0) > 1, 1 / (1 + (stddevSamp(surprise_percent) / 100)), 0) AS confidence,
 if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS earnings_edge,
 (
@@ -307,6 +341,15 @@ if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS ea
 ) AS earnings_drift,
 now() AS ingested_at
 FROM %s.nasdaq_stock_earnings
+GROUP BY symbol`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_latest_market_cap
+TO %s.latest_market_cap AS
+SELECT
+symbol,
+argMax(market_cap, date) AS market_cap,
+now() AS ingested_at
+FROM %s.nasdaq_earnings_calendar
+WHERE market_cap != ''
 GROUP BY symbol`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
@@ -322,6 +365,8 @@ GROUP BY symbol`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS market_cap_value Nullable(Float64)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS confidence_score Nullable(Float64)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS earnings_drift Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS beat_rate Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS earnings_momentum Float64", c.database),
 	}
 	if err := c.createRestTable(ctx); err != nil {
 		return err

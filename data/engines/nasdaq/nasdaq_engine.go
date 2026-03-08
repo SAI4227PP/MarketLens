@@ -295,8 +295,8 @@ func (n *NasdaqEarningsEngine) FetchEarningsEstimate(ctx context.Context, symbol
 		cached["servedFrom"] = "redis"
 		return cached, nil
 	}
-	calendar, calErr := n.FetchEarningsCalendar(ctx, time.Now().UTC().Format("2006-01-02"), symbol)
-	history, histErr := n.FetchStockEarnings(ctx, symbol)
+	calendar, calErr := n.fetchEarningsCalendarForEstimate(ctx, symbol)
+	history, histErr := n.fetchStockEarningsForEstimate(ctx, symbol)
 	if calErr != nil && histErr != nil {
 		return nil, fmt.Errorf("nasdaq estimate fetch failed: calendar=%v; earnings=%v", calErr, histErr)
 	}
@@ -409,17 +409,30 @@ func (n *NasdaqEarningsEngine) FetchEarningsEstimate(ctx context.Context, symbol
 			"confidenceScore": confidence,
 			"volatility":      volatility,
 			"samples":         sampleCount,
+			"beatRate":        analytics.BeatRate,
+			"earningsMomentum": analytics.EarningsMomentum,
 			"error":           errorOrEmpty(analyticsErr),
 		},
 		"surpriseStats": map[string]any{
-			"meanSurprise": meanSurprise,
-			"stdSurprise":  stdSurprise,
-			"earningsEdge": analytics.EarningsEdge,
-			"earningsDrift": analytics.EarningsDrift,
-			"error":        errorOrEmpty(analyticsErr),
+			"meanSurprise":                meanSurprise,
+			"stdSurprise":                 stdSurprise,
+			"earningsEdge":                analytics.EarningsEdge,
+			"earningsDrift":               analytics.EarningsDrift,
+			"postEarningsDrift5D":         analytics.PostEarningsDrift5D,
+			"directionalDrift5D":          analytics.DirectionalDrift5D,
+			"marketDrift5D":               analytics.MarketDrift5D,
+			"relativeDrift5D":             analytics.RelativeDrift5D,
+			"expectedPostEarningsDrift5D": analytics.ExpectedPostEarningsDrift5D,
+			"driftSamples":                analytics.DriftSamples,
+			"error":                       errorOrEmpty(analyticsErr),
 		},
-		"earningsEdge": analytics.EarningsEdge,
-		"earningsDrift": analytics.EarningsDrift,
+		"earningsEdge":                analytics.EarningsEdge,
+		"earningsDrift":               analytics.EarningsDrift,
+		"earningsMomentum":            analytics.EarningsMomentum,
+		"beatRate":                    analytics.BeatRate,
+		"postEarningsDrift5D":         analytics.PostEarningsDrift5D,
+		"relativeDrift5D":             analytics.RelativeDrift5D,
+		"expectedPostEarningsDrift5D": analytics.ExpectedPostEarningsDrift5D,
 	}
 	if err := n.persist(ctx, "fundamentals", "/stock/earnings-estimate", symbol, payload); err != nil {
 		return nil, err
@@ -429,6 +442,117 @@ func (n *NasdaqEarningsEngine) FetchEarningsEstimate(ctx context.Context, symbol
 	}
 	n.setCachedEstimate(ctx, symbol, payload)
 	return payload, nil
+}
+
+func (n *NasdaqEarningsEngine) fetchEarningsCalendarForEstimate(ctx context.Context, symbol string) (map[string]any, error) {
+	fromTS := time.Now().UTC()
+	toTS := fromTS.AddDate(0, 0, 7)
+	from := fromTS.Format("2006-01-02")
+	to := toTS.Format("2006-01-02")
+	if local := n.fetchCalendarFromClickHouse(ctx, fromTS, toTS, symbol); len(local) > 0 {
+		return map[string]any{
+			"source":           "nasdaq",
+			"from":             from,
+			"to":               to,
+			"symbol_filter":    symbol,
+			"count":            len(local),
+			"earningsCalendar": local,
+			"servedFrom":       "clickhouse",
+		}, nil
+	}
+
+	redisRows := make([]map[string]any, 0, 64)
+	for d := fromTS; !d.After(toTS); d = d.AddDate(0, 0, 1) {
+		dayRows := n.getCachedCalendar(ctx, d.Format("2006-01-02"))
+		if len(dayRows) == 0 {
+			continue
+		}
+		dayRows = filterCalendarRowsBySymbol(dayRows, symbol)
+		redisRows = append(redisRows, dayRows...)
+	}
+	if len(redisRows) > 0 {
+		sort.Slice(redisRows, func(i, j int) bool {
+			di := asString(redisRows[i]["date"])
+			dj := asString(redisRows[j]["date"])
+			if di == dj {
+				return asString(redisRows[i]["symbol"]) < asString(redisRows[j]["symbol"])
+			}
+			return di < dj
+		})
+		return map[string]any{
+			"source":           "nasdaq",
+			"from":             from,
+			"to":               to,
+			"symbol_filter":    symbol,
+			"count":            len(redisRows),
+			"earningsCalendar": redisRows,
+			"servedFrom":       "redis",
+		}, nil
+	}
+	fetchedDays := make(map[string][]map[string]any, 8)
+	apiRows := make([]map[string]any, 0, 64)
+	var firstErr error
+	for d := fromTS; !d.After(toTS); d = d.AddDate(0, 0, 1) {
+		day := d.Format("2006-01-02")
+		dayRows, err := n.fetchEarningsCalendarDay(ctx, day, symbol)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if len(dayRows) == 0 {
+			continue
+		}
+		fetchedDays[day] = dayRows
+		apiRows = append(apiRows, dayRows...)
+	}
+	if len(apiRows) > 0 {
+		sort.Slice(apiRows, func(i, j int) bool {
+			di := asString(apiRows[i]["date"])
+			dj := asString(apiRows[j]["date"])
+			if di == dj {
+				return asString(apiRows[i]["symbol"]) < asString(apiRows[j]["symbol"])
+			}
+			return di < dj
+		})
+		n.setCachedCalendars(ctx, fetchedDays)
+		_ = n.insertNasdaqCalendarRows(ctx, apiRows)
+		return map[string]any{
+			"source":           "nasdaq",
+			"from":             from,
+			"to":               to,
+			"symbol_filter":    symbol,
+			"count":            len(apiRows),
+			"earningsCalendar": apiRows,
+			"servedFrom":       "nasdaq_api_range",
+		}, nil
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return map[string]any{
+		"source":           "nasdaq",
+		"from":             from,
+		"to":               to,
+		"symbol_filter":    symbol,
+		"count":            0,
+		"earningsCalendar": []map[string]any{},
+		"servedFrom":       "nasdaq_api_range",
+	}, nil
+}
+
+func (n *NasdaqEarningsEngine) fetchStockEarningsForEstimate(ctx context.Context, symbol string) (map[string]any, error) {
+	if local := n.fetchStockEarningsFromClickHouse(ctx, symbol); len(local) > 0 {
+		return map[string]any{
+			"source":   "nasdaq",
+			"symbol":   symbol,
+			"count":    len(local),
+			"earnings": local,
+			"servedFrom": "clickhouse",
+		}, nil
+	}
+	return n.FetchStockEarnings(ctx, symbol)
 }
 
 func calendarRows(calendar map[string]any) ([]map[string]any, bool) {
@@ -754,13 +878,21 @@ func (n *NasdaqEarningsEngine) clickhouseQueryJSONEachRow(ctx context.Context, q
 }
 
 type earningsAnalytics struct {
-	Volatility   float64
-	Samples      int
-	MeanSurprise float64
-	StdSurprise  float64
-	Confidence   float64
-	EarningsEdge float64
-	EarningsDrift float64
+	Volatility                  float64
+	Samples                     int
+	MeanSurprise                float64
+	StdSurprise                 float64
+	BeatRate                    float64
+	EarningsMomentum            float64
+	Confidence                  float64
+	EarningsEdge                float64
+	EarningsDrift               float64
+	PostEarningsDrift5D         float64
+	DirectionalDrift5D          float64
+	MarketDrift5D               float64
+	RelativeDrift5D             float64
+	ExpectedPostEarningsDrift5D float64
+	DriftSamples                int
 }
 
 func (n *NasdaqEarningsEngine) getEarningsAnalytics(ctx context.Context, symbol string) (earningsAnalytics, error) {
@@ -769,9 +901,14 @@ func (n *NasdaqEarningsEngine) getEarningsAnalytics(ctx context.Context, symbol 
 		return earningsAnalytics{}, errors.New("symbol is required")
 	}
 	if cached, ok := n.getCachedAnalytics(ctx, symbol); ok {
+		if cached.DriftSamples == 0 {
+			n.enrichPostEarningsDrift(ctx, symbol, &cached)
+			n.setCachedAnalytics(ctx, symbol, cached)
+		}
 		return cached, nil
 	}
 	if mv, ok := n.getEarningsAnalyticsFromMaterialized(ctx, symbol); ok {
+		n.enrichPostEarningsDrift(ctx, symbol, &mv)
 		n.setCachedAnalytics(ctx, symbol, mv)
 		return mv, nil
 	}
@@ -780,7 +917,8 @@ SELECT
     stddevSamp(surprise_percent) AS volatility,
     avg(surprise) AS mean_surprise,
     stddevSamp(surprise) AS std_surprise,
-    countIf(surprise_percent != 0) AS samples
+    countIf(surprise_percent != 0) AS samples,
+    if(countIf(surprise_percent != 0) > 0, countIf(surprise > 0) / countIf(surprise_percent != 0), 0) AS beat_rate
 FROM %s.nasdaq_stock_earnings
 WHERE symbol = {symbol:String}
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
@@ -796,6 +934,7 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
 	mean := toFloat(rows[0]["mean_surprise"])
 	std := toFloat(rows[0]["std_surprise"])
 	samples := intFromAny(rows[0]["samples"])
+	beatRate := toFloat(rows[0]["beat_rate"])
 	if math.IsNaN(volatility) || math.IsInf(volatility, 0) {
 		volatility = 0
 	}
@@ -804,6 +943,12 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
 	}
 	if math.IsNaN(std) || math.IsInf(std, 0) || std < 0 {
 		std = 0
+	}
+	if math.IsNaN(beatRate) || math.IsInf(beatRate, 0) || beatRate < 0 {
+		beatRate = 0
+	}
+	if beatRate > 1 {
+		beatRate = 1
 	}
 
 	confidence := 0.0
@@ -837,18 +982,164 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
 	if math.IsNaN(drift) || math.IsInf(drift, 0) {
 		drift = 0
 	}
+	momentum := mean * math.Log(float64(samples)+1) * confidence
+	if math.IsNaN(momentum) || math.IsInf(momentum, 0) {
+		momentum = 0
+	}
 
 	out := earningsAnalytics{
-		Volatility:   volatility,
-		Samples:      samples,
-		MeanSurprise: mean,
-		StdSurprise:  std,
-		Confidence:   confidence,
-		EarningsEdge: edge,
-		EarningsDrift: drift,
+		Volatility:       volatility,
+		Samples:          samples,
+		MeanSurprise:     mean,
+		StdSurprise:      std,
+		BeatRate:         beatRate,
+		EarningsMomentum: momentum,
+		Confidence:       confidence,
+		EarningsEdge:     edge,
+		EarningsDrift:    drift,
 	}
+	n.enrichPostEarningsDrift(ctx, symbol, &out)
 	n.setCachedAnalytics(ctx, symbol, out)
 	return out, nil
+}
+
+func (n *NasdaqEarningsEngine) enrichPostEarningsDrift(ctx context.Context, symbol string, analytics *earningsAnalytics) {
+	if analytics == nil {
+		return
+	}
+	postDrift, directionalDrift, marketDrift, relativeDrift, samples, err := n.getPostEarningsDrift5D(ctx, symbol)
+	if err != nil {
+		return
+	}
+	analytics.PostEarningsDrift5D = postDrift
+	analytics.DirectionalDrift5D = directionalDrift
+	analytics.MarketDrift5D = marketDrift
+	analytics.RelativeDrift5D = relativeDrift
+	analytics.DriftSamples = samples
+
+	sign := 0.0
+	if analytics.MeanSurprise > 0 {
+		sign = 1
+	} else if analytics.MeanSurprise < 0 {
+		sign = -1
+	}
+	analytics.ExpectedPostEarningsDrift5D = directionalDrift * sign * analytics.Confidence * math.Log(float64(samples)+1)
+	if math.IsNaN(analytics.ExpectedPostEarningsDrift5D) || math.IsInf(analytics.ExpectedPostEarningsDrift5D, 0) {
+		analytics.ExpectedPostEarningsDrift5D = 0
+	}
+}
+
+func (n *NasdaqEarningsEngine) getPostEarningsDrift5D(ctx context.Context, symbol string) (float64, float64, float64, float64, int, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return 0, 0, 0, 0, 0, errors.New("symbol is required")
+	}
+	query := fmt.Sprintf(`WITH earnings AS (
+    SELECT
+        symbol,
+        report_date,
+        surprise_percent
+    FROM %s.nasdaq_stock_earnings
+    WHERE symbol = {symbol:String}
+      AND report_date IS NOT NULL
+      AND surprise_percent != 0
+)
+SELECT
+    avg(((p5.close_price - p0.close_price) / p0.close_price) * 100.0) AS post_earnings_drift_5d,
+    avg((((p5.close_price - p0.close_price) / p0.close_price) * 100.0) * sign(e.surprise_percent)) AS directional_drift_5d,
+    count() AS drift_samples
+FROM earnings e
+INNER JOIN %s.daily_prices p0
+    ON p0.symbol = e.symbol AND p0.d = e.report_date
+INNER JOIN %s.daily_prices p5
+    ON p5.symbol = e.symbol AND p5.d = addDays(e.report_date, 5)
+FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase)
+	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
+	if err != nil || len(rows) == 0 {
+		return 0, 0, 0, 0, 0, err
+	}
+	postDrift := toFloat(rows[0]["post_earnings_drift_5d"])
+	directionalDrift := toFloat(rows[0]["directional_drift_5d"])
+	samples := intFromAny(rows[0]["drift_samples"])
+	marketDrift := 0.0
+	relativeDrift := 0.0
+	if math.IsNaN(postDrift) || math.IsInf(postDrift, 0) {
+		postDrift = 0
+	}
+	if math.IsNaN(directionalDrift) || math.IsInf(directionalDrift, 0) {
+		directionalDrift = 0
+	}
+	if m, mErr := n.getMarketPostEarningsDrift5D(ctx, symbol); mErr == nil {
+		marketDrift = m
+	}
+	relativeDrift = postDrift - marketDrift
+	if math.IsNaN(relativeDrift) || math.IsInf(relativeDrift, 0) {
+		relativeDrift = 0
+	}
+	return postDrift, directionalDrift, marketDrift, relativeDrift, samples, nil
+}
+
+func (n *NasdaqEarningsEngine) getMarketPostEarningsDrift5D(ctx context.Context, symbol string) (float64, error) {
+	query := fmt.Sprintf(`WITH earnings_dates AS (
+    SELECT report_date
+    FROM %s.nasdaq_stock_earnings
+    WHERE symbol = {symbol:String}
+      AND report_date IS NOT NULL
+      AND surprise_percent != 0
+)
+SELECT avg(((p5.close_price - p0.close_price) / p0.close_price) * 100.0) AS market_drift_5d
+FROM earnings_dates e
+INNER JOIN %s.daily_prices p0
+    ON p0.symbol = 'SPY' AND p0.d = e.report_date
+INNER JOIN %s.daily_prices p5
+    ON p5.symbol = 'SPY' AND p5.d = addDays(e.report_date, 5)
+FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase)
+	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	marketDrift := toFloat(rows[0]["market_drift_5d"])
+	if math.IsNaN(marketDrift) || math.IsInf(marketDrift, 0) {
+		return 0, nil
+	}
+	return marketDrift, nil
+}
+
+func (n *NasdaqEarningsEngine) latestStockEarningsIngestedAt(ctx context.Context, symbol string) time.Time {
+	query := fmt.Sprintf(`SELECT
+max(ingested_at) AS latest_ingested_at
+FROM %s.nasdaq_stock_earnings
+WHERE symbol = {symbol:String}
+FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
+	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
+	if err != nil || len(rows) == 0 {
+		return time.Time{}
+	}
+	ts, err := parseClickHouseDateTime(asString(rows[0]["latest_ingested_at"]))
+	if err != nil {
+		return time.Time{}
+	}
+	return ts
+}
+
+func parseClickHouseDateTime(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, errors.New("empty datetime")
+	}
+	layouts := []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04:05.999",
+		"2006-01-02 15:04:05.999999",
+		time.RFC3339,
+		time.RFC3339Nano,
+	}
+	for _, layout := range layouts {
+		if ts, err := time.Parse(layout, raw); err == nil {
+			return ts, nil
+		}
+	}
+	return time.Time{}, errors.New("unable to parse datetime")
 }
 
 func (n *NasdaqEarningsEngine) getEarningsAnalyticsFromMaterialized(ctx context.Context, symbol string) (earningsAnalytics, bool) {
@@ -857,9 +1148,12 @@ volatility,
 mean_surprise,
 std_surprise,
 samples,
+beat_rate,
+earnings_momentum,
 confidence,
 earnings_edge,
-earnings_drift
+earnings_drift,
+ingested_at
 FROM %s.earnings_analytics
 WHERE symbol = {symbol:String}
 ORDER BY ingested_at DESC
@@ -873,9 +1167,12 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
 	mean := toFloat(rows[0]["mean_surprise"])
 	std := toFloat(rows[0]["std_surprise"])
 	samples := intFromAny(rows[0]["samples"])
+	beatRate := toFloat(rows[0]["beat_rate"])
+	momentum := toFloat(rows[0]["earnings_momentum"])
 	confidence := toFloat(rows[0]["confidence"])
 	edge := toFloat(rows[0]["earnings_edge"])
 	drift := toFloat(rows[0]["earnings_drift"])
+	mvIngestedAt := asString(rows[0]["ingested_at"])
 
 	if math.IsNaN(volatility) || math.IsInf(volatility, 0) {
 		volatility = 0
@@ -886,11 +1183,24 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
 	if math.IsNaN(std) || math.IsInf(std, 0) || std < 0 {
 		std = 0
 	}
+	if math.IsNaN(beatRate) || math.IsInf(beatRate, 0) || beatRate < 0 {
+		beatRate = 0
+	}
+	if beatRate > 1 {
+		beatRate = 1
+	}
+	if math.IsNaN(momentum) || math.IsInf(momentum, 0) {
+		momentum = 0
+	}
 	if math.IsNaN(confidence) || math.IsInf(confidence, 0) || confidence < 0 {
 		confidence = 0
 	}
 	if confidence > 1 {
 		confidence = 1
+	}
+	momentum = mean * math.Log(float64(samples)+1) * confidence
+	if math.IsNaN(momentum) || math.IsInf(momentum, 0) {
+		momentum = 0
 	}
 	if std <= 0.0001 {
 		edge = 0
@@ -905,15 +1215,22 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase)
 			edge = -10
 		}
 	}
+	if mvTS, err := parseClickHouseDateTime(mvIngestedAt); err == nil {
+		if latestTS := n.latestStockEarningsIngestedAt(ctx, symbol); !latestTS.IsZero() && latestTS.After(mvTS.Add(2*time.Second)) {
+			return earningsAnalytics{}, false
+		}
+	}
 
 	return earningsAnalytics{
-		Volatility:   volatility,
-		Samples:      samples,
-		MeanSurprise: mean,
-		StdSurprise:  std,
-		Confidence:   confidence,
-		EarningsEdge: edge,
-		EarningsDrift: drift,
+		Volatility:       volatility,
+		Samples:          samples,
+		MeanSurprise:     mean,
+		StdSurprise:      std,
+		BeatRate:         beatRate,
+		EarningsMomentum: momentum,
+		Confidence:       confidence,
+		EarningsEdge:     edge,
+		EarningsDrift:    drift,
 	}, true
 }
 
@@ -991,6 +1308,7 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symb
 		return nil
 	}
 	analytics, _ := n.getEarningsAnalytics(ctx, symbol)
+	marketCap := n.fetchLatestMarketCapFromClickHouse(ctx, symbol)
 	estimates := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		epsLow := float64OrNil(row["eps_low"])
@@ -1022,7 +1340,7 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symb
 			"confidenceScore":   analytics.Confidence,
 			"missingFields":     missingFields,
 			"fiscalQuarterEnding": asString(row["period"]),
-			"marketCapitalization": "",
+			"marketCapitalization": marketCap,
 		})
 	}
 	return map[string]any{
@@ -1039,18 +1357,94 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symb
 			"confidenceScore": analytics.Confidence,
 			"volatility":      analytics.Volatility,
 			"samples":         analytics.Samples,
+			"beatRate":        analytics.BeatRate,
+			"earningsMomentum": analytics.EarningsMomentum,
 			"error":           "",
 		},
 		"surpriseStats": map[string]any{
-			"meanSurprise": analytics.MeanSurprise,
-			"stdSurprise":  analytics.StdSurprise,
-			"earningsEdge": analytics.EarningsEdge,
-			"earningsDrift": analytics.EarningsDrift,
-			"error":        "",
+			"meanSurprise":                analytics.MeanSurprise,
+			"stdSurprise":                 analytics.StdSurprise,
+			"earningsEdge":                analytics.EarningsEdge,
+			"earningsDrift":               analytics.EarningsDrift,
+			"postEarningsDrift5D":         analytics.PostEarningsDrift5D,
+			"directionalDrift5D":          analytics.DirectionalDrift5D,
+			"marketDrift5D":               analytics.MarketDrift5D,
+			"relativeDrift5D":             analytics.RelativeDrift5D,
+			"expectedPostEarningsDrift5D": analytics.ExpectedPostEarningsDrift5D,
+			"driftSamples":                analytics.DriftSamples,
+			"error":                       "",
 		},
-		"earningsEdge":  analytics.EarningsEdge,
-		"earningsDrift": analytics.EarningsDrift,
+		"earningsEdge":                analytics.EarningsEdge,
+		"earningsDrift":               analytics.EarningsDrift,
+		"earningsMomentum":            analytics.EarningsMomentum,
+		"beatRate":                    analytics.BeatRate,
+		"postEarningsDrift5D":         analytics.PostEarningsDrift5D,
+		"relativeDrift5D":             analytics.RelativeDrift5D,
+		"expectedPostEarningsDrift5D": analytics.ExpectedPostEarningsDrift5D,
 	}
+}
+
+func (n *NasdaqEarningsEngine) fetchLatestMarketCapFromClickHouse(ctx context.Context, symbol string) string {
+	mvRows, mvErr := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
+market_cap
+FROM %s.latest_market_cap
+WHERE symbol = {symbol:String}
+LIMIT 1
+FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symbol})
+	if mvErr == nil && len(mvRows) > 0 {
+		return asString(mvRows[0]["market_cap"])
+	}
+	rows, err := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
+market_cap
+FROM %s.nasdaq_earnings_calendar
+WHERE symbol = {symbol:String}
+  AND market_cap != ''
+ORDER BY date DESC
+LIMIT 1
+FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symbol})
+	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	return asString(rows[0]["market_cap"])
+}
+
+func (n *NasdaqEarningsEngine) fetchStockEarningsFromClickHouse(ctx context.Context, symbol string) []map[string]any {
+	rows, err := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
+period,
+report_date,
+eps_actual,
+eps_estimate,
+surprise,
+surprise_percent,
+number_of_estimates,
+previous_quarter_eps,
+year_ago_eps
+FROM %s.nasdaq_stock_earnings
+WHERE symbol = {symbol:String}
+ORDER BY period DESC
+LIMIT 24
+FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symbol})
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, map[string]any{
+			"symbol":                symbol,
+			"period":                asString(row["period"]),
+			"epsActual":             toFloat(row["eps_actual"]),
+			"epsEstimate":           toFloat(row["eps_estimate"]),
+			"surprise":              toFloat(row["surprise"]),
+			"surprisePercent":       toFloat(row["surprise_percent"]),
+			"reportDate":            normalizeDate(asString(row["report_date"])),
+			"numberOfEstimates":     intOrNil(row["number_of_estimates"]),
+			"previousQuarterEPS":    float64OrNil(row["previous_quarter_eps"]),
+			"yearAgoEPS":            float64OrNil(row["year_ago_eps"]),
+			"consensusForecastText": asString(row["eps_estimate"]),
+			"source":                "nasdaq",
+		})
+	}
+	return out
 }
 
 func analyticsCacheKey(symbol string) string {
@@ -1627,9 +2021,9 @@ func syntheticEPSBand(epsAvg *float64, stdSurprise float64) (*float64, *float64)
 		return nil, nil
 	}
 	cap := math.Abs(*epsAvg) * 0.5
-	band := stdSurprise
+	band := stdSurprise * 0.5
 	if cap > 0 {
-		band = math.Min(stdSurprise, cap)
+		band = math.Min(band, cap)
 	}
 	low := *epsAvg - band
 	high := *epsAvg + band
