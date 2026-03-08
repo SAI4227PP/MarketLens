@@ -41,6 +41,7 @@ func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
 }
 
 func (k *KafkaStream) Publish(ctx context.Context, evt connectors.MarketEvent) error {
+	evt = normalizeKafkaEvent(evt)
 	channel := eventTypeTopic(evt.EventType)
 	payload, err := k.encodeAvroConfluent(channel, evt)
 	if err != nil {
@@ -86,6 +87,9 @@ func (k *KafkaStream) resolveTopic(evt connectors.MarketEvent, channel string) s
 // Example:
 // - finnhub -> market.finnhub.trades, market.finnhub.quotes, market.finnhub.bars, market.finnhub.meta
 // - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.bars,  market.alpaca.meta
+// Note:
+// - SEC filing events are published by SEC engine to a dedicated topic:
+//   market.sec.filings (not part of this 4-topic market-data mapping).
 func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
 	src := strings.ToLower(strings.TrimSpace(source))
 	if src == "" {
@@ -116,12 +120,14 @@ func (k *KafkaStream) writerForTopic(topic string) *kafka.Writer {
 		BatchTimeout:           10 * time.Millisecond,
 		CompressionCodec:       kafka.Snappy,
 		AllowAutoTopicCreation: true,
+		Async:                  true,
 	}
 	k.writers[topic] = writer
 	return writer
 }
 
 func eventTypeTopic(eventType string) string {
+	eventType = strings.ToLower(strings.TrimSpace(eventType))
 	// Topic mapping:
 	// - market.<source>.trades: t, c, x
 	// - market.<source>.quotes: q, l
@@ -227,4 +233,20 @@ func schemaForChannel(channel string) string {
 	    {"name":"schema_ver","type":"int"}
 	  ]
 	}`
+}
+
+func normalizeKafkaEvent(evt connectors.MarketEvent) connectors.MarketEvent {
+	evt.Symbol = strings.ToUpper(strings.TrimSpace(evt.Symbol))
+	evt.Source = strings.ToLower(strings.TrimSpace(evt.Source))
+	evt.EventType = strings.ToLower(strings.TrimSpace(evt.EventType))
+	if evt.Symbol == "" {
+		evt.Symbol = "UNKNOWN"
+	}
+	if evt.Source == "" {
+		evt.Source = "unknown"
+	}
+	if evt.EventType == "" {
+		evt.EventType = "s"
+	}
+	return evt
 }

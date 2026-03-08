@@ -66,6 +66,11 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/sec/universe/load/start", SECUniverseLoadStartHandler)
 	mux.HandleFunc("/v1/sec/universe/load/stop", SECUniverseLoadStopHandler)
 	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
+
+	// Nasdaq earnings engine endpoints.
+	mux.HandleFunc("/v1/nasdaq/calendar-earnings", NasdaqCalendarEarningsHandler)
+	mux.HandleFunc("/v1/nasdaq/stock-earnings", NasdaqStockEarningsHandler)
+	mux.HandleFunc("/v1/nasdaq/earnings-estimate", NasdaqEarningsEstimateHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

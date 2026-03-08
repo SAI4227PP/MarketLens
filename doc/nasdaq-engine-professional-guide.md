@@ -1,0 +1,332 @@
+# Nasdaq Earnings Engine Professional Guide
+
+## 1. Scope and Objectives
+This document specifies the in-house Nasdaq earnings engine in `MarketLens`.
+
+Primary objectives:
+- provide an internal replacement path for key Finnhub earnings endpoints
+- ingest Nasdaq earnings calendar/history with production-safe request controls
+- normalize partial estimate coverage (with explicit missing fields)
+- persist payloads to Redis, PostgreSQL, and ClickHouse
+- store structured analytical rows in dedicated ClickHouse Nasdaq tables
+
+Primary implementation:
+- [nasdaq_engine.go](c:\MarketLens\data\engines\nasdaq\nasdaq_engine.go)
+- [nasdaq_routes.go](c:\MarketLens\api\routes\nasdaq_routes.go)
+- [router.go](c:\MarketLens\api\routes\router.go)
+- [market_data_store.go](c:\MarketLens\data\storage\market_data_store.go)
+- [clickhouse_store.go](c:\MarketLens\data\storage\clickhouse_store.go)
+
+## 2. End-to-End Pipeline
+```text
+Nasdaq API
+  /api/calendar/earnings
+  /api/company/{symbol}/earnings
+           |
+           v
+Request Throttle + Retry
+           |
+           v
+Normalizer
+ (eps/surprise/time class/revenue, market cap numeric)
+           |
+           +------------------------------+
+           |                              |
+           v                              v
+Composite Store Persist          Structured ClickHouse Inserts
+(Redis -> PostgreSQL -> CH rest) (nasdaq_earnings_* tables)
+           |
+           v
+      Route Responses
+```
+
+## 3. API Surface
+Registered Nasdaq endpoints:
+- `/v1/nasdaq/calendar-earnings`
+- `/v1/nasdaq/stock-earnings`
+- `/v1/nasdaq/earnings-estimate`
+
+### 3.1 Calendar earnings
+- Engine method: `FetchEarningsCalendar`
+- Range method: `FetchEarningsCalendarRange`
+- Query params:
+- `date` (optional `YYYY-MM-DD`)
+- `from` + `to` (optional range, max 60 days)
+- `symbol` (optional filter)
+- Returns:
+- `symbol`, `date`, `hour`, `timeClass`
+- `epsEstimate`, `numberOfEstimates`, `lastYearEPS`
+- `revenueEstimate` (when present)
+- `marketCapitalization` + normalized `marketCapValue`
+Sample response:
+```json
+{
+  "source": "nasdaq",
+  "date": "2026-03-08",
+  "symbol_filter": "AAPL",
+  "count": 1,
+  "earningsCalendar": [
+    {
+      "symbol": "AAPL",
+      "date": "2026-03-08",
+      "name": "Apple Inc.",
+      "hour": "After Market Close",
+      "timeClass": "AMC",
+      "epsEstimate": 1.52,
+      "numberOfEstimates": 23,
+      "lastYearEPS": 1.34,
+      "fiscalQuarterEnding": "Mar/2026",
+      "revenueEstimate": 92300000000,
+      "marketCapitalization": "$2.8T",
+      "marketCapValue": 2800000000000,
+      "source": "nasdaq"
+    }
+  ]
+}
+```
+
+### 3.2 Stock earnings
+- Engine method: `FetchStockEarnings`
+- Query params:
+- `symbol` (required)
+- Returns:
+- `period`
+- `epsActual`
+- `epsEstimate`
+- `surprise = epsActual - epsEstimate`
+- `surprisePercent`
+Sample response:
+```json
+{
+  "source": "nasdaq",
+  "symbol": "AAPL",
+  "count": 2,
+  "earnings": [
+    {
+      "symbol": "AAPL",
+      "period": "Mar 2026",
+      "epsActual": 1.53,
+      "epsEstimate": 1.5,
+      "surprise": 0.03,
+      "surprisePercent": 2,
+      "reportDate": "2026-05-01",
+      "numberOfEstimates": 23,
+      "previousQuarterEPS": 2.18,
+      "yearAgoEPS": 1.34,
+      "consensusForecastText": "1.50",
+      "source": "nasdaq"
+    },
+    {
+      "symbol": "AAPL",
+      "period": "Dec 2025",
+      "epsActual": 2.18,
+      "epsEstimate": 2.1,
+      "surprise": 0.08,
+      "surprisePercent": 3.81,
+      "reportDate": "2026-01-30",
+      "numberOfEstimates": 25,
+      "previousQuarterEPS": 1.46,
+      "yearAgoEPS": 2.11,
+      "consensusForecastText": "2.10",
+      "source": "nasdaq"
+    }
+  ]
+}
+```
+
+### 3.3 Earnings estimate (partial)
+- Engine method: `FetchEarningsEstimate`
+- Query params:
+- `symbol` (required)
+- Returns partial fields:
+- supported: `epsAvg`, `epsActual`, `numberOfEstimates`
+- synthetic when enough history exists: `epsLow`, `epsHigh` (from historical surprise stddev, capped to avoid outlier bands)
+- typically missing: `revenueLow`, `revenueHigh`
+- payload explicitly marks `coverage: "partial"`
+- estimate fetch order:
+- ClickHouse first (`nasdaq_earnings_estimate`)
+- Redis estimate cache fallback (`nasdaq:earnings:estimate:<SYMBOL>`)
+- Nasdaq API last (calendar + stock earnings)
+- includes analytics from historical surprises:
+- Redis analytics cache first (`nasdaq:earnings:analytics:<SYMBOL>`)
+- ClickHouse materialized analytics table (`earnings_analytics`)
+- fallback aggregate query on `nasdaq_stock_earnings`
+- `confidenceScore` per estimate row
+- `confidenceModel` block (`volatility`, `samples`, formula)
+- includes surprise statistics block:
+- `surpriseStats` (`meanSurprise`, `stdSurprise`, `earningsEdge`, `earningsDrift`)
+- `earningsEdge` uses a guarded denominator (`stdSurprise > 0.0001`) and is clamped to `[-10, 10]`
+- `earningsDrift = meanSurprise * confidence`
+- top-level `earningsEdge`
+- top-level `earningsDrift`
+Sample response:
+```json
+{
+  "source": "nasdaq",
+  "symbol": "AAPL",
+  "count": 1,
+  "estimate": [
+    {
+      "symbol": "AAPL",
+      "period": "Mar/2026",
+      "epsActual": null,
+      "epsAvg": 1.52,
+      "epsLow": 1.44,
+      "epsHigh": 1.6,
+      "revenueAvg": 92300000000,
+      "revenueLow": null,
+      "revenueHigh": null,
+      "numberOfEstimates": 23,
+      "confidenceScore": 0.94,
+      "estimateSource": "nasdaq_calendar",
+      "coverage": "partial",
+      "missingFields": [
+        "revenueLow",
+        "revenueHigh"
+      ],
+      "fiscalQuarterEnding": "Mar/2026",
+      "marketCapitalization": "$2.8T"
+    }
+  ],
+  "coverage": "partial",
+  "confidenceModel": {
+    "formula": "1 / (1 + (stddev_surprise_percent / 100))",
+    "confidenceScore": 0.94,
+    "volatility": 6.3,
+    "samples": 12,
+    "error": ""
+  },
+  "surpriseStats": {
+    "meanSurprise": 0.03,
+    "stdSurprise": 0.08,
+    "earningsEdge": 0.38,
+    "earningsDrift": 0.0282,
+    "error": ""
+  },
+  "earningsEdge": 0.38,
+  "earningsDrift": 0.0282,
+  "note": "Nasdaq public data provides partial estimate coverage vs full paid estimate datasets.",
+  "supported": [
+    "epsAvg",
+    "epsActual",
+    "numberOfEstimates"
+  ],
+  "missing": [
+    "epsLow",
+    "epsHigh",
+    "revenueLow",
+    "revenueHigh"
+  ]
+}
+```
+
+## 4. Production Controls
+### 4.1 Rate limiting
+- configured via `RequestInterval`
+- default: `200ms` (~5 req/sec)
+- applied before each Nasdaq HTTP call
+
+### 4.2 Retry policy
+- up to 3 attempts
+- retries transient status classes (`429`, `503`, `5xx`)
+- 1-second context-aware backoff
+
+### 4.3 Header strategy
+Nasdaq requests send browser-like headers:
+- `User-Agent`
+- `Accept`
+- `Origin: https://www.nasdaq.com`
+- `Referer: https://www.nasdaq.com/`
+
+### 4.4 Redis calendar cache
+- key format: `nasdaq:earnings:<YYYY-MM-DD>`
+- gzip-compressed JSON payload
+- default TTL: 12h (`CalendarCacheTTL`)
+- range mode uses batched pipeline writes (`setCachedCalendars`)
+
+### 4.5 Redis analytics cache
+- key format: `nasdaq:earnings:analytics:<SYMBOL>`
+- gzip-compressed JSON payload of analytics aggregate
+- default TTL: 24h (`AnalyticsCacheTTL`)
+- invalidated after fresh stock earnings ingestion
+
+## 5. Range Query Strategy
+`FetchEarningsCalendarRange` execution order:
+1. Validate and clamp date range (max 60 days)
+2. Query local ClickHouse table `nasdaq_earnings_calendar`
+3. Fallback to Redis day cache
+4. Fetch missing days from Nasdaq
+5. Persist aggregated range payload
+6. Insert structured rows to ClickHouse
+7. Batch cache newly fetched days to Redis
+
+Response may include:
+- `servedFrom: "clickhouse"` when range is served from local CH
+
+## 6. Persistence Topology
+### 6.1 Composite store persistence order
+`persist(...)` writes in this order:
+1. Redis
+2. PostgreSQL
+3. ClickHouse (`rest_data`)
+
+### 6.2 Structured ClickHouse inserts
+After `persist(...)`, engine writes structured rows to:
+- `nasdaq_earnings_calendar`
+- `nasdaq_stock_earnings`
+- `nasdaq_earnings_estimate`
+  - includes `confidence_score` (nullable)
+
+## 7. ClickHouse Schema
+Defined in `ClickHouseRecordStore.Setup`:
+- `nasdaq_earnings_calendar`
+  - includes `time_classification`, `market_cap_value`
+- `nasdaq_stock_earnings`
+- `nasdaq_earnings_estimate`
+- `earnings_analytics` (precomputed per-symbol earnings analytics)
+- `mv_earnings_analytics` (materialized view into `earnings_analytics`)
+
+Schema characteristics:
+- `ReplacingMergeTree(ingested_at)`
+- `ZSTD` codecs
+- `index_granularity = 8192`
+- backward-safe `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for newer fields
+
+Analytics read strategy:
+1. Redis analytics cache (`nasdaq:earnings:analytics:<SYMBOL>`)
+2. ClickHouse `earnings_analytics` (latest row)
+3. Fallback aggregate query on `nasdaq_stock_earnings`
+
+## 8. Normalization Rules
+- financial shorthand parsing:
+- `$2.8T` -> `2800000000000`
+- `$92.3B` -> `92300000000`
+- earnings-time classification:
+- `Before Market Open` -> `BMO`
+- `After Market Close` -> `AMC`
+- `During Market Hours` -> `DMH`
+- unknown text -> `UNKNOWN`
+
+## 9. Environment Variables
+- `NASDAQ_BASE_URL` (default `https://api.nasdaq.com`)
+- `NASDAQ_USER_AGENT`
+- `NASDAQ_TIMEOUT_SECONDS`
+- `NASDAQ_REDIS_ADDR`
+- `NASDAQ_REDIS_TTL_SECONDS`
+- `NASDAQ_POSTGRES_DSN`
+- `NASDAQ_CLICKHOUSE_ENDPOINT`
+- `NASDAQ_CLICKHOUSE_DATABASE`
+- `NASDAQ_CLICKHOUSE_REST_TABLE`
+
+## 10. Known Gaps
+- revenue estimate ranges (`revenueLow`, `revenueHigh`) are not reliably available from public Nasdaq payloads
+- `epsLow`/`epsHigh` are synthetic model outputs and may be absent when historical sample depth is insufficient
+- revenue estimate availability is intermittent by symbol/date
+- if both Nasdaq endpoints fail, estimate endpoint returns combined fetch error
+
+## 11. Operational Checks
+- Nasdaq request rate/latency and retry count
+- Redis cache hit rate for day keys
+- ClickHouse structured insert success rate
+- Composite store write success per backend
+- range query hit ratio from ClickHouse vs Nasdaq fetch fallback

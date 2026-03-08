@@ -171,6 +171,7 @@ func (r *wsRuntime) status() map[string]any {
 		"uptime_seconds": uptimeSeconds,
 		"last_error":     r.lastError,
 		"kafka_topics":   topics,
+		"sec_filings_topic": envOrDefault("SEC_FILINGS_TOPIC", "market.sec.filings"),
 		"redis_latest_price_key": redisKey,
 	}
 }
@@ -290,12 +291,14 @@ func redisAddrForSource(source string) string {
 }
 
 func redisLatestPriceKeyForSource(source string) string {
+	// Canonical latest-price hash key shared across providers by default.
+	canonical := envOrDefault("REDIS_LATEST_PRICE_KEY", envOrDefault("REDIS_STREAM_KEY", "market.price.latest"))
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "finnhub":
-		return envOrDefault("FINNHUB_REDIS_LATEST_PRICE_KEY", envOrDefault("FINNHUB_REDIS_STREAM_KEY", "market.finnhub.latest_price"))
+		return envOrDefault("FINNHUB_REDIS_LATEST_PRICE_KEY", envOrDefault("FINNHUB_REDIS_STREAM_KEY", canonical))
 	case "alpaca":
-		return envOrDefault("ALPACA_REDIS_LATEST_PRICE_KEY", envOrDefault("ALPACA_REDIS_STREAM_KEY", "market.alpaca.latest_price"))
+		return envOrDefault("ALPACA_REDIS_LATEST_PRICE_KEY", envOrDefault("ALPACA_REDIS_STREAM_KEY", canonical))
 	default:
-		return envOrDefault("REDIS_LATEST_PRICE_KEY", envOrDefault("REDIS_STREAM_KEY", "market.latest_price"))
+		return canonical
 	}
 }

@@ -33,7 +33,7 @@ func getSECEngine() *secengine.SECFinancialEngine {
 	secEngineOnce.Do(func() {
 		latestPriceKey := os.Getenv("SEC_LATEST_PRICE_KEY")
 		if latestPriceKey == "" {
-			latestPriceKey = envOrDefault("SEC_TRADE_STREAM_KEY", "market.price")
+			latestPriceKey = envOrDefault("SEC_TRADE_STREAM_KEY", "market.price.latest")
 		}
 		cfg := secengine.SECFinancialEngineConfig{
 			BaseURL:             envOrDefault("SEC_BASE_URL", "https://data.sec.gov"),
@@ -42,6 +42,7 @@ func getSECEngine() *secengine.SECFinancialEngine {
 			RedisTTL:            durationSecondsEnvOrDefault("SEC_REDIS_TTL_SECONDS", 21600),
 			FactsCacheTTL:       durationSecondsEnvOrDefault("SEC_FACTS_CACHE_TTL_SECONDS", 43200),
 			TradeStreamKey:      latestPriceKey,
+			RealtimeFactorMinInterval: durationSecondsEnvOrDefault("SEC_REALTIME_FACTOR_MIN_INTERVAL_SECONDS", 30),
 			PostgresDSN:         envOrDefault("SEC_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable")),
 			ClickHouseEndpoint:  envOrDefault("SEC_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
 			ClickHouseDatabase:  envOrDefault("SEC_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),

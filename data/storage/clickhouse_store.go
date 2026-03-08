@@ -181,6 +181,75 @@ samples_state AggregateFunction(count, UInt64)
 PARTITION BY toDate(bucket)
 ORDER BY (symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_earnings_calendar (
+symbol String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+name String CODEC(ZSTD(3)),
+hour LowCardinality(String),
+time_classification LowCardinality(String),
+eps_estimate Nullable(Float64) CODEC(ZSTD(3)),
+number_of_estimates Nullable(UInt16) CODEC(ZSTD(3)),
+last_year_eps Nullable(Float64) CODEC(ZSTD(3)),
+fiscal_quarter_ending String CODEC(ZSTD(3)),
+revenue_estimate Nullable(Float64) CODEC(ZSTD(3)),
+market_cap String CODEC(ZSTD(3)),
+market_cap_value Nullable(Float64) CODEC(ZSTD(3)),
+source LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (symbol, date, fiscal_quarter_ending)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_stock_earnings (
+symbol String CODEC(ZSTD(3)),
+period String CODEC(ZSTD(3)),
+report_date Nullable(Date) CODEC(Delta(2), ZSTD(3)),
+eps_actual Float64 CODEC(ZSTD(3)),
+eps_estimate Float64 CODEC(ZSTD(3)),
+surprise Float64 CODEC(ZSTD(3)),
+surprise_percent Float64 CODEC(ZSTD(3)),
+number_of_estimates Nullable(UInt16) CODEC(ZSTD(3)),
+previous_quarter_eps Nullable(Float64) CODEC(ZSTD(3)),
+year_ago_eps Nullable(Float64) CODEC(ZSTD(3)),
+source LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYear(ingested_at)
+ORDER BY (symbol, period)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_earnings_estimate (
+symbol String CODEC(ZSTD(3)),
+period String CODEC(ZSTD(3)),
+eps_actual Nullable(Float64) CODEC(ZSTD(3)),
+eps_avg Nullable(Float64) CODEC(ZSTD(3)),
+eps_low Nullable(Float64) CODEC(ZSTD(3)),
+eps_high Nullable(Float64) CODEC(ZSTD(3)),
+revenue_avg Nullable(Float64) CODEC(ZSTD(3)),
+revenue_low Nullable(Float64) CODEC(ZSTD(3)),
+revenue_high Nullable(Float64) CODEC(ZSTD(3)),
+number_of_estimates Nullable(UInt16) CODEC(ZSTD(3)),
+confidence_score Nullable(Float64) CODEC(ZSTD(3)),
+estimate_source LowCardinality(String),
+coverage LowCardinality(String),
+source LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYear(ingested_at)
+ORDER BY (symbol, period, estimate_source)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.earnings_analytics (
+symbol String CODEC(ZSTD(3)),
+volatility Float64 CODEC(ZSTD(3)),
+mean_surprise Float64 CODEC(ZSTD(3)),
+std_surprise Float64 CODEC(ZSTD(3)),
+samples UInt32 CODEC(ZSTD(3)),
+confidence Float64 CODEC(ZSTD(3)),
+earnings_edge Float64 CODEC(ZSTD(3)),
+earnings_drift Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+ORDER BY symbol
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1m
 TO %s.factor_agg_1m AS
 SELECT
@@ -223,6 +292,22 @@ stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
 GROUP BY symbol, bucket`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_earnings_analytics
+TO %s.earnings_analytics AS
+SELECT
+symbol,
+stddevSamp(surprise_percent) AS volatility,
+avg(surprise) AS mean_surprise,
+stddevSamp(surprise) AS std_surprise,
+toUInt32(countIf(surprise_percent != 0)) AS samples,
+if(countIf(surprise_percent != 0) > 1, 1 / (1 + (stddevSamp(surprise_percent) / 100)), 0) AS confidence,
+if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS earnings_edge,
+(
+	avg(surprise) * if(countIf(surprise_percent != 0) > 1, 1 / (1 + (stddevSamp(surprise_percent) / 100)), 0)
+) AS earnings_drift,
+now() AS ingested_at
+FROM %s.nasdaq_stock_earnings
+GROUP BY symbol`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
@@ -233,6 +318,10 @@ GROUP BY symbol, bucket`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS book_value_per_share Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS debt_to_equity Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_timeseries ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS time_classification LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS market_cap_value Nullable(Float64)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS confidence_score Nullable(Float64)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS earnings_drift Float64", c.database),
 	}
 	if err := c.createRestTable(ctx); err != nil {
 		return err

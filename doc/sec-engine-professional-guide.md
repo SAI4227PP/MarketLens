@@ -393,6 +393,7 @@ Sample response:
 - `limit` (optional; all available recent filings when omitted)
 - Source: `submissions/CIK{cik}.json`
 - Kafka topic: `market.sec.filings` (configurable)
+- Kafka writer mode: async (non-blocking for trade path)
 - Auto trigger:
 - when websocket ingestion is running and SEC engine mode is enabled, trade flow calls a throttled auto-publisher (`<=1 publish per symbol per 24h`)
 - `GET` response returns all available recent filings for the stock from SEC submissions feed (not only 10-K/10-Q/8-K).
@@ -470,7 +471,7 @@ Persistence adapter:
 - key structure via `RedisRecordStore`
 - hot cache with configurable TTL
 - SEC market-cap lookup uses a separate latest-price hash key populated by websocket ingestion:
-- hash key example: `market.price`
+- hash key example: `market.price.latest`
 - field: `<SYMBOL>` (example `AAPL`)
 - value: JSON payload containing `symbol`, `event_type`, `event_time`, `price`, and metadata
 - SEC facts response cache stores gzip-compressed JSON blobs keyed by versioned CIK keys
@@ -610,7 +611,9 @@ Read path in SEC engine:
 
 Environment keys:
 - `SEC_LATEST_PRICE_KEY` (preferred for SEC engine)
-- fallback: `SEC_TRADE_STREAM_KEY`
+- fallback: `SEC_TRADE_STREAM_KEY` (default `market.price.latest`)
+- realtime factor update throttle:
+- `SEC_REALTIME_FACTOR_MIN_INTERVAL_SECONDS` (default `30`)
 - writer-side defaults:
 - `FINNHUB_REDIS_LATEST_PRICE_KEY` (default `market.finnhub.latest_price`)
 - `ALPACA_REDIS_LATEST_PRICE_KEY` (default `market.alpaca.latest_price`)

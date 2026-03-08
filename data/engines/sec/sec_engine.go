@@ -33,6 +33,7 @@ type SECFinancialEngineConfig struct {
 	RedisAddr            string
 	RedisTTL             time.Duration
 	TradeStreamKey       string
+	RealtimeFactorMinInterval time.Duration
 	PostgresDSN          string
 	ClickHouseEndpoint   string
 	ClickHouseDatabase   string
@@ -303,7 +304,10 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
 	}
 	if cfg.TradeStreamKey == "" {
-		cfg.TradeStreamKey = "market.price"
+		cfg.TradeStreamKey = "market.price.latest"
+	}
+	if cfg.RealtimeFactorMinInterval <= 0 {
+		cfg.RealtimeFactorMinInterval = 30 * time.Second
 	}
 	if cfg.ClickHouseEndpoint == "" {
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
@@ -1284,6 +1288,19 @@ func (s *SECFinancialEngine) resolveCIK(ctx context.Context, symbol string) (str
 		return cik, nil
 	}
 
+	// Cross-process cache to avoid repeated SEC ticker-map downloads.
+	cacheKey := "sec:ticker_map:v1"
+	if cachedRaw, ok := s.getCachedJSON(ctx, cacheKey); ok && cachedRaw != "" {
+		cached := map[string]string{}
+		if err := json.Unmarshal([]byte(cachedRaw), &cached); err == nil && len(cached) > 0 {
+			s.tickerToCIK = cached
+			s.tickerMapTTL = time.Now().UTC().Add(24 * time.Hour)
+			if cik := s.tickerToCIK[symbol]; cik != "" {
+				return cik, nil
+			}
+		}
+	}
+
 	var payload map[string]secTickerRecord
 	if err := s.getJSON(ctx, "/files/company_tickers.json", nil, &payload); err != nil {
 		return "", err
@@ -1299,6 +1316,9 @@ func (s *SECFinancialEngine) resolveCIK(ctx context.Context, symbol string) (str
 	}
 	s.tickerToCIK = next
 	s.tickerMapTTL = time.Now().UTC().Add(24 * time.Hour)
+	if raw, err := json.Marshal(next); err == nil {
+		s.setCachedJSON(ctx, cacheKey, string(raw), 24*time.Hour)
+	}
 
 	cik := s.tickerToCIK[symbol]
 	if cik == "" {
@@ -1743,7 +1763,7 @@ func (s *SECFinancialEngine) getKafkaWriter() (*kafka.Writer, error) {
 		RequiredAcks: kafka.RequireOne,
 		BatchSize:    200,
 		BatchTimeout: 200 * time.Millisecond,
-		Async:        false,
+		Async:        true,
 	}
 	return s.kafkaWriter, nil
 }
@@ -2533,7 +2553,7 @@ func (s *SECFinancialEngine) UpdateRealtimeFactorsFromTrade(ctx context.Context,
 	if eventTime <= 0 {
 		ts = time.Now().UTC()
 	}
-	allowed, allowErr := s.allowRealtimeFactorUpdate(ctx, symbol, ts, 5*time.Second)
+	allowed, allowErr := s.allowRealtimeFactorUpdate(ctx, symbol, ts, s.cfg.RealtimeFactorMinInterval)
 	if allowErr != nil {
 		return allowErr
 	}
@@ -3233,6 +3253,8 @@ func (s *SECFinancialEngine) getLatestTradePriceFromRedis(ctx context.Context, s
 	// Backward compatibility for legacy deployments and provider-specific websocket keys.
 	streams = append(
 		streams,
+		"market.price.latest",
+		"market.price",
 		"market.trades.latest",
 		"market.alpaca.latest_price",
 		"market.finnhub.latest_price",
