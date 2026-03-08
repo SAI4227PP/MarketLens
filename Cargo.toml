@@ -1,0 +1,10 @@
+[package]
+name = "marketlens"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "marketlens"
+path = "main.rs"
+
+[dependencies]

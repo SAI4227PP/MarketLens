@@ -1,0 +1,19 @@
+providers:
+  primary: "alpaca"
+  secondary: "finnhub"
+  universe:
+    symbol_mode: "all"
+    include_symbols: []
+    exclude_symbols: []
+
+risk:
+  stale_data_ms: 3000
+  max_spread_bps: 25
+  circuit_breaker:
+    enabled: true
+    max_volatility: 1.20
+
+features:
+  volatility_window: 64
+  momentum_window: 32
+  correlation_window: 64

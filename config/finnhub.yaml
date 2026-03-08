@@ -1,0 +1,10 @@
+finnhub:
+  endpoint: "wss://ws.finnhub.io"
+  token_env: "FINNHUB_API_TOKEN"
+  symbol_mode: "all"
+  symbols: []
+  universe_filters:
+    exchanges: []
+    asset_classes:
+      - "us_equity"
+    exclude_symbols: []

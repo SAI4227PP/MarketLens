@@ -1,0 +1,11 @@
+alpaca:
+  endpoint: "wss://stream.data.alpaca.markets/v2/sip"
+  key_env: "ALPACA_API_KEY"
+  secret_env: "ALPACA_API_SECRET"
+  symbol_mode: "all"
+  symbols: []
+  universe_filters:
+    exchanges: []
+    asset_classes:
+      - "us_equity"
+    exclude_symbols: []

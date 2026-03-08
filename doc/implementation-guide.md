@@ -1,0 +1,228 @@
+# Implementation Guide (Professional Quant Standard)
+
+## 1. Purpose and Scope
+This guide defines the engineering standard for implementing quant features in `MarketLens`, from market-data ingestion through factor computation, risk gating, API exposure, and production monitoring.
+
+Primary goals:
+- Deterministic and reproducible analytics.
+- Low-latency and fault-tolerant processing.
+- Strict risk and data-quality controls.
+- Clear research-to-production lifecycle.
+
+## 2. System Context
+Repository domains:
+- `data/connectors`, `data/ingestion`, `data/streaming`, `data/storage`: market-data intake, normalization, transport, and persistence.
+- `analysis/`, `features/`: analytics and alpha/factor engines (`momentum`, `volatility`, `orderflow`, `sentiment`).
+- `services/`: orchestration and business logic.
+- `api/`: operator/client-facing endpoints.
+- `monitoring/`: feed health, latency tracking, and runtime reliability.
+- `config/`: environment, provider, and analysis configuration.
+- `utils/`: shared infrastructure (time and logging utilities).
+
+## 3. Engineering Principles
+- Correctness before optimization: prove outputs, then tune latency.
+- Deterministic by default: same input window must produce same output.
+- Explicit data contracts: schema/versioned payloads across boundaries.
+- Safe degradation: stale/partial input should downgrade behavior, not crash.
+- Observability as a feature: every critical path must be measurable.
+
+## 4. Quant Development Lifecycle
+1. Problem Framing
+- Define hypothesis, signal horizon, instruments/universe, and target metric.
+- Document assumptions and invalidation criteria.
+
+2. Research Spec
+- Define raw inputs, transformations, and expected feature distribution.
+- Define warm-up window, resampling policy, and missing-data behavior.
+
+3. Design Review
+- Interface contract for connector -> normalizer -> feature engine -> service -> API.
+- Latency budget and failure modes (provider outage, delayed ticks, schema drift).
+
+4. Implementation
+- Build in the appropriate module with isolated responsibilities.
+- Wire with config-based parameters, not hard-coded constants.
+
+5. Validation
+- Backtest/offline replay on fixed snapshots.
+- Out-of-sample and regime-based checks.
+- Stress and chaos testing for degraded feeds.
+
+6. Controlled Release
+- Canary rollout with side-by-side shadow metrics.
+- Promote only after stability and metric thresholds are met.
+
+## 5. Data and Interface Standards
+### 5.1 Market Data Contract
+Each event/frame should include:
+- `symbol`
+- `source`
+- `event_time` (exchange time, UTC normalized)
+- `ingest_time` (system receive time)
+- `sequence` or monotonic source cursor
+- payload fields (price, size, side, venue, etc.)
+
+Rules:
+- No implicit timezone handling. Store UTC internally.
+- Preserve provider provenance and original sequence where possible.
+- Never silently coerce invalid numeric values (NaN/inf/negative where forbidden).
+
+### 5.2 Normalization Rules
+- Centralize unit conversions (currency, notional, bps, lot size).
+- Stamp quality flags (`delayed`, `partial`, `recovered`, `imputed`).
+- Reject or quarantine malformed records with structured error reason.
+
+### 5.3 Versioning
+- Schema changes require version bump and compatibility notes.
+- API responses must support additive evolution before breaking changes.
+
+## 6. Latency, Throughput, and Reliability Targets
+Define and publish SLOs per pipeline stage:
+- Ingestion p99 latency
+- Feature compute p99 latency
+- API response p99 latency
+- Feed freshness lag
+- Availability target per critical service
+
+Recommended production policy:
+- p50/p95/p99 metrics mandatory per stage.
+- Backpressure strategy documented for each stream processor.
+- Graceful failover for primary data provider outages.
+
+## 7. Risk Controls (Mandatory)
+- Pre-trade or signal-emission gates must include:
+  - stale-data threshold
+  - max spread/volatility guardrails
+  - circuit breaker on anomalous jump conditions
+- Hard-stop conditions must be explicit and test-covered.
+- All thresholds parameterized via `config/` with environment separation.
+
+## 8. Feature Engine Standards
+For any engine in `features/` or `analysis/`:
+- Input contract:
+  - expected cadence (tick, 1s, 1m)
+  - warm-up requirement
+  - missing/outlier handling
+- Output contract:
+  - value range constraints
+  - confidence/quality metadata
+  - timestamp alignment and horizon semantics
+- Calibration:
+  - parameters traceable to research run ID or documented rationale
+
+## 9. Testing and Validation Matrix
+### 9.1 Unit Tests
+- Mathematical correctness for transformations and indicators.
+- Boundary cases (empty windows, duplicate timestamps, gaps, outliers).
+
+### 9.2 Integration Tests
+- Connector -> normalizer -> feature engine data flow.
+- Stream and storage interoperability (Kafka/Redis/ClickHouse layers).
+
+### 9.3 Determinism Tests
+- Replay identical input twice; enforce byte-equivalent outputs where expected.
+
+### 9.4 Performance Tests
+- Load profile at expected peak symbol universe.
+- Validate no uncontrolled latency spikes under burst scenarios.
+
+### 9.5 Fault Injection
+- Simulate provider disconnects, delayed packets, and malformed payloads.
+- Verify safe fallback and alert generation.
+
+## 10. Observability and Operations
+Required telemetry:
+- Metrics: throughput, lag, latency percentiles, error rates, drop rates.
+- Logs: structured JSON with correlation IDs and symbol/source tags.
+- Tracing: request/stream-span lineage for cross-service debugging.
+
+Alerting minimum:
+- feed stale beyond threshold
+- connector error burst
+- feature compute timeout
+- API p99 breach
+
+Runbooks:
+- Every critical alert must map to a concrete remediation procedure.
+
+## 11. Security and Governance
+- Secrets must not be committed; load from secure environment sources.
+- Access to provider credentials and production configs should be least-privilege.
+- Research artifacts used for production calibration should be immutable and referenced.
+- Change approvals required for risk limits and production thresholds.
+
+## 12. Coding Standards (Multi-Language)
+- Rust (`analysis/`, `services/`, `monitoring/`, some `features/`):
+  - prefer explicit types for domain models
+  - avoid panic paths in production code; return typed errors
+- Go (`api/`, `data/ingestion`, `data/streaming`, connectors):
+  - pass context through request/stream boundaries
+  - keep handlers thin; delegate logic to services
+- C++ (`features/orderflow`):
+  - isolate performance-critical loops
+  - avoid hidden heap churn in hot paths
+- Python (`features/sentiment`):
+  - pin dependency versions
+  - isolate model I/O and inference from orchestration
+
+Across all languages:
+- No magic constants in logic paths; parameterize via config.
+- Failures must be actionable and include source, symbol, and phase.
+
+## 13. Release and Rollback Procedure
+1. Validate against test matrix.
+2. Deploy to staging with replay data.
+3. Canary in production with shadow comparison.
+4. Monitor SLO and quality deltas for fixed observation window.
+5. Promote or rollback based on pre-defined decision thresholds.
+
+Rollback requirements:
+- previous stable artifact and config snapshot available
+- migration compatibility verified before release
+
+## 14. Implementation Checklist (Use Per PR)
+- [ ] Problem statement and acceptance criteria documented.
+- [ ] Data contract updates reviewed and versioned.
+- [ ] Risk gates and stale-data checks implemented.
+- [ ] Unit/integration/performance tests added or updated.
+- [ ] Metrics/logs/traces for new critical path added.
+- [ ] Config values externalized and environment-scoped.
+- [ ] Runbook/operational notes updated.
+- [ ] Rollback plan validated.
+
+## 15. PR Template Snippet
+Use this structure in each implementation PR:
+
+```text
+Title: <feature>: <short description>
+
+Business/Research Intent:
+- Hypothesis:
+- Target instruments/horizon:
+
+Data Contract Changes:
+- Input schema/version:
+- Output schema/version:
+
+Risk Controls:
+- Stale threshold:
+- Circuit breaker conditions:
+
+Validation:
+- Unit:
+- Integration:
+- Replay/Backtest:
+- Performance:
+
+Operational Impact:
+- New metrics/alerts:
+- Runbook updates:
+
+Release Plan:
+- Canary scope:
+- Success criteria:
+- Rollback trigger:
+```
+
+## 16. Change Log
+- 2026-03-08: Replaced baseline template with professional quant engineering standard.
