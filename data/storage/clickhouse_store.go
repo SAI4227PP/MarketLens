@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -268,6 +269,55 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 ORDER BY symbol
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_data (
+date Date CODEC(Delta(2), ZSTD(3)),
+series LowCardinality(String),
+value Float64 CODEC(ZSTD(3)),
+units LowCardinality(String),
+source LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (series, date)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_features_daily (
+date Date CODEC(Delta(2), ZSTD(3)),
+gdp_growth Nullable(Float64) CODEC(ZSTD(3)),
+inflation_yoy Nullable(Float64) CODEC(ZSTD(3)),
+unemployment Nullable(Float64) CODEC(ZSTD(3)),
+yield_spread Nullable(Float64) CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY date
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_signals_daily (
+date Date CODEC(Delta(2), ZSTD(3)),
+yield_spread Nullable(Float64) CODEC(ZSTD(3)),
+inflation_yoy_percent Nullable(Float64) CODEC(ZSTD(3)),
+real_interest_rate Nullable(Float64) CODEC(ZSTD(3)),
+recession_indicator UInt8,
+macro_momentum Nullable(Float64) CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY date
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.asset_factors_daily (
+symbol String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+price Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+earnings_momentum Nullable(Float64) CODEC(ZSTD(3)),
+macro_regime LowCardinality(String),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (date, symbol)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1m
 TO %s.factor_agg_1m AS
 SELECT
@@ -351,6 +401,104 @@ now() AS ingested_at
 FROM %s.nasdaq_earnings_calendar
 WHERE market_cap != ''
 GROUP BY symbol`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_features_daily
+TO %s.macro_features_daily AS
+WITH dates AS (
+	SELECT DISTINCT date
+	FROM %s.macro_data
+),
+pivot AS (
+	SELECT
+		date,
+		maxIf(toNullable(value), series = 'GDP') AS gdp,
+		maxIf(toNullable(value), series = 'CPIAUCSL') AS cpi,
+		maxIf(toNullable(value), series = 'UNRATE') AS unemployment,
+		maxIf(toNullable(value), series = 'DGS10') AS dgs10,
+		maxIf(toNullable(value), series = 'DGS2') AS dgs2,
+		maxIf(toNullable(value), series = 'T10Y2Y') AS t10y2y
+	FROM %s.macro_data
+	GROUP BY date
+)
+SELECT
+	d.date AS date,
+	if(not isNull(p.gdp) AND not isNull(py.gdp) AND py.gdp != 0, ((p.gdp / py.gdp) - 1.0) * 100.0, NULL) AS gdp_growth,
+	if(not isNull(p.cpi) AND not isNull(py.cpi) AND py.cpi != 0, ((p.cpi / py.cpi) - 1.0) * 100.0, NULL) AS inflation_yoy,
+	p.unemployment AS unemployment,
+	if(not isNull(p.t10y2y), p.t10y2y, if(not isNull(p.dgs10) AND not isNull(p.dgs2), p.dgs10 - p.dgs2, NULL)) AS yield_spread,
+	now() AS ingested_at
+FROM dates d
+LEFT JOIN pivot p ON p.date = d.date
+LEFT JOIN pivot py ON py.date = addYears(d.date, -1)`, c.database, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_signals_daily
+TO %s.macro_signals_daily AS
+WITH dates AS (
+	SELECT DISTINCT date
+	FROM %s.macro_data
+),
+pivot AS (
+	SELECT
+		date,
+		maxIf(toNullable(value), series = 'DGS10') AS dgs10,
+		maxIf(toNullable(value), series = 'DGS2') AS dgs2,
+		maxIf(toNullable(value), series = 'T10Y2Y') AS t10y2y,
+		maxIf(toNullable(value), series = 'FEDFUNDS') AS fedfunds,
+		maxIf(toNullable(value), series = 'CPIAUCSL') AS cpi
+	FROM %s.macro_data
+	GROUP BY date
+)
+SELECT
+	d.date AS date,
+	if(not isNull(p.t10y2y), p.t10y2y, if(not isNull(p.dgs10) AND not isNull(p.dgs2), p.dgs10 - p.dgs2, NULL)) AS yield_spread,
+	if(not isNull(p.cpi) AND not isNull(py.cpi) AND py.cpi != 0, ((p.cpi / py.cpi) - 1.0) * 100.0, NULL) AS inflation_yoy_percent,
+	if(not isNull(p.fedfunds) AND not isNull(p.cpi) AND not isNull(py.cpi) AND py.cpi != 0,
+		p.fedfunds - (((p.cpi / py.cpi) - 1.0) * 100.0),
+		NULL) AS real_interest_rate,
+	toUInt8(if(if(not isNull(p.t10y2y), p.t10y2y, if(not isNull(p.dgs10) AND not isNull(p.dgs2), p.dgs10 - p.dgs2, NULL)) < 0, 1, 0)) AS recession_indicator,
+	if(not isNull(p.cpi) AND not isNull(py.cpi) AND py.cpi != 0,
+		(if(not isNull(p.t10y2y), p.t10y2y, if(not isNull(p.dgs10) AND not isNull(p.dgs2), p.dgs10 - p.dgs2, 0.0))) * (((p.cpi / py.cpi) - 1.0) * 100.0),
+		NULL) AS macro_momentum,
+	now() AS ingested_at
+FROM dates d
+LEFT JOIN pivot p ON p.date = d.date
+LEFT JOIN pivot py ON py.date = addYears(d.date, -1)`, c.database, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_asset_factors_daily
+TO %s.asset_factors_daily AS
+SELECT
+	ff.symbol AS symbol,
+	ff.as_of_date AS date,
+	ff.pe AS pe,
+	ff.pb AS pb,
+	ff.roe AS roe,
+	ff.price AS price,
+	ff.market_cap AS market_cap,
+	ea.earnings_momentum AS earnings_momentum,
+	if(
+		isNull(mf.yield_spread) OR isNull(mf.inflation_yoy) OR isNull(mf.unemployment),
+		'unknown',
+		if(
+			mf.yield_spread < 0 AND mf.unemployment >= 5.5,
+			'recession',
+			if(
+				mf.inflation_yoy >= 4 AND mf.unemployment >= 4.5,
+				'stagflation',
+				if(
+					mf.inflation_yoy <= 2.5 AND mf.unemployment < 5,
+					'disinflation',
+					'expansion'
+				)
+			)
+		)
+	) AS macro_regime,
+	now() AS ingested_at
+FROM %s.fundamental_factors ff
+LEFT JOIN (
+	SELECT
+		symbol,
+		argMax(earnings_momentum, ingested_at) AS earnings_momentum
+	FROM %s.earnings_analytics
+	GROUP BY symbol
+) ea ON ff.symbol = ea.symbol
+LEFT JOIN %s.macro_features_daily mf ON ff.as_of_date = mf.date`, c.database, c.database, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
@@ -383,10 +531,17 @@ ADD PROJECTION IF NOT EXISTS factor_screen
 SELECT symbol, as_of_date, roe, pb, pe, debt_to_equity
 ORDER BY (roe, pb, pe)
 )`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.asset_factors_daily
+ADD PROJECTION IF NOT EXISTS asset_screen
+(
+SELECT symbol, date, roe, pe, pb, macro_regime
+ORDER BY (macro_regime, roe, pe, pb)
+)`, c.database),
 	}
 	for _, q := range optional {
 		_ = c.exec(ctx, q, nil)
 	}
+	_ = c.setupKafkaTickPipelineFromEnv(ctx)
 	return nil
 }
 
@@ -528,4 +683,76 @@ func gzipCompressBytes(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return b.Bytes(), nil
+}
+
+func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Context) error {
+	brokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
+	if brokers == "" {
+		return nil
+	}
+	topicPrefix := strings.TrimSpace(os.Getenv("KAFKA_TOPIC_PREFIX"))
+	if topicPrefix == "" {
+		topicPrefix = "market"
+	}
+	topic := strings.TrimSpace(os.Getenv("KAFKA_TICKS_TOPIC"))
+	if topic == "" {
+		topic = topicPrefix + ".ticks"
+	}
+	targetTable := strings.TrimSpace(os.Getenv("CLICKHOUSE_TICKS_TABLE"))
+	if targetTable == "" {
+		targetTable = "ticks"
+	}
+	kafkaTable := strings.TrimSpace(os.Getenv("CLICKHOUSE_KAFKA_TICKS_TABLE"))
+	if kafkaTable == "" {
+		kafkaTable = "ticks_kafka"
+	}
+	consumerGroup := strings.TrimSpace(os.Getenv("CLICKHOUSE_KAFKA_GROUP"))
+	if consumerGroup == "" {
+		consumerGroup = "marketlens_clickhouse_ticks"
+	}
+
+	if err := c.EnsureTickTable(ctx, targetTable); err != nil {
+		return err
+	}
+
+	createKafkaTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+symbol String,
+source String,
+event_type String,
+event_time Int64,
+ingest_time Int64,
+sequence Int64,
+price Float64,
+size Float64,
+bid Float64,
+ask Float64,
+quality String
+) ENGINE = Kafka
+SETTINGS
+ kafka_broker_list = '%s',
+ kafka_topic_list = '%s',
+ kafka_group_name = '%s',
+ kafka_format = 'JSONEachRow',
+ kafka_num_consumers = 1,
+ kafka_handle_error_mode = 'stream'`, c.database, kafkaTable, brokers, topic, consumerGroup)
+	if err := c.exec(ctx, createKafkaTable, nil); err != nil {
+		return err
+	}
+
+	createMV := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
+TO %s.%s AS
+SELECT
+symbol,
+source,
+event_type,
+event_time,
+ingest_time,
+sequence,
+price,
+size,
+bid,
+ask,
+quality
+FROM %s.%s`, c.database, kafkaTable, targetTable, c.database, targetTable, c.database, kafkaTable)
+	return c.exec(ctx, createMV, nil)
 }
