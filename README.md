@@ -1,0 +1,80 @@
+# MarketLens
+
+MarketLens is a multi-language quantitative market intelligence stack for ingesting live market data, computing analytics/features, and exposing operational and analytical outputs through services and APIs.
+
+## Objectives
+- Build deterministic, production-grade quant analytics.
+- Maintain low-latency, reliable data and feature pipelines.
+- Enforce strong risk, validation, and observability standards.
+
+## Repository Structure
+- `api/`: API server and route handlers.
+- `services/`: orchestration/business logic layer.
+- `analysis/`: analytical modules (regime, liquidity, correlation, market structure).
+- `features/`: feature engines (momentum, volatility, orderflow, sentiment).
+- `data/connectors/`: provider connectors and interfaces.
+- `data/ingestion/`: ingestion and normalization flow.
+- `data/streaming/`: streaming transport adapters (Kafka/Redis).
+- `data/storage/`: persistence/cache integrations (ClickHouse/Redis).
+- `monitoring/`: latency/feed health monitoring.
+- `config/`: provider and analysis configuration.
+- `utils/`: shared utilities (logging, time, helpers).
+- `doc/`: engineering and implementation documentation.
+
+## Engineering Standard
+Implementation and release standards are defined in:
+- [Implementation Guide](c:\MarketLens\doc\implementation-guide.md)
+
+This guide is mandatory for feature development, validation, and production rollout.
+
+## Quant Workflow (Required)
+1. Define hypothesis, scope, horizon, and acceptance criteria.
+2. Specify data contracts and failure modes.
+3. Implement with config-driven parameters and explicit risk gates.
+4. Validate with unit/integration/determinism/performance tests.
+5. Add observability (metrics, logs, alerts, runbook notes).
+6. Release via controlled rollout with rollback readiness.
+
+## Development Notes
+- The codebase spans Rust, Go, C++, and Python. Keep boundaries explicit and contracts stable.
+- Avoid hard-coded strategy/risk constants in code paths; place them in `config/`.
+- Preserve timestamp integrity (`event_time` vs `ingest_time`) and source provenance.
+- Treat stale/partial market data as first-class operational states.
+
+## Contribution Expectations
+Every change should include:
+- Clear problem statement and impact scope.
+- Contract/schema implications.
+- Risk control updates (if signal or execution logic changes).
+- Test evidence for correctness and regressions.
+- Operational impact notes (new metrics/alerts/runbook updates).
+
+## Getting Started
+Prerequisites:
+- Go 1.22+
+- Rust (stable toolchain with `cargo`)
+- Python 3.11+ (for sentiment module workflows)
+- Docker (optional, for local infra)
+
+Commands:
+- Run API: `go run ./api`
+- Run Rust analytics entrypoint: `cargo run`
+- Run tests: `go test ./... && cargo test`
+- Start local infra: `docker compose up -d`
+
+## Current Implementation Baseline
+- Rust analytics stack with:
+  - momentum and volatility engines
+  - liquidity/market structure/correlation/regime analysis
+  - orchestration service and latency monitor
+  - storage adapters for Redis and ClickHouse abstractions
+- Go stack with:
+  - connector interfaces and seeded provider connectors
+  - ingestion normalizer and websocket-style ingestion loop
+  - Redis/Kafka stream publishers
+  - API routes for market analysis and volatility snapshots
+  - feed health monitor for freshness checks
+- C++ orderflow engine:
+  - rolling VPIN-like imbalance metric
+- Python sentiment engine:
+  - lexicon-based headline sentiment scoring and aggregation
