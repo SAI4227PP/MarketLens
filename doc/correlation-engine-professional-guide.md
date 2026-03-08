@@ -9,6 +9,7 @@
 - `metric` (optional; currently only `price`, default `price`)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `window` (rolling only; optional integer, default `60`, min `2`, max `1000`)
+- `windows` (rolling only; optional comma-separated integers, e.g. `30,90`; if set, API returns multi-window rolling results)
 
 ## Example
 Request:
@@ -58,6 +59,59 @@ Response:
     { "date": "2025-01-03", "correlation": 0.78 },
     { "date": "2025-01-06", "correlation": 0.81 },
     { "date": "2025-01-07", "correlation": 0.79 }
+  ]
+}
+```
+
+## Rolling Multi-Window Example (30d and 90d)
+Request:
+```http
+GET /v1/correlation/rolling?symbols=AAPL,NVDA&metric=price&period=1y&windows=30,90
+```
+
+Response:
+```json
+{
+  "source": "clickhouse",
+  "metric": "price",
+  "correlationBasis": "returns",
+  "period": "1y",
+  "fromDate": "2025-03-09",
+  "symbols": ["AAPL", "NVDA"],
+  "windows": [30, 90],
+  "results": [
+    {
+      "window": 30,
+      "result": {
+        "source": "clickhouse",
+        "metric": "price",
+        "correlationBasis": "returns",
+        "period": "1y",
+        "window": 30,
+        "symbols": ["AAPL", "NVDA"],
+        "count": 2,
+        "data": [
+          { "date": "2025-01-03", "correlation": 0.75 },
+          { "date": "2025-01-06", "correlation": 0.77 }
+        ]
+      }
+    },
+    {
+      "window": 90,
+      "result": {
+        "source": "clickhouse",
+        "metric": "price",
+        "correlationBasis": "returns",
+        "period": "1y",
+        "window": 90,
+        "symbols": ["AAPL", "NVDA"],
+        "count": 2,
+        "data": [
+          { "date": "2025-01-03", "correlation": 0.70 },
+          { "date": "2025-01-06", "correlation": 0.71 }
+        ]
+      }
+    }
   ]
 }
 ```

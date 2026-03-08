@@ -383,6 +383,45 @@ FORMAT JSONEachRow`, symbolExpr, symbolExpr, c.cfg.ClickHouseDatabase, symbolExp
 	}, nil
 }
 
+func (c *CorrelationEngine) RollingCorrelationMulti(ctx context.Context, rawSymbols, metric, period string, windows []int) (map[string]any, error) {
+	if len(windows) == 0 {
+		return nil, errors.New("windows is required")
+	}
+	symbols := normalizeSymbols(rawSymbols)
+	if len(symbols) < 2 {
+		return nil, errors.New("at least two symbols are required")
+	}
+	if !strings.EqualFold(strings.TrimSpace(metric), "price") {
+		return nil, fmt.Errorf("unsupported metric: %s", metric)
+	}
+	fromDate, resolvedPeriod := resolvePeriod(period)
+
+	out := make([]map[string]any, 0, len(windows))
+	for _, w := range windows {
+		if w <= 1 || w > 1000 {
+			return nil, fmt.Errorf("invalid window: %d", w)
+		}
+		one, err := c.RollingCorrelation(ctx, rawSymbols, metric, period, w)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]any{
+			"window": w,
+			"result": one,
+		})
+	}
+	return map[string]any{
+		"source":           "clickhouse",
+		"metric":           "price",
+		"correlationBasis": "returns",
+		"period":           resolvedPeriod,
+		"fromDate":         fromDate.Format("2006-01-02"),
+		"symbols":          symbols,
+		"windows":          windows,
+		"results":          out,
+	}, nil
+}
+
 func expectedPairCount(n int) int {
 	if n <= 1 {
 		return 1

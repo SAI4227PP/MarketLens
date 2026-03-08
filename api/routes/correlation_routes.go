@@ -87,10 +87,39 @@ func CorrelationRollingHandler(w http.ResponseWriter, r *http.Request) {
 		metric = "price"
 	}
 	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	if rawWindows := strings.TrimSpace(r.URL.Query().Get("windows")); rawWindows != "" {
+		parts := strings.Split(rawWindows, ",")
+		windows := make([]int, 0, len(parts))
+		seen := map[int]struct{}{}
+		for _, part := range parts {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				continue
+			}
+			parsed, err := strconv.Atoi(token)
+			if err != nil || parsed <= 1 || parsed > 1000 {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid window: %s", token))
+				return
+			}
+			if _, ok := seen[parsed]; ok {
+				continue
+			}
+			seen[parsed] = struct{}{}
+			windows = append(windows, parsed)
+		}
+		if len(windows) == 0 {
+			writeError(w, http.StatusBadRequest, "windows is required")
+			return
+		}
+		withCorrelationEngine(w, r, func(ctx context.Context, e *correlationengine.CorrelationEngine) (any, error) {
+			return e.RollingCorrelationMulti(ctx, symbols, metric, period, windows)
+		})
+		return
+	}
 	window := 60
 	if raw := strings.TrimSpace(r.URL.Query().Get("window")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 1 {
+		if err != nil || parsed <= 1 || parsed > 1000 {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid window: %s", raw))
 			return
 		}
