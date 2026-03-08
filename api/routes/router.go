@@ -89,6 +89,11 @@ func RegisterRoutes(mux *http.ServeMux) {
 
 	// Time-series analytics endpoint.
 	mux.HandleFunc("/v1/timeseries", TimeSeriesHandler)
+
+	// Correlation and factor backtest analytics endpoints.
+	mux.HandleFunc("/v1/correlation", CorrelationHandler)
+	mux.HandleFunc("/v1/correlation/rolling", CorrelationRollingHandler)
+	mux.HandleFunc("/v1/backtest", BacktestHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

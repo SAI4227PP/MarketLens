@@ -194,6 +194,15 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(d)
 ORDER BY (symbol, d)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.daily_returns (
+symbol String CODEC(ZSTD(3)),
+d Date CODEC(Delta(2), ZSTD(3)),
+r Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(d)
+ORDER BY (symbol, d)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_earnings_calendar (
 symbol String CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
@@ -406,6 +415,17 @@ now() AS ingested_at
 FROM %s.factor_timeseries
 WHERE price > 0
 GROUP BY symbol, d`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_daily_returns
+TO %s.daily_returns AS
+SELECT
+curr.symbol AS symbol,
+curr.d AS d,
+(curr.close_price / prev.close_price) - 1 AS r,
+now() AS ingested_at
+FROM %s.daily_prices AS curr
+ASOF LEFT JOIN %s.daily_prices AS prev
+ON curr.symbol = prev.symbol AND prev.d < curr.d
+WHERE prev.close_price > 0`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_earnings_analytics
 TO %s.earnings_analytics AS
 SELECT
@@ -641,6 +661,14 @@ ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
 ADD INDEX IF NOT EXISTS idx_market_cap market_cap TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
 ADD INDEX IF NOT EXISTS idx_momentum earnings_momentum TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.daily_prices
+ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.daily_prices
+ADD INDEX IF NOT EXISTS idx_date d TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.daily_returns
+ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.daily_returns
+ADD INDEX IF NOT EXISTS idx_date d TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.symbol_master
 ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE tokenbf_v1(1024, 3, 0) GRANULARITY 1`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.symbol_master

@@ -32,6 +32,8 @@ Engine-specific implementation references:
 - [FRED Engine Guide](c:\MarketLens\doc\fred-engine-professional-guide.md)
 - [Search Engine Guide](c:\MarketLens\doc\search-engine-professional-guide.md)
 - [Time Series Engine Guide](c:\MarketLens\doc\timeseries-engine-professional-guide.md)
+- [Correlation Engine Guide](c:\MarketLens\doc\correlation-engine-professional-guide.md)
+- [Backtest Engine Guide](c:\MarketLens\doc\backtest-engine-professional-guide.md)
 
 ## Quant Workflow (Required)
 1. Define hypothesis, scope, horizon, and acceptance criteria.
@@ -68,6 +70,14 @@ Commands:
 - Run tests: `go test ./... && cargo test`
 - Start local infra: `docker compose up -d`
 
+Rust runtime env knobs:
+- `MARKETLENS_FEATURE_WINDOW` (default `32`)
+- `MARKETLENS_BENCHMARK_RETURN` (default `0.0006`)
+- `MARKETLENS_WRITE_CLICKHOUSE` (default `false`)
+- `CLICKHOUSE_ENDPOINT` (default `http://localhost:8123`)
+- `CLICKHOUSE_DATABASE` (default `marketlens`)
+- `CLICKHOUSE_TICKS_TABLE` (default `ticks`)
+
 ## Current Implementation Baseline
 - Rust analytics stack with:
   - momentum and volatility engines
@@ -91,6 +101,9 @@ Commands:
 - Search and analytics:
   - `/v1/search`
   - `/v1/timeseries` (supports `metric=`, multi-metric `metrics=roe,pe,market_cap`, and `forward_fill=true`)
+  - `/v1/correlation`
+  - `/v1/correlation/rolling` (supports `window=60`, return-based rolling correlation)
+  - `/v1/backtest`
   - `/v1/screener`
   - `/v1/screener/cross-asset`
 - Macro (FRED):
