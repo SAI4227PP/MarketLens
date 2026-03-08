@@ -5,9 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
+	"marketlens/data/storage"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,35 +20,31 @@ type PortfolioEngineConfig struct {
 }
 
 type PortfolioEngine struct {
-	cfg    PortfolioEngineConfig
-	client *http.Client
+	cfg         PortfolioEngineConfig
+	queryClient *storage.ClickHouseQueryClient
 }
 
 func NewPortfolioEngineWithConfig(cfg PortfolioEngineConfig) *PortfolioEngine {
-	if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
-		cfg.ClickHouseEndpoint = "http://localhost:8123"
-	}
-	if strings.TrimSpace(cfg.ClickHouseDatabase) == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
-	}
-	if cfg.RequestTimeout <= 0 {
-		cfg.RequestTimeout = 15 * time.Second
-	}
-	transport := &http.Transport{
+	cfg.ClickHouseEndpoint, cfg.ClickHouseDatabase, cfg.RequestTimeout = storage.ResolveClickHouseDefaults(
+		cfg.ClickHouseEndpoint,
+		cfg.ClickHouseDatabase,
+		cfg.RequestTimeout,
+		15*time.Second,
+	)
+	queryClient := storage.NewClickHouseQueryClient(storage.ClickHouseQueryClientConfig{
+		Endpoint:            cfg.ClickHouseEndpoint,
+		RequestTimeout:      cfg.RequestTimeout,
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
-	}
+	})
 	return &PortfolioEngine{
-		cfg: cfg,
-		client: &http.Client{
-			Timeout:   cfg.RequestTimeout,
-			Transport: transport,
-		},
+		cfg:         cfg,
+		queryClient: queryClient,
 	}
 }
 
-func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64) (map[string]any, error) {
+func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64, turnoverLambda float64, prevWeightsRaw string) (map[string]any, error) {
 	symbols := normalizePortfolioSymbols(rawSymbols)
 	if len(symbols) < 2 {
 		return nil, errors.New("at least two symbols are required")
@@ -72,6 +67,16 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	if maxWeight*float64(len(symbols)) < 1.0 {
 		return nil, fmt.Errorf("max_weight %.4f is infeasible for %d symbols", maxWeight, len(symbols))
 	}
+	if turnoverLambda < 0 {
+		turnoverLambda = 0
+	}
+	prevWeights, hasPrev, err := parsePrevWeights(prevWeightsRaw, len(symbols), maxWeight)
+	if err != nil {
+		return nil, err
+	}
+	if !hasPrev {
+		prevWeights = equalWeights(len(symbols))
+	}
 	fromDate, resolvedPeriod := resolvePortfolioPeriod(period)
 	rows, err := p.queryDailyReturns(ctx, symbols, fromDate)
 	if err != nil {
@@ -87,13 +92,21 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	cov := shrinkCovariance(sampleCov, shrinkageAlpha)
 	corr := correlationFromCovariance(cov)
 
-	wMinVar := optimizeMinVariance(cov, 600, 0.05, maxWeight)
+	wMinVar := optimizeMinVariance(cov, 600, 0.05, maxWeight, turnoverLambda, prevWeights)
 	retMinVar, volMinVar, sharpeMinVar := portfolioStats(wMinVar, mu, cov, riskFreeRate)
+	rcMinVar := riskContributions(wMinVar, cov)
+	turnoverMinVar := turnover(wMinVar, prevWeights)
+	diversificationMinVar := diversificationRatio(wMinVar, cov)
+	hhiMinVar := herfindahlIndex(wMinVar)
 
-	wMaxSharpe := optimizeMaxSharpe(mu, cov, riskFreeRate, 1000, 0.03, maxWeight)
+	wMaxSharpe := optimizeMaxSharpe(mu, cov, riskFreeRate, 1000, 0.03, maxWeight, turnoverLambda, prevWeights)
 	retMaxSharpe, volMaxSharpe, sharpeMaxSharpe := portfolioStats(wMaxSharpe, mu, cov, riskFreeRate)
+	rcMaxSharpe := riskContributions(wMaxSharpe, cov)
+	turnoverMaxSharpe := turnover(wMaxSharpe, prevWeights)
+	diversificationMaxSharpe := diversificationRatio(wMaxSharpe, cov)
+	hhiMaxSharpe := herfindahlIndex(wMaxSharpe)
 
-	frontier := buildEfficientFrontier(mu, cov, riskFreeRate, frontierPoints, maxWeight)
+	frontier := buildEfficientFrontier(mu, cov, riskFreeRate, frontierPoints, maxWeight, turnoverLambda, prevWeights)
 
 	return map[string]any{
 		"source":            "clickhouse",
@@ -106,8 +119,11 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 		"riskFreeRate":      riskFreeRate,
 		"shrinkageAlpha":    shrinkageAlpha,
 		"constraints": map[string]any{
-			"maxWeight": maxWeight,
+			"maxWeight":              maxWeight,
+			"transactionCostLambda":  turnoverLambda,
+			"hasPreviousWeights":     hasPrev,
 		},
+		"previousWeights":   vectorBySymbol(symbols, prevWeights),
 		"expectedReturns":   vectorBySymbol(symbols, mu),
 		"covarianceMatrix":  cov,
 		"sampleCovarianceMatrix": sampleCov,
@@ -117,12 +133,20 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 			"volatility":     volMaxSharpe,
 			"sharpe":         sharpeMaxSharpe,
 			"weights":        vectorBySymbol(symbols, wMaxSharpe),
+			"turnover":       turnoverMaxSharpe,
+			"riskContribution": vectorBySymbol(symbols, rcMaxSharpe),
+			"diversificationRatio": diversificationMaxSharpe,
+			"hhi":                  hhiMaxSharpe,
 		},
 		"minVariance": map[string]any{
 			"expectedReturn": retMinVar,
 			"volatility":     volMinVar,
 			"sharpe":         sharpeMinVar,
 			"weights":        vectorBySymbol(symbols, wMinVar),
+			"turnover":       turnoverMinVar,
+			"riskContribution": vectorBySymbol(symbols, rcMinVar),
+			"diversificationRatio": diversificationMinVar,
+			"hhi":                  hhiMinVar,
 		},
 		"frontier": frontier,
 	}, nil
@@ -146,7 +170,7 @@ WHERE d >= {from_date:Date}
 AND isFinite(r)
 ORDER BY d ASC, symbol ASC
 FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, symbolExpr)
-	return p.clickhouseQueryJSONEachRow(ctx, query, params, 120000)
+	return p.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
 }
 
 func buildReturnMatrix(rows []map[string]any, symbols []string) ([][]float64, []string) {
@@ -168,7 +192,7 @@ func buildReturnMatrix(rows []map[string]any, symbols []string) ([][]float64, []
 	for d := range byDate {
 		dates = append(dates, d)
 	}
-	sortStrings(dates)
+	sort.Strings(dates)
 	mat := make([][]float64, 0, len(dates))
 	outDates := make([]string, 0, len(dates))
 	for _, d := range dates {
@@ -304,13 +328,16 @@ func shrinkCovariance(sampleCov [][]float64, alpha float64) [][]float64 {
 	return out
 }
 
-func optimizeMinVariance(cov [][]float64, iterations int, step float64, maxWeight float64) []float64 {
+func optimizeMinVariance(cov [][]float64, iterations int, step float64, maxWeight float64, turnoverLambda float64, prevWeights []float64) []float64 {
 	n := len(cov)
 	w := equalWeights(n)
 	for it := 0; it < iterations; it++ {
 		grad := matVec(cov, w)
 		for i := range grad {
 			grad[i] *= 2
+			if turnoverLambda > 0 {
+				grad[i] += turnoverLambda * sign(w[i]-prevWeights[i])
+			}
 		}
 		for i := 0; i < n; i++ {
 			w[i] -= step * grad[i]
@@ -320,7 +347,7 @@ func optimizeMinVariance(cov [][]float64, iterations int, step float64, maxWeigh
 	return w
 }
 
-func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iterations int, step float64, maxWeight float64) []float64 {
+func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iterations int, step float64, maxWeight float64, turnoverLambda float64, prevWeights []float64) []float64 {
 	n := len(mu)
 	w := equalWeights(n)
 	for it := 0; it < iterations; it++ {
@@ -331,29 +358,29 @@ func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iteratio
 		excess := ret - riskFree
 		cw := matVec(cov, w)
 		grad := make([]float64, n)
-		vol3 := vol * vol * vol
 		for i := 0; i < n; i++ {
-			grad[i] = (mu[i]*vol - excess*cw[i]/vol) / (vol * vol)
-			if !isFinite(grad[i]) {
-				grad[i] = 0
+			gradSharpe := (mu[i]*vol - excess*cw[i]/vol) / (vol * vol)
+			if !isFinite(gradSharpe) {
+				gradSharpe = 0
+			}
+			grad[i] = -gradSharpe
+			if turnoverLambda > 0 {
+				grad[i] += turnoverLambda * sign(w[i]-prevWeights[i])
 			}
 			if math.Abs(grad[i]) > 1e6 {
 				grad[i] = math.Copysign(1e6, grad[i])
 			}
-			if !isFinite(vol3) || vol3 <= 0 {
-				continue
-			}
 		}
 		lr := step / math.Sqrt(float64(it+1))
 		for i := 0; i < n; i++ {
-			w[i] += lr * grad[i]
+			w[i] -= lr * grad[i]
 		}
 		w = projectToCappedSimplex(w, maxWeight)
 	}
 	return w
 }
 
-func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, points int, maxWeight float64) []map[string]any {
+func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, points int, maxWeight float64, turnoverLambda float64, prevWeights []float64) []map[string]any {
 	if points < 2 {
 		points = 2
 	}
@@ -374,7 +401,7 @@ func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, poi
 	for i := 0; i < points; i++ {
 		a := float64(i) / float64(points-1)
 		target := muMin + (muMax-muMin)*a
-		w := optimizeTargetReturn(mu, cov, target, 600, 0.05, 30.0, maxWeight)
+		w := optimizeTargetReturn(mu, cov, target, 600, 0.05, 30.0, maxWeight, turnoverLambda, prevWeights)
 		r, v, s := portfolioStats(w, mu, cov, riskFree)
 		out = append(out, map[string]any{
 			"targetReturn":   target,
@@ -386,7 +413,7 @@ func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, poi
 	return out
 }
 
-func optimizeTargetReturn(mu []float64, cov [][]float64, target float64, iterations int, step, penalty, maxWeight float64) []float64 {
+func optimizeTargetReturn(mu []float64, cov [][]float64, target float64, iterations int, step, penalty, maxWeight, turnoverLambda float64, prevWeights []float64) []float64 {
 	n := len(mu)
 	w := equalWeights(n)
 	for it := 0; it < iterations; it++ {
@@ -395,6 +422,9 @@ func optimizeTargetReturn(mu []float64, cov [][]float64, target float64, iterati
 		grad := make([]float64, n)
 		for i := 0; i < n; i++ {
 			grad[i] = 2*cw[i] + 2*penalty*(ret-target)*mu[i]
+			if turnoverLambda > 0 {
+				grad[i] += turnoverLambda * sign(w[i]-prevWeights[i])
+			}
 		}
 		lr := step / math.Sqrt(float64(it+1))
 		for i := 0; i < n; i++ {
@@ -439,7 +469,7 @@ func projectToSimplex(v []float64) []float64 {
 	}
 	u := make([]float64, n)
 	copy(u, v)
-	sortFloat64Desc(u)
+	sort.Sort(sort.Reverse(sort.Float64Slice(u)))
 	csum := 0.0
 	rho := -1
 	for i := 0; i < n; i++ {
@@ -561,12 +591,97 @@ func matVec(m [][]float64, v []float64) []float64 {
 	return out
 }
 
-func sortStrings(values []string) {
-	sort.Strings(values)
+func riskContributions(w []float64, cov [][]float64) []float64 {
+	rc := make([]float64, len(w))
+	cw := matVec(cov, w)
+	variance := dot(w, cw)
+	if variance <= 0 {
+		return rc
+	}
+	for i := range w {
+		rc[i] = (w[i] * cw[i]) / variance
+	}
+	return rc
 }
 
-func sortFloat64Desc(values []float64) {
-	sort.Sort(sort.Reverse(sort.Float64Slice(values)))
+func turnover(newW, oldW []float64) float64 {
+	n := len(newW)
+	if len(oldW) < n {
+		n = len(oldW)
+	}
+	out := 0.0
+	for i := 0; i < n; i++ {
+		out += math.Abs(newW[i] - oldW[i])
+	}
+	return out
+}
+
+func diversificationRatio(w []float64, cov [][]float64) float64 {
+	if len(w) == 0 || len(cov) == 0 {
+		return 0
+	}
+	sigma := make([]float64, len(w))
+	for i := range w {
+		if i < len(cov) && i < len(cov[i]) {
+			sigma[i] = math.Sqrt(maxFloat(cov[i][i], 0))
+		}
+	}
+	numerator := dot(w, sigma)
+	_, vol, _ := portfolioStats(w, nil, cov, 0)
+	if vol <= 0 {
+		return 0
+	}
+	return numerator / vol
+}
+
+func herfindahlIndex(w []float64) float64 {
+	out := 0.0
+	for _, wi := range w {
+		out += wi * wi
+	}
+	return out
+}
+
+func sign(v float64) float64 {
+	if v > 0 {
+		return 1
+	}
+	if v < 0 {
+		return -1
+	}
+	return 0
+}
+
+func parsePrevWeights(raw string, n int, maxWeight float64) ([]float64, bool, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false, nil
+	}
+	parts := strings.Split(s, ",")
+	if len(parts) != n {
+		return nil, false, fmt.Errorf("prev_weights must have %d entries", n)
+	}
+	w := make([]float64, n)
+	sum := 0.0
+	for i, p := range parts {
+		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid prev_weights value: %s", strings.TrimSpace(p))
+		}
+		if v < 0 {
+			return nil, false, fmt.Errorf("prev_weights must be non-negative")
+		}
+		w[i] = v
+		sum += v
+	}
+	if sum <= 0 {
+		return nil, false, errors.New("prev_weights sum must be > 0")
+	}
+	for i := range w {
+		w[i] /= sum
+	}
+	w = projectToCappedSimplex(w, maxWeight)
+	return w, true, nil
 }
 
 func maxFloat(a, b float64) float64 {
@@ -647,48 +762,6 @@ func buildPortfolioSymbolParams(symbols []string) (string, map[string]string) {
 		params[k] = sym
 	}
 	return strings.Join(predicates, ", "), params
-}
-
-func (p *PortfolioEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
-	endpoint := strings.TrimRight(p.cfg.ClickHouseEndpoint, "/")
-	if endpoint == "" {
-		return nil, errors.New("clickhouse endpoint is not configured")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	q := req.URL.Query()
-	q.Set("query", query)
-	for k, v := range params {
-		q.Set("param_"+k, v)
-	}
-	req.URL.RawQuery = q.Encode()
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		msg, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("clickhouse query failed status=%d query=%s body=%s", resp.StatusCode, query, strings.TrimSpace(string(msg)))
-	}
-	dec := json.NewDecoder(resp.Body)
-	if expectedRows <= 0 {
-		expectedRows = 500
-	}
-	rows := make([]map[string]any, 0, expectedRows)
-	for {
-		row := map[string]any{}
-		if err := dec.Decode(&row); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, err
-		}
-		rows = append(rows, row)
-	}
-	return rows, nil
 }
 
 func asString(v any) string {

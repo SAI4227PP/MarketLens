@@ -10,11 +10,13 @@
 - `frontier_points` (optional integer; default `20`, min `2`, max `100`)
 - `shrinkage_alpha` (optional; `0..1`, default `0.10`) for covariance shrinkage
 - `max_weight` (optional; `0..1`, default `1.0`) max per-asset weight constraint
+- `transaction_cost_lambda` (optional; `>=0`, default `0`) turnover penalty strength
+- `prev_weights` (optional comma-separated weights aligned with `symbols`; e.g. `0.4,0.3,0.3`)
 
 ## Example
 Request:
 ```http
-GET /v1/portfolio/optimize?symbols=AAPL,NVDA,MSFT&period=1y&risk_free_rate=0.02&frontier_points=20&shrinkage_alpha=0.10&max_weight=0.20
+GET /v1/portfolio/optimize?symbols=AAPL,NVDA,MSFT&period=1y&risk_free_rate=0.02&frontier_points=20&shrinkage_alpha=0.10&max_weight=0.20&transaction_cost_lambda=0.05&prev_weights=0.4,0.3,0.3
 ```
 
 Response:
@@ -29,7 +31,8 @@ Response:
   "dateRange": { "start": "2025-03-10", "end": "2026-03-06" },
   "riskFreeRate": 0.02,
   "shrinkageAlpha": 0.10,
-  "constraints": { "maxWeight": 0.20 },
+  "constraints": { "maxWeight": 0.20, "transactionCostLambda": 0.05, "hasPreviousWeights": true },
+  "previousWeights": { "AAPL": 0.40, "NVDA": 0.30, "MSFT": 0.30 },
   "expectedReturns": {
     "AAPL": 0.14,
     "NVDA": 0.22,
@@ -54,6 +57,10 @@ Response:
     "expectedReturn": 0.18,
     "volatility": 0.24,
     "sharpe": 0.67,
+    "turnover": 0.14,
+    "riskContribution": { "AAPL": 0.22, "NVDA": 0.33, "MSFT": 0.45 },
+    "diversificationRatio": 1.28,
+    "hhi": 0.34,
     "weights": {
       "AAPL": 0.29,
       "NVDA": 0.38,
@@ -64,6 +71,10 @@ Response:
     "expectedReturn": 0.13,
     "volatility": 0.19,
     "sharpe": 0.58,
+    "turnover": 0.10,
+    "riskContribution": { "AAPL": 0.30, "NVDA": 0.24, "MSFT": 0.46 },
+    "diversificationRatio": 1.35,
+    "hhi": 0.30,
     "weights": {
       "AAPL": 0.36,
       "NVDA": 0.19,
@@ -83,5 +94,9 @@ Response:
 - Aligns observations by date across all requested symbols before optimization.
 - Optimizer is long-only with full investment (`weights >= 0`, `sum(weights)=1`).
 - Max per-asset weight constraint is supported via `max_weight`.
+- Turnover control is supported via `transaction_cost_lambda` and optional `prev_weights`.
+- The response includes `riskContribution` for both `maxSharpe` and `minVariance` portfolios.
+- The response includes `diversificationRatio` (`w^T sigma / sqrt(w^T Sigma w)`).
+- The response includes Herfindahl concentration index `hhi = sum(w_i^2)`.
 - Covariance shrinkage is supported via `shrinkage_alpha`: `Sigma_shrink = alpha * F + (1-alpha) * Sigma`, where `F` is diagonal identity-scaled target.
 - Returns both max-sharpe and minimum-variance allocations plus an efficient frontier.

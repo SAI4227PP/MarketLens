@@ -99,7 +99,17 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		maxWeight = parsed
 	}
+	transactionCostLambda := 0.0
+	if raw := strings.TrimSpace(r.URL.Query().Get("transaction_cost_lambda")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid transaction_cost_lambda")
+			return
+		}
+		transactionCostLambda = parsed
+	}
+	prevWeights := strings.TrimSpace(r.URL.Query().Get("prev_weights"))
 	withPortfolioEngine(w, r, func(ctx context.Context, e *portfolioengine.PortfolioEngine) (any, error) {
-		return e.Optimize(ctx, symbols, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight)
+		return e.Optimize(ctx, symbols, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight, transactionCostLambda, prevWeights)
 	})
 }
