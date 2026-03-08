@@ -1,0 +1,105 @@
+package routes
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	portfolioengine "marketlens/data/engines/portfolio"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	portfolioEngineOnce sync.Once
+	portfolioEngineInst *portfolioengine.PortfolioEngine
+	portfolioEngineErr  error
+)
+
+func getPortfolioEngine() (*portfolioengine.PortfolioEngine, error) {
+	portfolioEngineOnce.Do(func() {
+		cfg := portfolioengine.PortfolioEngineConfig{
+			ClickHouseEndpoint: envOrDefault("PORTFOLIO_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
+			ClickHouseDatabase: envOrDefault("PORTFOLIO_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			RequestTimeout:     durationSecondsEnvOrDefault("PORTFOLIO_TIMEOUT_SECONDS", 20),
+		}
+		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
+			portfolioEngineErr = errors.New("clickhouse endpoint is required")
+			return
+		}
+		portfolioEngineInst = portfolioengine.NewPortfolioEngineWithConfig(cfg)
+	})
+	return portfolioEngineInst, portfolioEngineErr
+}
+
+func withPortfolioEngine(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(context.Context, *portfolioengine.PortfolioEngine) (any, error),
+) {
+	engine, err := getPortfolioEngine()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	payload, callErr := fn(ctx, engine)
+	if callErr != nil {
+		writeError(w, http.StatusBadGateway, callErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		writeError(w, http.StatusBadRequest, "symbols is required")
+		return
+	}
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	riskFreeRate := 0.02
+	if raw := strings.TrimSpace(r.URL.Query().Get("risk_free_rate")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid risk_free_rate")
+			return
+		}
+		riskFreeRate = parsed
+	}
+	frontierPoints := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("frontier_points")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 1 {
+			writeError(w, http.StatusBadRequest, "invalid frontier_points")
+			return
+		}
+		frontierPoints = parsed
+	}
+	shrinkageAlpha := 0.10
+	if raw := strings.TrimSpace(r.URL.Query().Get("shrinkage_alpha")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || parsed < 0 || parsed > 1 {
+			writeError(w, http.StatusBadRequest, "invalid shrinkage_alpha")
+			return
+		}
+		shrinkageAlpha = parsed
+	}
+	maxWeight := 1.0
+	if raw := strings.TrimSpace(r.URL.Query().Get("max_weight")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || parsed <= 0 || parsed > 1 {
+			writeError(w, http.StatusBadRequest, "invalid max_weight")
+			return
+		}
+		maxWeight = parsed
+	}
+	withPortfolioEngine(w, r, func(ctx context.Context, e *portfolioengine.PortfolioEngine) (any, error) {
+		return e.Optimize(ctx, symbols, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight)
+	})
+}

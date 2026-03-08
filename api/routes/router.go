@@ -90,10 +90,15 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Time-series analytics endpoint.
 	mux.HandleFunc("/v1/timeseries", TimeSeriesHandler)
 
-	// Correlation and factor backtest analytics endpoints.
+	// Correlation engine endpoint.
 	mux.HandleFunc("/v1/correlation", CorrelationHandler)
+	// Rolling correlation engine endpoint.
 	mux.HandleFunc("/v1/correlation/rolling", CorrelationRollingHandler)
+	// Portfolio optimizer engine endpoint.
+	mux.HandleFunc("/v1/portfolio/optimize", PortfolioOptimizeHandler)
+	// Factor backtest engine endpoint.
 	mux.HandleFunc("/v1/backtest", BacktestHandler)
+	// Factor decay analysis endpoint.
 	mux.HandleFunc("/v1/backtest/decay", BacktestDecayHandler)
 }
 
