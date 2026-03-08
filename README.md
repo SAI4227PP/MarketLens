@@ -104,6 +104,7 @@ Rust runtime env knobs:
   - `/v1/correlation`
   - `/v1/correlation/rolling` (supports `window=60`, return-based rolling correlation)
   - `/v1/backtest`
+  - `/v1/backtest/decay`
   - `/v1/screener`
   - `/v1/screener/cross-asset`
 - Macro (FRED):
@@ -123,7 +124,7 @@ Production storage currently includes:
 - Fundamentals and factors:
   - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - `daily_prices`, `factor_snapshot`, `asset_factors_daily`
+  - `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`, `factor_rank_snapshot`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
 - Macro:

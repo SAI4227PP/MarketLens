@@ -1,0 +1,160 @@
+# Factor Backtest Engine Guide
+
+## Endpoints
+- `GET /v1/backtest`
+- `GET /v1/backtest/decay`
+
+## Query Params
+- `factor` (single-factor mode): `roe`, `roa`, `pe`, `pb`, `market_cap`, `profit_margin`, `revenue_growth`, `debt_to_equity`, `earnings_momentum`
+- `model` (multi-factor preset mode, optional): `quality_value`, `quality`
+- `roe_w`, `em_w`, `pe_w` (multi-factor custom mode, optional): custom score weights for `roe`, `earnings_momentum`, `pe`
+- `top` (optional, default `50`, max `1000`)
+- `weighting` (optional): `equal` (default), `market_cap`, `factor`
+- `neutralize` (optional): comma-separated exposure controls: `sector`, `industry`, `market_cap`
+- `benchmark` (optional): benchmark symbol for Information Ratio (for example `SPY`)
+- `rebalance` (optional): `monthly`/`1mo` (default), `weekly`/`1w`, `daily`/`1d`
+- `normalize` (optional, default `false`): if `true`, applies cross-sectional z-score normalization before ranking
+- `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `5y`)
+- `start_date` (optional, `YYYY-MM-DD`)
+- `end_date` (optional, `YYYY-MM-DD`, default today)
+
+`start_date` + `end_date` overrides `period`.
+`factor` or (`model`) or (`roe_w`/`em_w`/`pe_w`) must be provided.
+
+## Example
+Request:
+```http
+GET /v1/backtest?factor=roe&top=50&rebalance=monthly&period=3y
+```
+
+Response:
+```json
+{
+  "source": "clickhouse",
+  "factor": "roe",
+  "factorMode": "single_factor",
+  "top": 50,
+  "weighting": "equal",
+  "neutralizedBy": ["sector"],
+  "rebalance": "monthly",
+  "forwardPeriods": 21,
+  "normalizedFactors": false,
+  "period": "3y",
+  "startDate": "2023-03-01",
+  "endDate": "2026-03-08",
+  "count": 36,
+  "returns": [
+    { "date": "2023-03-01", "return": 0.012 },
+    { "date": "2023-04-01", "return": 0.018 },
+    { "date": "2023-05-01", "return": -0.004 }
+  ],
+  "totalReturn": 0.42,
+  "annualReturn": 0.125,
+  "sharpe": 1.9,
+  "sortino": 2.4,
+  "volatility": 0.18,
+  "maxDrawdown": -0.12,
+  "calmar": 1.04,
+  "winRate": 0.61,
+  "benchmark": "SPY",
+  "informationRatio": 0.84
+}
+```
+
+## Multi-Factor Examples
+Preset model:
+```http
+GET /v1/backtest?model=quality_value&top=50&rebalance=monthly&period=5y
+```
+
+Custom weighted model:
+```http
+GET /v1/backtest?roe_w=0.4&em_w=0.3&pe_w=-0.3&top=50&rebalance=monthly&period=5y
+```
+
+Multi-factor response shape:
+```json
+{
+  "factor": "quality_value",
+  "mode": "multi_factor",
+  "rebalance": "monthly",
+  "weighting": "factor",
+  "totalReturn": 1.92,
+  "annualReturn": 0.21,
+  "sharpe": 1.44,
+  "sortino": 2.10,
+  "volatility": 0.17,
+  "maxDrawdown": -0.28,
+  "calmar": 0.75,
+  "winRate": 0.62
+}
+```
+
+## Weighting Examples
+```http
+GET /v1/backtest?factor=roe&top=50&weighting=equal
+GET /v1/backtest?factor=roe&top=50&weighting=market_cap
+GET /v1/backtest?factor=roe&top=50&weighting=factor
+```
+
+Information Ratio example:
+```http
+GET /v1/backtest?factor=roe&top=50&rebalance=monthly&period=5y&benchmark=SPY
+```
+
+Neutralization examples:
+```http
+GET /v1/backtest?factor=roe&top=50&neutralize=sector
+GET /v1/backtest?factor=roe&top=50&neutralize=sector,industry
+GET /v1/backtest?model=quality_value&top=100&neutralize=sector,market_cap
+```
+
+Rebalance-aware forward return horizon:
+- `daily` -> `forwardPeriods=1`
+- `weekly` -> `forwardPeriods=5`
+- `monthly` -> `forwardPeriods=21`
+
+## Decay Analysis
+Request:
+```http
+GET /v1/backtest/decay?factor=roe&top=50&weighting=equal&period=5y
+```
+
+Response:
+```json
+{
+  "source": "clickhouse",
+  "factor": "roe",
+  "mode": "single_factor",
+  "top": 50,
+  "weighting": "equal",
+  "neutralizedBy": ["sector"],
+  "period": "5y",
+  "startDate": "2021-03-09",
+  "endDate": "2026-03-09",
+  "normalizedFactors": false,
+  "decay": [
+    { "horizon": "1d", "return": 0.0002 },
+    { "horizon": "5d", "return": 0.0008 },
+    { "horizon": "21d", "return": 0.0045 },
+    { "horizon": "63d", "return": 0.0062 }
+  ]
+}
+```
+
+## Notes
+- Uses `factor_snapshot` as factor universe.
+- Ranking is done with window `rank() OVER (PARTITION BY rebalance_bucket ORDER BY factor DESC)`.
+- Multi-factor models rank on composite `factor_value` score.
+- Optional normalization uses cross-sectional z-score per rebalance bucket:
+  - `(value - avg(value)) / stddev(value)`
+- Optional neutralization adjusts ranking partition:
+  - base partition: rebalance bucket (`rebal_date`)
+  - plus `sector`, `industry`, and/or market-cap decile bucket (`ntile(10)`) when requested
+- Portfolio return weighting modes:
+  - `equal`: `avg(next_return)`
+  - `market_cap`: weighted by `market_cap / sum(market_cap)`
+  - `factor`: weighted by positive `factor_value / sum(factor_value)`
+- `next_return` is computed from next available observation per symbol.
+- Risk metrics include `totalReturn`, `annualReturn`, `sharpe`, `sortino`, `volatility`, `maxDrawdown`, `calmar`, `winRate`, and `informationRatio`.
+- Precomputed fast-path: engine uses `factor_rank_snapshot` automatically for single-factor non-normalized, non-neutralized runs and falls back to dynamic window queries otherwise.

@@ -350,6 +350,21 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(date)
 ORDER BY (date, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_rank_snapshot (
+date Date CODEC(Delta(2), ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+factor_name LowCardinality(String),
+factor_value Float64 CODEC(ZSTD(3)),
+factor_rank UInt32 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+forward_return_1d Nullable(Float64) CODEC(ZSTD(3)),
+forward_return_5d Nullable(Float64) CODEC(ZSTD(3)),
+forward_return_21d Nullable(Float64) CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (factor_name, date, factor_rank, symbol)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
 symbol String CODEC(ZSTD(3)),
 name String CODEC(ZSTD(3)),
@@ -661,6 +676,23 @@ ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
 ADD INDEX IF NOT EXISTS idx_market_cap market_cap TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
 ADD INDEX IF NOT EXISTS idx_momentum earnings_momentum TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
+ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
+ADD INDEX IF NOT EXISTS idx_date date TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
+ADD INDEX IF NOT EXISTS idx_rank factor_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
+ADD PROJECTION IF NOT EXISTS backtest_projection
+(
+SELECT
+date,
+factor_rank,
+forward_return_1d,
+forward_return_5d,
+forward_return_21d
+ORDER BY (factor_name, date, factor_rank)
+)`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.daily_prices
 ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.daily_prices

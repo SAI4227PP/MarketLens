@@ -94,6 +94,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/correlation", CorrelationHandler)
 	mux.HandleFunc("/v1/correlation/rolling", CorrelationRollingHandler)
 	mux.HandleFunc("/v1/backtest", BacktestHandler)
+	mux.HandleFunc("/v1/backtest/decay", BacktestDecayHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {
