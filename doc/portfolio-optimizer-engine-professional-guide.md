@@ -2,6 +2,7 @@
 
 ## Endpoint
 - `GET /v1/portfolio/optimize`
+- `GET /v1/portfolio/backtest`
 
 ## Query Params
 - `symbols` (required; comma-separated, at least 2)
@@ -53,6 +54,12 @@ Response:
     [0.49, 1.0, 0.47],
     [0.51, 0.47, 1.0]
   ],
+  "portfolioMetrics": {
+    "maxSharpeReturn": 0.18,
+    "maxSharpeVol": 0.24,
+    "minVarianceReturn": 0.13,
+    "minVarianceVol": 0.19
+  },
   "maxSharpe": {
     "expectedReturn": 0.18,
     "volatility": 0.24,
@@ -82,9 +89,9 @@ Response:
     }
   },
   "frontier": [
-    { "targetReturn": 0.12, "expectedReturn": 0.12, "volatility": 0.20, "sharpe": 0.50 },
-    { "targetReturn": 0.15, "expectedReturn": 0.15, "volatility": 0.22, "sharpe": 0.59 },
-    { "targetReturn": 0.18, "expectedReturn": 0.18, "volatility": 0.24, "sharpe": 0.67 }
+    { "targetReturn": 0.12, "expectedReturn": 0.12, "volatility": 0.20, "sharpe": 0.50, "weights": { "AAPL": 0.42, "NVDA": 0.18, "MSFT": 0.40 } },
+    { "targetReturn": 0.15, "expectedReturn": 0.15, "volatility": 0.22, "sharpe": 0.59, "weights": { "AAPL": 0.34, "NVDA": 0.28, "MSFT": 0.38 } },
+    { "targetReturn": 0.18, "expectedReturn": 0.18, "volatility": 0.24, "sharpe": 0.67, "weights": { "AAPL": 0.29, "NVDA": 0.38, "MSFT": 0.33 } }
   ]
 }
 ```
@@ -99,4 +106,62 @@ Response:
 - The response includes `diversificationRatio` (`w^T sigma / sqrt(w^T Sigma w)`).
 - The response includes Herfindahl concentration index `hhi = sum(w_i^2)`.
 - Covariance shrinkage is supported via `shrinkage_alpha`: `Sigma_shrink = alpha * F + (1-alpha) * Sigma`, where `F` is diagonal identity-scaled target.
+- Covariance diagonal conditioning is applied before optimization to reduce degenerate-matrix issues.
+- Annualized expected returns are clamped to a bounded range before optimization for stability.
 - Returns both max-sharpe and minimum-variance allocations plus an efficient frontier.
+- Frontier points now include portfolio weights for each return/volatility point.
+
+## Portfolio Backtest
+
+### Query Params
+- `symbols` (required; comma-separated, at least 2)
+- `weights` (optional; comma-separated, aligned to symbols; defaults to equal weights)
+- `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
+- `rebalance` (optional): `daily`, `weekly`, `monthly`, `quarterly` (default `monthly`)
+- `initial_capital` (optional float; default `100000`)
+- `risk_free_rate` (optional annual decimal; default `0`)
+
+### Example
+Request:
+```http
+GET /v1/portfolio/backtest?symbols=AAPL,NVDA,MSFT&weights=0.4,0.35,0.25&period=3y&rebalance=monthly&initial_capital=100000&risk_free_rate=0.02
+```
+
+Response:
+```json
+{
+  "source": "clickhouse",
+  "period": "3y",
+  "fromDate": "2023-03-09",
+  "symbols": ["AAPL", "NVDA", "MSFT"],
+  "count": 3,
+  "observations": 735,
+  "dateRange": { "start": "2023-03-10", "end": "2026-03-06" },
+  "rebalance": "monthly",
+  "rebalances": 35,
+  "initialCapital": 100000,
+  "finalEquity": 176420.31,
+  "riskFreeRate": 0.02,
+  "targetWeights": { "AAPL": 0.4, "NVDA": 0.35, "MSFT": 0.25 },
+  "currentWeights": { "AAPL": 0.38, "NVDA": 0.37, "MSFT": 0.25 },
+  "performance": {
+    "totalReturn": 0.7642,
+    "cagr": 0.211,
+    "meanReturn": 0.198,
+    "volatility": 0.245,
+    "sharpe": 0.779,
+    "sortino": 1.162,
+    "maxDrawdown": 0.286
+  },
+  "equityCurve": [
+    { "date": "2023-03-10", "return": 0.0041, "equity": 100410.0 }
+  ]
+}
+```
+
+### Backtest Notes
+- Rebalancing is calendar-driven: `daily`, ISO `weekly`, `monthly`, or `quarterly`.
+- Returns are computed from aligned `daily_returns` rows across all requested symbols.
+- Weights drift with relative performance between rebalance dates, then reset to target weights on rebalance dates.
+- `performance.sharpe` uses annualized mean return (not CAGR) and annualized volatility from portfolio daily returns.
+- `performance.sortino` is included and uses downside deviation relative to `risk_free_rate`.

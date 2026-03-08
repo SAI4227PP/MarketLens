@@ -113,3 +113,40 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 		return e.Optimize(ctx, symbols, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight, transactionCostLambda, prevWeights)
 	})
 }
+
+func PortfolioBacktestHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		writeError(w, http.StatusBadRequest, "symbols is required")
+		return
+	}
+	weights := strings.TrimSpace(r.URL.Query().Get("weights"))
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	rebalance := strings.TrimSpace(r.URL.Query().Get("rebalance"))
+
+	initialCapital := 100000.0
+	if raw := strings.TrimSpace(r.URL.Query().Get("initial_capital")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid initial_capital")
+			return
+		}
+		initialCapital = parsed
+	}
+	riskFreeRate := 0.0
+	if raw := strings.TrimSpace(r.URL.Query().Get("risk_free_rate")); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid risk_free_rate")
+			return
+		}
+		riskFreeRate = parsed
+	}
+
+	withPortfolioEngine(w, r, func(ctx context.Context, e *portfolioengine.PortfolioEngine) (any, error) {
+		return e.Backtest(ctx, symbols, weights, period, rebalance, initialCapital, riskFreeRate)
+	})
+}

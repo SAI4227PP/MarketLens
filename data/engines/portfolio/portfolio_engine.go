@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -88,8 +89,10 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	}
 
 	mu := meanVector(matrix, 252.0)
+	clampVectorAbs(mu, 5.0)
 	sampleCov := covarianceMatrix(matrix, 252.0)
 	cov := shrinkCovariance(sampleCov, shrinkageAlpha)
+	conditionCovarianceDiagonal(cov, 1e-6)
 	corr := correlationFromCovariance(cov)
 
 	wMinVar := optimizeMinVariance(cov, 600, 0.05, maxWeight, turnoverLambda, prevWeights)
@@ -106,7 +109,7 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	diversificationMaxSharpe := diversificationRatio(wMaxSharpe, cov)
 	hhiMaxSharpe := herfindahlIndex(wMaxSharpe)
 
-	frontier := buildEfficientFrontier(mu, cov, riskFreeRate, frontierPoints, maxWeight, turnoverLambda, prevWeights)
+	frontier := buildEfficientFrontier(symbols, mu, cov, riskFreeRate, frontierPoints, maxWeight, turnoverLambda, prevWeights)
 
 	return map[string]any{
 		"source":            "clickhouse",
@@ -155,6 +158,147 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 			"hhi":                  hhiMinVar,
 		},
 		"frontier": frontier,
+	}, nil
+}
+
+func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, period, rebalance string, initialCapital, riskFreeRate float64) (map[string]any, error) {
+	symbols := normalizePortfolioSymbols(rawSymbols)
+	if len(symbols) < 2 {
+		return nil, errors.New("at least two symbols are required")
+	}
+	if initialCapital <= 0 {
+		initialCapital = 100000
+	}
+	if riskFreeRate < -1 {
+		riskFreeRate = 0
+	}
+	targetWeights, hasWeights, err := parseBacktestWeights(rawWeights, len(symbols))
+	if err != nil {
+		return nil, err
+	}
+	if !hasWeights {
+		targetWeights = equalWeights(len(symbols))
+	}
+	rebal, err := resolveBacktestRebalance(rebalance)
+	if err != nil {
+		return nil, err
+	}
+
+	fromDate, resolvedPeriod := resolvePortfolioPeriod(period)
+	rows, err := p.queryDailyReturns(ctx, symbols, fromDate)
+	if err != nil {
+		return nil, err
+	}
+	matrix, dates := buildReturnMatrix(rows, symbols)
+	if len(matrix) < 20 {
+		return nil, fmt.Errorf("insufficient aligned return rows: %d", len(matrix))
+	}
+
+	weights := make([]float64, len(targetWeights))
+	copy(weights, targetWeights)
+	equity := initialCapital
+	curve := make([]map[string]any, 0, len(matrix))
+	rets := make([]float64, 0, len(matrix))
+	rebalanceCount := 0
+
+	for i := 0; i < len(matrix); i++ {
+		if i > 0 && shouldRebalanceOnDate(dates[i-1], dates[i], rebal) {
+			copy(weights, targetWeights)
+			rebalanceCount++
+		}
+		row := matrix[i]
+		rp := dot(weights, row)
+		if !isFinite(rp) {
+			continue
+		}
+		rets = append(rets, rp)
+		equity *= (1 + rp)
+		curve = append(curve, map[string]any{
+			"date":   dates[i],
+			"return": rp,
+			"equity": equity,
+		})
+
+		den := 1 + rp
+		if den <= 1e-12 {
+			continue
+		}
+		sumW := 0.0
+		for j := range weights {
+			weights[j] = weights[j] * (1 + row[j]) / den
+			if weights[j] < 0 {
+				weights[j] = 0
+			}
+			sumW += weights[j]
+		}
+		if sumW > 0 {
+			for j := range weights {
+				weights[j] /= sumW
+			}
+		} else {
+			copy(weights, targetWeights)
+		}
+	}
+
+	if len(rets) < 2 {
+		return nil, errors.New("insufficient backtest observations")
+	}
+	totalReturn := equity/initialCapital - 1
+	years := float64(len(rets)) / 252.0
+	cagr := 0.0
+	if years > 0 && equity > 0 && initialCapital > 0 {
+		cagr = math.Pow(equity/initialCapital, 1.0/years) - 1
+	}
+	vol := annualizedVolatility(rets, 252.0)
+	sharpe := 0.0
+	if vol > 0 {
+		annualMeanReturn := 0.0
+		if len(rets) > 0 {
+			sum := 0.0
+			for _, r := range rets {
+				sum += r
+			}
+			annualMeanReturn = (sum / float64(len(rets))) * 252.0
+		}
+		sharpe = (annualMeanReturn - riskFreeRate) / vol
+	}
+	sortino := annualizedSortino(rets, riskFreeRate, 252.0)
+	maxDD := computeMaxDrawdownFromReturns(rets)
+
+	return map[string]any{
+		"source":          "clickhouse",
+		"period":          resolvedPeriod,
+		"fromDate":        fromDate.Format("2006-01-02"),
+		"symbols":         symbols,
+		"count":           len(symbols),
+		"observations":    len(rets),
+		"dateRange":       map[string]any{"start": dates[0], "end": dates[len(dates)-1]},
+		"rebalance":       rebal,
+		"rebalances":      rebalanceCount,
+		"initialCapital":  initialCapital,
+		"finalEquity":     equity,
+		"riskFreeRate":    riskFreeRate,
+		"targetWeights":   vectorBySymbol(symbols, targetWeights),
+		"currentWeights":  vectorBySymbol(symbols, weights),
+		"performance": map[string]any{
+			"totalReturn": totalReturn,
+			"cagr":        cagr,
+			"meanReturn":  func() float64 {
+				if len(rets) == 0 {
+					return 0
+				}
+				sum := 0.0
+				for _, r := range rets {
+					sum += r
+				}
+				return (sum / float64(len(rets))) * 252.0
+			}(),
+			"volatility":  vol,
+			"sharpe":      sharpe,
+			"sortino":     sortino,
+			"maxDrawdown": maxDD,
+		},
+		"equityCurve": curve,
 	}, nil
 }
 
@@ -329,6 +473,10 @@ func shrinkCovariance(sampleCov [][]float64, alpha float64) [][]float64 {
 func optimizeMinVariance(cov [][]float64, iterations int, step float64, maxWeight float64, turnoverLambda float64, prevWeights []float64) []float64 {
 	n := len(cov)
 	w := equalWeights(n)
+	if len(prevWeights) == n {
+		w = make([]float64, n)
+		copy(w, prevWeights)
+	}
 	for it := 0; it < iterations; it++ {
 		grad := matVec(cov, w)
 		for i := range grad {
@@ -352,6 +500,10 @@ func optimizeMinVariance(cov [][]float64, iterations int, step float64, maxWeigh
 func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iterations int, step float64, maxWeight float64, turnoverLambda float64, prevWeights []float64) []float64 {
 	n := len(mu)
 	w := equalWeights(n)
+	if len(prevWeights) == n {
+		w = make([]float64, n)
+		copy(w, prevWeights)
+	}
 	for it := 0; it < iterations; it++ {
 		ret, vol, _ := portfolioStats(w, mu, cov, riskFree)
 		if vol <= 1e-8 {
@@ -382,37 +534,68 @@ func optimizeMaxSharpe(mu []float64, cov [][]float64, riskFree float64, iteratio
 	return w
 }
 
-func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, points int, maxWeight float64, turnoverLambda float64, prevWeights []float64) []map[string]any {
+func buildEfficientFrontier(symbols []string, mu []float64, cov [][]float64, riskFree float64, points int, maxWeight float64, turnoverLambda float64, prevWeights []float64) []map[string]any {
 	if points < 2 {
 		points = 2
 	}
-	muMin := mu[0]
-	muMax := mu[0]
-	for _, v := range mu {
-		if v < muMin {
-			muMin = v
-		}
-		if v > muMax {
-			muMax = v
-		}
-	}
+	wMinRet := extremeReturnWeights(mu, maxWeight, true)
+	wMaxRet := extremeReturnWeights(mu, maxWeight, false)
+	muMin := dot(mu, wMinRet)
+	muMax := dot(mu, wMaxRet)
 	if muMax <= muMin {
 		muMax = muMin + 1e-9
 	}
-	out := make([]map[string]any, 0, points)
+	type frontierPoint struct {
+		idx    int
+		target float64
+		ret    float64
+		vol    float64
+		sharpe float64
+		w      []float64
+		valid  bool
+	}
+	results := make([]frontierPoint, points)
+	var wg sync.WaitGroup
 	for i := 0; i < points; i++ {
-		a := float64(i) / float64(points-1)
-		target := muMin + (muMax-muMin)*a
-		w := optimizeTargetReturn(mu, cov, target, 600, 0.05, 30.0, maxWeight, turnoverLambda, prevWeights)
-		r, v, s := portfolioStats(w, mu, cov, riskFree)
-		if !isFinite(r) || !isFinite(v) || !isFinite(s) {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a := float64(i) / float64(points-1)
+			target := muMin + (muMax-muMin)*a
+			w := optimizeTargetReturn(mu, cov, target, 600, 0.05, 30.0, maxWeight, turnoverLambda, prevWeights)
+			r, v, s := portfolioStats(w, mu, cov, riskFree)
+			results[i] = frontierPoint{
+				idx:    i,
+				target: target,
+				ret:    r,
+				vol:    v,
+				sharpe: s,
+				w:      w,
+				valid:  isFinite(r) && isFinite(v) && isFinite(s) && v > 0,
+			}
+		}()
+	}
+	wg.Wait()
+
+	out := make([]map[string]any, 0, points)
+	seen := map[string]struct{}{}
+	for i := 0; i < points; i++ {
+		fp := results[i]
+		if !fp.valid {
 			continue
 		}
+		k := fmt.Sprintf("%.8f|%.8f", fp.ret, fp.vol)
+		if _, exists := seen[k]; exists {
+			continue
+		}
+		seen[k] = struct{}{}
 		out = append(out, map[string]any{
-			"targetReturn":   target,
-			"expectedReturn": r,
-			"volatility":     v,
-			"sharpe":         s,
+			"targetReturn":   fp.target,
+			"expectedReturn": fp.ret,
+			"volatility":     fp.vol,
+			"sharpe":         fp.sharpe,
+			"weights":        vectorBySymbol(symbols, fp.w),
 		})
 	}
 	return out
@@ -421,6 +604,10 @@ func buildEfficientFrontier(mu []float64, cov [][]float64, riskFree float64, poi
 func optimizeTargetReturn(mu []float64, cov [][]float64, target float64, iterations int, step, penalty, maxWeight, turnoverLambda float64, prevWeights []float64) []float64 {
 	n := len(mu)
 	w := equalWeights(n)
+	if len(prevWeights) == n {
+		w = make([]float64, n)
+		copy(w, prevWeights)
+	}
 	for it := 0; it < iterations; it++ {
 		cw := matVec(cov, w)
 		ret := dot(mu, w)
@@ -698,6 +885,195 @@ func maxFloat(a, b float64) float64 {
 
 func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func parseBacktestWeights(raw string, n int) ([]float64, bool, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false, nil
+	}
+	parts := strings.Split(s, ",")
+	if len(parts) != n {
+		return nil, false, fmt.Errorf("weights must have %d entries", n)
+	}
+	w := make([]float64, n)
+	sum := 0.0
+	for i, p := range parts {
+		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil || v < 0 {
+			return nil, false, fmt.Errorf("invalid weight: %s", strings.TrimSpace(p))
+		}
+		w[i] = v
+		sum += v
+	}
+	if sum <= 0 {
+		return nil, false, errors.New("weights sum must be > 0")
+	}
+	for i := range w {
+		w[i] /= sum
+	}
+	return w, true, nil
+}
+
+func resolveBacktestRebalance(raw string) (string, error) {
+	r := strings.ToLower(strings.TrimSpace(raw))
+	switch r {
+	case "", "monthly":
+		return "monthly", nil
+	case "daily", "weekly", "quarterly":
+		return r, nil
+	default:
+		return "", errors.New("invalid rebalance; use daily, weekly, monthly, or quarterly")
+	}
+}
+
+func shouldRebalanceOnDate(prevDate, curDate, rebalance string) bool {
+	if prevDate == "" || curDate == "" || rebalance == "daily" {
+		return true
+	}
+	prev, err1 := time.Parse("2006-01-02", prevDate)
+	cur, err2 := time.Parse("2006-01-02", curDate)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	switch rebalance {
+	case "weekly":
+		pYear, pWeek := prev.ISOWeek()
+		cYear, cWeek := cur.ISOWeek()
+		return pYear != cYear || pWeek != cWeek
+	case "quarterly":
+		pq := (int(prev.Month())-1)/3 + 1
+		cq := (int(cur.Month())-1)/3 + 1
+		return prev.Year() != cur.Year() || pq != cq
+	default:
+		return prev.Year() != cur.Year() || prev.Month() != cur.Month()
+	}
+}
+
+func annualizedVolatility(returns []float64, periodsPerYear float64) float64 {
+	if len(returns) < 2 {
+		return 0
+	}
+	m := 0.0
+	for _, r := range returns {
+		m += r
+	}
+	m /= float64(len(returns))
+	variance := 0.0
+	for _, r := range returns {
+		d := r - m
+		variance += d * d
+	}
+	variance /= float64(len(returns) - 1)
+	if variance < 1e-12 {
+		return 0
+	}
+	return math.Sqrt(variance) * math.Sqrt(periodsPerYear)
+}
+
+func annualizedSortino(returns []float64, riskFreeRate, periodsPerYear float64) float64 {
+	if len(returns) < 2 || periodsPerYear <= 0 {
+		return 0
+	}
+	rfPerPeriod := riskFreeRate / periodsPerYear
+	sumExcess := 0.0
+	downside := 0.0
+	for _, r := range returns {
+		excess := r - rfPerPeriod
+		sumExcess += excess
+		if excess < 0 {
+			downside += excess * excess
+		}
+	}
+	meanExcessAnnual := (sumExcess / float64(len(returns))) * periodsPerYear
+	downsideDev := math.Sqrt(downside / float64(len(returns)-1))
+	downsideAnnual := downsideDev * math.Sqrt(periodsPerYear)
+	if downsideAnnual <= 0 {
+		return 0
+	}
+	return meanExcessAnnual / downsideAnnual
+}
+
+func conditionCovarianceDiagonal(cov [][]float64, minDiag float64) {
+	if len(cov) == 0 {
+		return
+	}
+	if minDiag <= 0 {
+		minDiag = 1e-6
+	}
+	for i := range cov {
+		if i >= len(cov[i]) || !isFinite(cov[i][i]) || cov[i][i] <= 1e-12 {
+			cov[i][i] = minDiag
+		}
+	}
+}
+
+func clampVectorAbs(values []float64, limit float64) {
+	if limit <= 0 {
+		return
+	}
+	for i := range values {
+		if math.Abs(values[i]) > limit {
+			values[i] = math.Copysign(limit, values[i])
+		}
+	}
+}
+
+func extremeReturnWeights(mu []float64, maxWeight float64, ascending bool) []float64 {
+	n := len(mu)
+	w := make([]float64, n)
+	if n == 0 {
+		return w
+	}
+	if maxWeight <= 0 || maxWeight*float64(n) < 1 {
+		return equalWeights(n)
+	}
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(i, j int) bool {
+		if ascending {
+			return mu[idx[i]] < mu[idx[j]]
+		}
+		return mu[idx[i]] > mu[idx[j]]
+	})
+	remaining := 1.0
+	for _, id := range idx {
+		if remaining <= 0 {
+			break
+		}
+		alloc := maxWeight
+		if alloc > remaining {
+			alloc = remaining
+		}
+		w[id] = alloc
+		remaining -= alloc
+	}
+	if remaining > 1e-12 {
+		return equalWeights(n)
+	}
+	return w
+}
+
+func computeMaxDrawdownFromReturns(returns []float64) float64 {
+	equity := 1.0
+	peak := 1.0
+	maxDD := 0.0
+	for _, r := range returns {
+		equity *= (1 + r)
+		if equity > peak {
+			peak = equity
+		}
+		if peak <= 0 {
+			continue
+		}
+		dd := (peak - equity) / peak
+		if dd > maxDD {
+			maxDD = dd
+		}
+	}
+	return maxDD
 }
 
 func normalizePortfolioSymbols(raw string) []string {
