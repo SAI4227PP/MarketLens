@@ -341,6 +341,19 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(date)
 ORDER BY (date, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
+symbol String CODEC(ZSTD(3)),
+name String CODEC(ZSTD(3)),
+type LowCardinality(String),
+exchange LowCardinality(String),
+country LowCardinality(String),
+sector LowCardinality(String),
+industry LowCardinality(String),
+market_cap Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+ORDER BY (symbol, market_cap)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1m
 TO %s.factor_agg_1m AS
 SELECT
@@ -628,6 +641,12 @@ ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
 ADD INDEX IF NOT EXISTS idx_market_cap market_cap TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_snapshot
 ADD INDEX IF NOT EXISTS idx_momentum earnings_momentum TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.symbol_master
+ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE tokenbf_v1(1024, 3, 0) GRANULARITY 1`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.symbol_master
+ADD INDEX IF NOT EXISTS idx_name name TYPE tokenbf_v1(1024, 3, 0) GRANULARITY 1`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.symbol_master
+ADD INDEX IF NOT EXISTS idx_marketcap market_cap TYPE minmax GRANULARITY 4`, c.database),
 	}
 	for _, q := range optional {
 		_ = c.exec(ctx, q, nil)

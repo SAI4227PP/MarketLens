@@ -1,0 +1,75 @@
+package routes
+
+import (
+	"context"
+	"errors"
+	searchengine "marketlens/data/engines/search"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	searchEngineOnce sync.Once
+	searchEngineInst *searchengine.SearchEngine
+	searchEngineErr  error
+)
+
+func getSearchEngine() (*searchengine.SearchEngine, error) {
+	searchEngineOnce.Do(func() {
+		cfg := searchengine.SearchEngineConfig{
+			ClickHouseEndpoint: envOrDefault("SEARCH_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
+			ClickHouseDatabase: envOrDefault("SEARCH_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			RequestTimeout:     durationSecondsEnvOrDefault("SEARCH_TIMEOUT_SECONDS", 10),
+		}
+		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
+			searchEngineErr = errors.New("clickhouse endpoint is required")
+			return
+		}
+		searchEngineInst = searchengine.NewSearchEngineWithConfig(cfg)
+	})
+	return searchEngineInst, searchEngineErr
+}
+
+func withSearchEngine(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(context.Context, *searchengine.SearchEngine) (any, error),
+) {
+	engine, err := getSearchEngine()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	payload, callErr := fn(ctx, engine)
+	if callErr != nil {
+		writeError(w, http.StatusBadGateway, callErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func SearchHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeError(w, http.StatusBadRequest, "q is required")
+		return
+	}
+	limit := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			limit = n
+		}
+	}
+	withSearchEngine(w, r, func(ctx context.Context, e *searchengine.SearchEngine) (any, error) {
+		return e.Search(ctx, q, limit)
+	})
+}
