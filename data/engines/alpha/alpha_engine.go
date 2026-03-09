@@ -59,7 +59,7 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 	}
 	table, anchor, asOfExpr, rankCol, peRankCol := resolveAlphaSource(cfg.Horizon)
 	params := map[string]string{}
-	whereParts := []string{fmt.Sprintf("r.%s = (SELECT max(%s) FROM %s.%s)", anchor, anchor, a.cfg.ClickHouseDatabase, table)}
+	whereParts := []string{fmt.Sprintf("r.%s = latest_anchor", anchor)}
 
 	if cfg.Exchange != "" {
 		whereParts = append(whereParts, "upper(r.exchange) = upper({exchange:String})")
@@ -76,18 +76,24 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 
 	primaryOrderLong, primaryOrderShort, factor, confidenceCol := resolveStrategyOrder(cfg.Strategy, rankCol, peRankCol)
 	whereClause := strings.Join(whereParts, " AND ")
-	longRows, err := a.querySide(ctx, table, asOfExpr, whereClause, params, cfg.LongN, "LONG", primaryOrderLong, factor, confidenceCol)
+	signals, err := a.querySides(
+		ctx,
+		table,
+		anchor,
+		asOfExpr,
+		whereClause,
+		params,
+		cfg.LongN,
+		cfg.ShortN,
+		primaryOrderLong,
+		primaryOrderShort,
+		factor,
+		confidenceCol,
+	)
 	if err != nil {
 		return nil, err
 	}
-	shortRows, err := a.querySide(ctx, table, asOfExpr, whereClause, params, cfg.ShortN, "SHORT", primaryOrderShort, factor, confidenceCol)
-	if err != nil {
-		return nil, err
-	}
-
-	signals := make([]map[string]any, 0, len(longRows)+len(shortRows))
-	signals = append(signals, longRows...)
-	signals = append(signals, shortRows...)
+	longCount, shortCount := countSignalsBySide(signals)
 
 	inserted := 0
 	if cfg.Persist && len(signals) > 0 {
@@ -105,45 +111,70 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 		"currency":  cfg.Currency,
 		"sector":    cfg.Sector,
 		"count":     len(signals),
-		"longCount": len(longRows),
-		"shortCount": len(shortRows),
+		"longCount": longCount,
+		"shortCount": shortCount,
 		"persisted": cfg.Persist,
 		"inserted":  inserted,
 		"rows":      signals,
 	}, nil
 }
 
-func (a *AlphaEngine) querySide(
+func (a *AlphaEngine) querySides(
 	ctx context.Context,
-	table, asOfExpr, whereClause string,
+	table, anchor, asOfExpr, whereClause string,
 	params map[string]string,
-	limit int,
-	signal, orderExpr, factor, confidenceCol string,
+	longLimit, shortLimit int,
+	longOrderExpr, shortOrderExpr, factor, confidenceCol string,
 ) ([]map[string]any, error) {
-	if limit <= 0 {
+	if longLimit <= 0 && shortLimit <= 0 {
 		return nil, nil
 	}
 	qp := cloneStringMap(params)
-	qp["limit"] = strconv.Itoa(limit)
-	qp["signal"] = signal
 	qp["strategy"] = factor
-	query := fmt.Sprintf(`SELECT
+	parts := make([]string, 0, 2)
+	expected := 0
+	if longLimit > 0 {
+		qp["long_limit"] = strconv.Itoa(longLimit)
+		expected += longLimit
+		parts = append(parts, fmt.Sprintf(`SELECT
 %s AS as_of,
 toString(r.date) AS trade_date,
 r.exchange AS exchange,
 r.currency AS currency,
 r.symbol AS symbol,
 {strategy:String} AS factor,
-{signal:String} AS signal,
+'LONG' AS signal,
 if(r.%s <= 1, 1.0, greatest(0.01, 1.0 - ((toFloat64(r.%s) - 1.0) / 1000.0))) AS confidence,
 r.score AS score,
 if('%s' = 'intraday', 'intraday', if('%s' = 'daily', 'daily', 'sector')) AS horizon
 FROM %s.%s AS r
 WHERE %s
 ORDER BY %s
-LIMIT {limit:UInt32}
-FORMAT JSONEachRow`, asOfExpr, confidenceCol, confidenceCol, tableHorizon(table), tableHorizon(table), a.cfg.ClickHouseDatabase, table, whereClause, orderExpr)
-	return a.queryClient.QueryJSONEachRow(ctx, query, qp, limit)
+LIMIT {long_limit:UInt32}`, asOfExpr, confidenceCol, confidenceCol, tableHorizon(table), tableHorizon(table), a.cfg.ClickHouseDatabase, table, whereClause, longOrderExpr))
+	}
+	if shortLimit > 0 {
+		qp["short_limit"] = strconv.Itoa(shortLimit)
+		expected += shortLimit
+		parts = append(parts, fmt.Sprintf(`SELECT
+%s AS as_of,
+toString(r.date) AS trade_date,
+r.exchange AS exchange,
+r.currency AS currency,
+r.symbol AS symbol,
+{strategy:String} AS factor,
+'SHORT' AS signal,
+if(r.%s <= 1, 1.0, greatest(0.01, 1.0 - ((toFloat64(r.%s) - 1.0) / 1000.0))) AS confidence,
+r.score AS score,
+if('%s' = 'intraday', 'intraday', if('%s' = 'daily', 'daily', 'sector')) AS horizon
+FROM %s.%s AS r
+WHERE %s
+ORDER BY %s
+LIMIT {short_limit:UInt32}`, asOfExpr, confidenceCol, confidenceCol, tableHorizon(table), tableHorizon(table), a.cfg.ClickHouseDatabase, table, whereClause, shortOrderExpr))
+	}
+	query := fmt.Sprintf(`WITH (SELECT max(%s) FROM %s.%s) AS latest_anchor
+%s
+FORMAT JSONEachRow`, anchor, a.cfg.ClickHouseDatabase, table, strings.Join(parts, "\nUNION ALL\n"))
+	return a.queryClient.QueryJSONEachRow(ctx, query, qp, expected)
 }
 
 func (a *AlphaEngine) persistSignals(ctx context.Context, rows []map[string]any) error {
@@ -307,4 +338,16 @@ func asFloat64OrZero(v any) float64 {
 		}
 	}
 	return 0
+}
+
+func countSignalsBySide(rows []map[string]any) (longCount, shortCount int) {
+	for _, row := range rows {
+		switch strings.ToUpper(strings.TrimSpace(asString(row["signal"]))) {
+		case "LONG":
+			longCount++
+		case "SHORT":
+			shortCount++
+		}
+	}
+	return longCount, shortCount
 }

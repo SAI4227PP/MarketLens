@@ -5,9 +5,14 @@
 - `GET /v1/backtest/decay`
 
 ## Query Params
+- `source` (optional): `factor` (default) or `alpha`
 - `factor` (single-factor mode): `roe`, `roa`, `pe`, `pb`, `market_cap`, `profit_margin`, `revenue_growth`, `debt_to_equity`, `earnings_momentum`
 - `model` (multi-factor preset mode, optional): `quality_value`, `quality`
 - `roe_w`, `em_w`, `pe_w` (multi-factor custom mode, optional): custom score weights for `roe`, `earnings_momentum`, `pe`
+- `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
+- `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
+- `exchange` (optional): exchange filter for source universe
+- `currency` (optional): currency filter for source universe
 - `top` (optional, default `50`, max `1000`)
 - `weighting` (optional): `equal` (default), `market_cap`, `factor`
 - `neutralize` (optional): comma-separated exposure controls: `sector`, `industry`, `market_cap`
@@ -20,6 +25,7 @@
 
 `start_date` + `end_date` overrides `period`.
 `factor` or (`model`) or (`roe_w`/`em_w`/`pe_w`) must be provided.
+When `source=alpha`, factor/model/custom weights are not required.
 
 ## Example
 Request:
@@ -71,6 +77,16 @@ Custom weighted model:
 ```http
 GET /v1/backtest?roe_w=0.4&em_w=0.3&pe_w=-0.3&top=50&rebalance=monthly&period=5y
 ```
+
+## Alpha Source Example
+Request:
+```http
+GET /v1/backtest?source=alpha&strategy=momentum&horizon=daily&top=20&rebalance=monthly&period=1y
+```
+
+Notes:
+- backtest universe is read from `alpha_signals` (latest stored signals by date/side and configured filters)
+- response includes `sourceMode: "alpha_signals"`
 
 Multi-factor response shape:
 ```json
@@ -144,6 +160,7 @@ Response:
 
 ## Notes
 - Uses `factor_snapshot` as factor universe.
+- Optional alpha mode uses `alpha_signals` as the strategy universe (`source=alpha`).
 - Ranking is done with window `rank() OVER (PARTITION BY rebalance_bucket ORDER BY factor DESC)`.
 - Multi-factor models rank on composite `factor_value` score.
 - Optional normalization uses cross-sectional z-score per rebalance bucket:
@@ -155,6 +172,10 @@ Response:
   - `equal`: `avg(next_return)`
   - `market_cap`: weighted by `market_cap / sum(market_cap)`
   - `factor`: weighted by positive `factor_value / sum(factor_value)`
+- Alpha source weighting modes:
+  - `equal`: equal-weight signed returns by signal side
+  - `confidence` (or `factor` alias): confidence-weighted signed returns
+  - `score`: absolute-score-weighted signed returns
 - `next_return` is computed from next available observation per symbol.
 - Risk metrics include `totalReturn`, `annualReturn`, `sharpe`, `sortino`, `volatility`, `maxDrawdown`, `calmar`, `winRate`, and `informationRatio`.
 - Precomputed fast-path: engine uses `factor_rank_snapshot` automatically for single-factor non-normalized, non-neutralized runs and falls back to dynamic window queries otherwise.

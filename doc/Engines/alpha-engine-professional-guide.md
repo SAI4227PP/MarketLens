@@ -141,3 +141,19 @@ GET /v1/alpha/signals?strategy=value&horizon=sector&sector=Technology&persist=tr
 - use `persist=false` for research iteration and dry runs
 - use `persist=true` for downstream portfolio/risk reproducibility
 - for sector mode, keep sector names normalized in upstream factor tables
+- downstream consumers can use alpha universe directly:
+  - backtest: `source=alpha`
+  - portfolio optimize/backtest: `source=alpha`
+  - timeseries: `source=alpha`
+
+---
+
+## 11. Query Execution Notes
+Current read path is optimized for lower ClickHouse overhead:
+- latest anchor (`bucket`/`date`) is computed once:
+  - `WITH (SELECT max(anchor) FROM db.table) AS latest_anchor`
+- `LONG` and `SHORT` selections are executed in one roundtrip using `UNION ALL`
+
+Why this matters:
+- avoids re-evaluating `max(anchor)` in each row filter path
+- reduces two network/database roundtrips to one for signal generation

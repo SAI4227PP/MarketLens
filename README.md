@@ -28,12 +28,18 @@ Implementation and release standards are defined in:
 This guide is mandatory for feature development, validation, and production rollout.
 
 Engine-specific implementation references:
-- [Screener Engine Guide](c:\MarketLens\doc\screener-engine-professional-guide.md)
-- [FRED Engine Guide](c:\MarketLens\doc\fred-engine-professional-guide.md)
-- [Search Engine Guide](c:\MarketLens\doc\search-engine-professional-guide.md)
-- [Time Series Engine Guide](c:\MarketLens\doc\timeseries-engine-professional-guide.md)
-- [Correlation Engine Guide](c:\MarketLens\doc\correlation-engine-professional-guide.md)
-- [Backtest Engine Guide](c:\MarketLens\doc\backtest-engine-professional-guide.md)
+- [Engine Stack Alignment](c:\MarketLens\doc\Engines\engine-stack-alignment.md)
+- [Alpha Engine Guide](c:\MarketLens\doc\Engines\alpha-engine-professional-guide.md)
+- [Backtest Engine Guide](c:\MarketLens\doc\Engines\backtest-engine-professional-guide.md)
+- [Correlation Engine Guide](c:\MarketLens\doc\Engines\correlation-engine-professional-guide.md)
+- [FRED Engine Guide](c:\MarketLens\doc\Engines\fred-engine-professional-guide.md)
+- [Nasdaq Engine Guide](c:\MarketLens\doc\Engines\nasdaq-engine-professional-guide.md)
+- [Portfolio Engine Guide](c:\MarketLens\doc\Engines\portfolio-optimizer-engine-professional-guide.md)
+- [Risk Engine Guide](c:\MarketLens\doc\Engines\risk-engine-professional-guide.md)
+- [Screener Engine Guide](c:\MarketLens\doc\Engines\screener-engine-professional-guide.md)
+- [Search Engine Guide](c:\MarketLens\doc\Engines\search-engine-professional-guide.md)
+- [SEC Engine Guide](c:\MarketLens\doc\Engines\sec-engine-professional-guide.md)
+- [Time Series Engine Guide](c:\MarketLens\doc\Engines\timeseries-engine-professional-guide.md)
 
 ## Quant Workflow (Required)
 1. Define hypothesis, scope, horizon, and acceptance criteria.
@@ -100,9 +106,13 @@ Rust runtime env knobs:
   - `/health`
 - Search and analytics:
   - `/v1/search`
+  - `/v1/alpha/signals`
   - `/v1/timeseries` (supports `metric=`, multi-metric `metrics=roe,pe,market_cap`, and `forward_fill=true`)
   - `/v1/correlation`
   - `/v1/correlation/rolling` (supports `window=60`, return-based rolling correlation)
+  - `/v1/portfolio/optimize`
+  - `/v1/portfolio/backtest`
+  - `/v1/portfolio/risk`
   - `/v1/backtest`
   - `/v1/backtest/decay`
   - `/v1/screener`
