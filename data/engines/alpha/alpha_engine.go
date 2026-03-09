@@ -74,13 +74,13 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 		params["sector"] = cfg.Sector
 	}
 
-	primaryOrderLong, primaryOrderShort, factor := resolveStrategyOrder(cfg.Strategy, rankCol, peRankCol)
+	primaryOrderLong, primaryOrderShort, factor, confidenceCol := resolveStrategyOrder(cfg.Strategy, rankCol, peRankCol)
 	whereClause := strings.Join(whereParts, " AND ")
-	longRows, err := a.querySide(ctx, table, asOfExpr, whereClause, params, cfg.LongN, "LONG", primaryOrderLong, factor)
+	longRows, err := a.querySide(ctx, table, asOfExpr, whereClause, params, cfg.LongN, "LONG", primaryOrderLong, factor, confidenceCol)
 	if err != nil {
 		return nil, err
 	}
-	shortRows, err := a.querySide(ctx, table, asOfExpr, whereClause, params, cfg.ShortN, "SHORT", primaryOrderShort, factor)
+	shortRows, err := a.querySide(ctx, table, asOfExpr, whereClause, params, cfg.ShortN, "SHORT", primaryOrderShort, factor, confidenceCol)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func (a *AlphaEngine) querySide(
 	table, asOfExpr, whereClause string,
 	params map[string]string,
 	limit int,
-	signal, orderExpr, factor string,
+	signal, orderExpr, factor, confidenceCol string,
 ) ([]map[string]any, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -142,7 +142,7 @@ FROM %s.%s AS r
 WHERE %s
 ORDER BY %s
 LIMIT {limit:UInt32}
-FORMAT JSONEachRow`, asOfExpr, rankConfidenceCol(orderExpr), rankConfidenceCol(orderExpr), tableHorizon(table), tableHorizon(table), a.cfg.ClickHouseDatabase, table, whereClause, orderExpr)
+FORMAT JSONEachRow`, asOfExpr, confidenceCol, confidenceCol, tableHorizon(table), tableHorizon(table), a.cfg.ClickHouseDatabase, table, whereClause, orderExpr)
 	return a.queryClient.QueryJSONEachRow(ctx, query, qp, limit)
 }
 
@@ -237,14 +237,14 @@ func resolveAlphaSource(horizon string) (table, anchor, asOfExpr, rankCol, peRan
 	}
 }
 
-func resolveStrategyOrder(strategy, rankCol, peRankCol string) (string, string, string) {
+func resolveStrategyOrder(strategy, rankCol, peRankCol string) (string, string, string, string) {
 	switch strategy {
 	case "quality":
-		return fmt.Sprintf("%s ASC, score DESC, symbol ASC", rankCol), fmt.Sprintf("%s DESC, score ASC, symbol ASC", rankCol), "quality"
+		return fmt.Sprintf("%s ASC, score DESC, symbol ASC", rankCol), fmt.Sprintf("%s DESC, score ASC, symbol ASC", rankCol), "quality", rankCol
 	case "value":
-		return fmt.Sprintf("%s ASC, score DESC, symbol ASC", peRankCol), fmt.Sprintf("%s DESC, score ASC, symbol ASC", peRankCol), "value"
+		return fmt.Sprintf("%s ASC, score DESC, symbol ASC", peRankCol), fmt.Sprintf("%s DESC, score ASC, symbol ASC", peRankCol), "value", peRankCol
 	default:
-		return "score DESC, symbol ASC", "score ASC, symbol ASC", "momentum"
+		return "score DESC, symbol ASC", "score ASC, symbol ASC", "momentum", rankCol
 	}
 }
 
@@ -257,22 +257,6 @@ func tableHorizon(table string) string {
 	default:
 		return "intraday"
 	}
-}
-
-func rankConfidenceCol(orderExpr string) string {
-	if strings.HasPrefix(orderExpr, "sector_roe_rank") {
-		return "sector_roe_rank"
-	}
-	if strings.HasPrefix(orderExpr, "pe_rank") {
-		return "pe_rank"
-	}
-	if strings.HasPrefix(orderExpr, "sector_pe_rank") {
-		return "sector_pe_rank"
-	}
-	if strings.HasPrefix(orderExpr, "roe_rank") {
-		return "roe_rank"
-	}
-	return "roe_rank"
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
