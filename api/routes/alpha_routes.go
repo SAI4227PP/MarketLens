@@ -20,7 +20,7 @@ func getAlphaEngine() (*alphaengine.AlphaEngine, error) {
 	alphaEngineOnce.Do(func() {
 		cfg := alphaengine.AlphaEngineConfig{
 			ClickHouseEndpoint: envOrDefault("ALPHA_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("ALPHA_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("ALPHA_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("ALPHA_TIMEOUT_SECONDS", 15),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

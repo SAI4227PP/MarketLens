@@ -21,7 +21,7 @@ func getTimeSeriesEngine() (*timeseriesengine.TimeSeriesEngine, error) {
 	timeSeriesEngineOnce.Do(func() {
 		cfg := timeseriesengine.TimeSeriesEngineConfig{
 			ClickHouseEndpoint: envOrDefault("TIMESERIES_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("TIMESERIES_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("TIMESERIES_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("TIMESERIES_TIMEOUT_SECONDS", 10),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

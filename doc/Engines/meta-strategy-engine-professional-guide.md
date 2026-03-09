@@ -32,7 +32,7 @@ Response:
 ```json
 {
   "source": "meta_strategy",
-  "database": "finnhub_market",
+  "database": "market_data",
   "run_id": "alphalab_genetic_20260309_120000",
   "requested": 10,
   "candidate_pool": 200,

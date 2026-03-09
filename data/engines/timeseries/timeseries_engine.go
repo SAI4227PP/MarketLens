@@ -29,7 +29,7 @@ func NewTimeSeriesEngineWithConfig(cfg TimeSeriesEngineConfig) *TimeSeriesEngine
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if strings.TrimSpace(cfg.ClickHouseDatabase) == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second

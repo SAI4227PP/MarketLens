@@ -20,7 +20,7 @@ func getMetaStrategyEngine() (*metastrategy.Engine, error) {
 	metaStrategyOnce.Do(func() {
 		cfg := metastrategy.Config{
 			ClickHouseEndpoint: envOrDefault("METASTRATEGY_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("METASTRATEGY_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("METASTRATEGY_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("METASTRATEGY_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

@@ -21,7 +21,7 @@ func getPortfolioEngine() (*portfolioengine.PortfolioEngine, error) {
 	portfolioEngineOnce.Do(func() {
 		cfg := portfolioengine.PortfolioEngineConfig{
 			ClickHouseEndpoint: envOrDefault("PORTFOLIO_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("PORTFOLIO_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("PORTFOLIO_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("PORTFOLIO_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

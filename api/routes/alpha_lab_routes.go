@@ -21,7 +21,7 @@ func getAlphaLab() (*alphalab.AlphaLab, error) {
 	alphaLabOnce.Do(func() {
 		cfg := alphalab.AlphaLabConfig{
 			ClickHouseEndpoint: envOrDefault("ALPHALAB_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("ALPHALAB_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("ALPHALAB_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("ALPHALAB_TIMEOUT_SECONDS", 60),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

@@ -1,7 +1,7 @@
-# Nasdaq Earnings Engine Professional Guide
+# Calendar Events Engine Professional Guide (NASDAQ + NSE)
 
 ## 1. Scope and Objectives
-This document specifies the in-house Nasdaq earnings engine in `MarketLens`.
+This document specifies the in-house calendar events engine in `MarketLens`, covering Nasdaq and NSE via unified endpoints.
 
 Primary objectives:
 - provide an internal replacement path for key Finnhub earnings endpoints
@@ -11,8 +11,8 @@ Primary objectives:
 - store structured analytical rows in dedicated ClickHouse Nasdaq tables
 
 Primary implementation:
-- [nasdaq_engine.go](c:\MarketLens\data\engines\nasdaq\nasdaq_engine.go)
-- [nasdaq_routes.go](c:\MarketLens\api\routes\nasdaq_routes.go)
+- [nasdaq_engine.go](c:\MarketLens\data\engines\calendar_events\nasdaq_engine.go)
+- [calendar_events_routes.go](c:\MarketLens\api\routes\calendar_events_routes.go)
 - [router.go](c:\MarketLens\api\routes\router.go)
 - [market_data_store.go](c:\MarketLens\data\storage\market_data_store.go)
 - [clickhouse_store.go](c:\MarketLens\data\storage\clickhouse_store.go)
@@ -41,10 +41,15 @@ Composite Store Persist          Structured ClickHouse Inserts
 ```
 
 ## 3. API Surface
-Registered Nasdaq endpoints:
-- `/v1/nasdaq/calendar-earnings`
-- `/v1/nasdaq/stock-earnings`
-- `/v1/nasdaq/earnings-estimate`
+Registered calendar-events endpoints (use `exchange=NASDAQ|NSE`):
+- `/v1/calendar-events/calendar-earnings`
+- `/v1/calendar-events/stock-earnings`
+- `/v1/calendar-events/earnings-estimate`
+
+Exchange routing:
+- `exchange=NASDAQ` (default when omitted)
+- `exchange=NSE`
+- `market` is also accepted as an alias for `exchange`
 
 ### 3.1 Calendar earnings
 - Engine method: `FetchEarningsCalendar`
@@ -53,6 +58,7 @@ Registered Nasdaq endpoints:
 - `date` (optional `YYYY-MM-DD`)
 - `from` + `to` (optional range, max 60 days)
 - `symbol` (optional filter)
+- `name` (optional company-name filter; used when `symbol` is not provided)
 - Returns:
 - `symbol`, `date`, `hour`, `timeClass`
 - `epsEstimate`, `numberOfEstimates`, `lastYearEPS`
@@ -88,7 +94,7 @@ Sample response:
 ### 3.2 Stock earnings
 - Engine method: `FetchStockEarnings`
 - Query params:
-- `symbol` (required)
+- `symbol` or `name` (one required; `name` is resolved to symbol)
 - Returns:
 - `period`
 - `epsActual`
@@ -137,7 +143,7 @@ Sample response:
 ### 3.3 Earnings estimate (partial)
 - Engine method: `FetchEarningsEstimate`
 - Query params:
-- `symbol` (required)
+- `symbol` or `name` (one required; `name` is resolved to symbol)
 - Returns partial fields:
 - supported: `epsAvg`, `epsActual`, `numberOfEstimates`
 - synthetic when enough history exists: `epsLow`, `epsHigh` (from historical surprise stddev, capped to avoid outlier bands)
@@ -176,6 +182,14 @@ Sample response:
 - fallback query to latest row in `nasdaq_earnings_calendar`
 - top-level `earningsEdge`
 - top-level `earningsDrift`
+
+Request examples:
+```http
+GET /v1/calendar-events/calendar-earnings?exchange=NSE&symbol=RELIANCE
+GET /v1/calendar-events/calendar-earnings?exchange=NASDAQ&name=Apple
+GET /v1/calendar-events/stock-earnings?exchange=NSE&name=Tata%20Consultancy
+GET /v1/calendar-events/earnings-estimate?exchange=NASDAQ&symbol=MSFT
+```
 Sample response:
 ```json
 {
@@ -344,6 +358,21 @@ Analytics read strategy:
 - `NASDAQ_CLICKHOUSE_ENDPOINT`
 - `NASDAQ_CLICKHOUSE_DATABASE`
 - `NASDAQ_CLICKHOUSE_REST_TABLE`
+- `NSE_CALENDAR_BASE_URL` (default `https://www.nseindia.com/api`)
+- `NSE_CALENDAR_SITE_URL` (default `https://www.nseindia.com`)
+- `NSE_CALENDAR_USER_AGENT`
+- `NSE_CALENDAR_REDIS_ADDR`
+- `NSE_CALENDAR_REDIS_TTL_SECONDS`
+- `NSE_CALENDAR_POSTGRES_DSN`
+- `NSE_CALENDAR_CLICKHOUSE_ENDPOINT`
+- `NSE_CALENDAR_CLICKHOUSE_DATABASE`
+- `NSE_CALENDAR_CLICKHOUSE_REST_TABLE`
+- `NSE_CALENDAR_TIMEOUT_SECONDS`
+- `NSE_CALENDAR_REQUEST_INTERVAL_SECONDS`
+- `NSE_CALENDAR_CACHE_TTL_SECONDS`
+- shared infrastructure fallback:
+- `MARKET_DATA_POSTGRES_DSN`
+- `MARKET_DATA_CLICKHOUSE_DATABASE`
 
 ## 10. Known Gaps
 - revenue estimate ranges (`revenueLow`, `revenueHigh`) are not reliably available from public Nasdaq payloads

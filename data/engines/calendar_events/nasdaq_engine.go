@@ -1,9 +1,10 @@
-package nasdaqengine
+package calendareventsengine
 
 import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,13 +65,13 @@ func NewNasdaqEarningsEngineWithConfig(cfg NasdaqEarningsEngineConfig) *NasdaqEa
 		cfg.RedisTTL = 6 * time.Hour
 	}
 	if cfg.PostgresDSN == "" {
-		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
+		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
 	}
 	if cfg.ClickHouseEndpoint == "" {
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if cfg.ClickHouseDatabase == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.ClickHouseRestTable == "" {
 		cfg.ClickHouseRestTable = "rest_data"
@@ -134,14 +135,8 @@ func (n *NasdaqEarningsEngine) FetchEarningsCalendar(ctx context.Context, date, 
 	}
 	symbol = normalizeSymbol(symbol)
 
-	payload := map[string]any{
-		"source":           "nasdaq",
-		"date":             date,
-		"symbol_filter":    symbol,
-		"count":            len(filtered),
-		"earningsCalendar": filtered,
-	}
-	if err := n.persist(ctx, "fundamentals", "/calendar/earnings", symbol, payload); err != nil {
+	payload := n.buildCalendarPayload(date, date, symbol, filtered)
+	if err := n.persist(ctx, "fundamentals", "/calendar/events", symbol, payload); err != nil {
 		return nil, err
 	}
 	if err := n.insertNasdaqCalendarRows(ctx, filtered); err != nil {
@@ -178,15 +173,9 @@ func (n *NasdaqEarningsEngine) FetchEarningsCalendarRange(ctx context.Context, f
 
 	// Query local ClickHouse first to avoid repeated Nasdaq requests for ranges.
 	if local := n.fetchCalendarFromClickHouse(ctx, fromTS, toTS, normalizeSymbol(symbol)); len(local) > 0 {
-		return map[string]any{
-			"source":           "nasdaq",
-			"from":             fromTS.Format("2006-01-02"),
-			"to":               toTS.Format("2006-01-02"),
-			"symbol_filter":    normalizeSymbol(symbol),
-			"count":            len(local),
-			"earningsCalendar": local,
-			"servedFrom":       "clickhouse",
-		}, nil
+		out := n.buildCalendarPayload(fromTS.Format("2006-01-02"), toTS.Format("2006-01-02"), symbol, local)
+		out["servedFrom"] = "clickhouse"
+		return out, nil
 	}
 
 	all := make([]map[string]any, 0, 512)
@@ -215,15 +204,8 @@ func (n *NasdaqEarningsEngine) FetchEarningsCalendarRange(ctx context.Context, f
 		}
 		return di < dj
 	})
-	out := map[string]any{
-		"source":           "nasdaq",
-		"from":             fromTS.Format("2006-01-02"),
-		"to":               toTS.Format("2006-01-02"),
-		"symbol_filter":    normalizeSymbol(symbol),
-		"count":            len(all),
-		"earningsCalendar": all,
-	}
-	if err := n.persist(ctx, "fundamentals", "/calendar/earnings", normalizeSymbol(symbol), out); err != nil {
+	out := n.buildCalendarPayload(fromTS.Format("2006-01-02"), toTS.Format("2006-01-02"), symbol, all)
+	if err := n.persist(ctx, "fundamentals", "/calendar/events", normalizeSymbol(symbol), out); err != nil {
 		return nil, err
 	}
 	if err := n.insertNasdaqCalendarRows(ctx, all); err != nil {
@@ -449,21 +431,53 @@ func (n *NasdaqEarningsEngine) FetchEarningsEstimate(ctx context.Context, symbol
 	return payload, nil
 }
 
+func (n *NasdaqEarningsEngine) ResolveSymbol(ctx context.Context, q string) (string, error) {
+	query := strings.TrimSpace(q)
+	if query == "" {
+		return "", errors.New("symbol or name is required")
+	}
+	candidate := normalizeSymbol(query)
+	if candidate != "" && !strings.Contains(query, " ") {
+		return candidate, nil
+	}
+	qLower := strings.ToLower(query)
+	now := time.Now().UTC()
+	for i := 0; i < 14; i++ {
+		day := now.AddDate(0, 0, i).Format("2006-01-02")
+		rows, err := n.fetchEarningsCalendarDay(ctx, day, "")
+		if err != nil {
+			continue
+		}
+		for _, row := range rows {
+			sym := normalizeSymbol(asString(row["symbol"]))
+			name := strings.ToLower(asString(row["name"]))
+			if sym == normalizeSymbol(query) || strings.Contains(name, qLower) {
+				return sym, nil
+			}
+		}
+	}
+	if candidate != "" {
+		return candidate, nil
+	}
+	return "", errors.New("unable to resolve symbol from name")
+}
+
 func (n *NasdaqEarningsEngine) fetchEarningsCalendarForEstimate(ctx context.Context, symbol string) (map[string]any, error) {
 	fromTS := time.Now().UTC()
 	toTS := fromTS.AddDate(0, 0, 7)
 	from := fromTS.Format("2006-01-02")
 	to := toTS.Format("2006-01-02")
 	if local := n.fetchCalendarFromClickHouse(ctx, fromTS, toTS, symbol); len(local) > 0 {
-		return map[string]any{
+		out := map[string]any{
 			"source":           "nasdaq",
 			"from":             from,
 			"to":               to,
 			"symbol_filter":    symbol,
 			"count":            len(local),
 			"earningsCalendar": local,
-			"servedFrom":       "clickhouse",
-		}, nil
+		}
+		out["servedFrom"] = "clickhouse"
+		return out, nil
 	}
 
 	redisRows := make([]map[string]any, 0, 64)
@@ -484,15 +498,16 @@ func (n *NasdaqEarningsEngine) fetchEarningsCalendarForEstimate(ctx context.Cont
 			}
 			return di < dj
 		})
-		return map[string]any{
+		out := map[string]any{
 			"source":           "nasdaq",
 			"from":             from,
 			"to":               to,
 			"symbol_filter":    symbol,
 			"count":            len(redisRows),
 			"earningsCalendar": redisRows,
-			"servedFrom":       "redis",
-		}, nil
+		}
+		out["servedFrom"] = "redis"
+		return out, nil
 	}
 	fetchedDays := make(map[string][]map[string]any, 8)
 	apiRows := make([]map[string]any, 0, 64)
@@ -523,28 +538,30 @@ func (n *NasdaqEarningsEngine) fetchEarningsCalendarForEstimate(ctx context.Cont
 		})
 		n.setCachedCalendars(ctx, fetchedDays)
 		_ = n.insertNasdaqCalendarRows(ctx, apiRows)
-		return map[string]any{
+		out := map[string]any{
 			"source":           "nasdaq",
 			"from":             from,
 			"to":               to,
 			"symbol_filter":    symbol,
 			"count":            len(apiRows),
 			"earningsCalendar": apiRows,
-			"servedFrom":       "nasdaq_api_range",
-		}, nil
+		}
+		out["servedFrom"] = "nasdaq_api_range"
+		return out, nil
 	}
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	return map[string]any{
+	out := map[string]any{
 		"source":           "nasdaq",
 		"from":             from,
 		"to":               to,
 		"symbol_filter":    symbol,
 		"count":            0,
 		"earningsCalendar": []map[string]any{},
-		"servedFrom":       "nasdaq_api_range",
-	}, nil
+	}
+	out["servedFrom"] = "nasdaq_api_range"
+	return out, nil
 }
 
 func (n *NasdaqEarningsEngine) fetchStockEarningsForEstimate(ctx context.Context, symbol string) (map[string]any, error) {
@@ -566,6 +583,92 @@ func calendarRows(calendar map[string]any) ([]map[string]any, bool) {
 	}
 	rows := mapSlice(calendar["earningsCalendar"])
 	return rows, len(rows) > 0
+}
+
+func (n *NasdaqEarningsEngine) buildCalendarPayload(from, to, symbol string, rows []map[string]any) map[string]any {
+	normalized := n.normalizeCalendarEventRows(rows)
+	return map[string]any{
+		"source":           "nasdaq",
+		"exchange":         "NASDAQ",
+		"from":             from,
+		"to":               to,
+		"symbol_filter":    normalizeSymbol(symbol),
+		"count":            len(normalized),
+		"calendarEvents":   normalized,
+		"earningsCalendar": normalized,
+	}
+}
+
+func (n *NasdaqEarningsEngine) normalizeCalendarEventRows(rows []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, map[string]any{
+			"exchange":         asString(row["exchange"]),
+			"symbol":           asString(row["symbol"]),
+			"name":             asString(row["name"]),
+			"date":             asString(row["date"]),
+			"eventTimestamp":   row["eventTimestamp"],
+			"eventType":        asString(row["eventType"]),
+			"eventCategory":    asString(row["eventCategory"]),
+			"eventSubtype":     asString(row["eventSubtype"]),
+			"eventTime":        asString(row["eventTime"]),
+			"eventPriority":    row["eventPriority"],
+			"eventVersion":     row["eventVersion"],
+			"announcementText": asString(row["announcementText"]),
+			"announcementId":   asString(row["announcementId"]),
+			"impactScore":      row["impactScore"],
+			"isUpcomingEvent":  row["isUpcomingEvent"],
+			"eventHash":        asString(row["eventHash"]),
+			"daysToEvent":      row["daysToEvent"],
+			"daysSinceEvent":   row["daysSinceEvent"],
+			"ingestedAt":       row["ingestedAt"],
+			"source":           asString(row["source"]),
+			"provider":         asString(row["provider"]),
+			"rawSource":        asString(row["rawSource"]),
+		})
+	}
+	return out
+}
+
+func (n *NasdaqEarningsEngine) addNormalizedCalendarFields(row map[string]any, nowUTC time.Time) {
+	date := normalizeDate(asString(row["date"]))
+	ts, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		ts = nowUTC
+	}
+	announcement := strings.TrimSpace(asString(row["name"]))
+	if announcement == "" {
+		announcement = "nasdaq earnings calendar"
+	}
+	cleanAnnouncement := strings.ToLower(strings.TrimSpace(announcement))
+	symbol := normalizeSymbol(asString(row["symbol"]))
+	eventType := "earnings"
+	eventHash := fmt.Sprintf("%x", sha1.Sum([]byte(symbol+"|"+eventType+"|"+date+"|"+cleanAnnouncement)))
+	daysToEvent := 0
+	daysSinceEvent := 0
+	if ts.After(nowUTC) {
+		daysToEvent = int(ts.Sub(nowUTC).Hours() / 24)
+	} else {
+		daysSinceEvent = int(nowUTC.Sub(ts).Hours() / 24)
+	}
+	row["exchange"] = "NASDAQ"
+	row["eventTimestamp"] = ts.UnixMilli()
+	row["eventType"] = eventType
+	row["eventCategory"] = "earnings"
+	row["eventSubtype"] = "earnings"
+	row["eventTime"] = asString(row["timeClass"])
+	row["eventPriority"] = 3
+	row["eventVersion"] = 1
+	row["announcementText"] = announcement
+	row["announcementId"] = symbol + ":" + date
+	row["impactScore"] = 0.7
+	row["isUpcomingEvent"] = ts.After(nowUTC)
+	row["eventHash"] = eventHash
+	row["daysToEvent"] = daysToEvent
+	row["daysSinceEvent"] = daysSinceEvent
+	row["ingestedAt"] = nowUTC.UnixMilli()
+	row["provider"] = "nasdaq"
+	row["rawSource"] = "nasdaq_earnings_calendar"
 }
 
 func mapSlice(v any) []map[string]any {
@@ -909,13 +1012,18 @@ func (n *NasdaqEarningsEngine) fetchEarningsCalendarDay(ctx context.Context, dat
 	}
 	rows := rowsFromEnvelope(raw, "rows")
 	filtered := make([]map[string]any, 0, len(rows))
+	query := strings.TrimSpace(symbol)
 	symbol = normalizeSymbol(symbol)
+	nowUTC := time.Now().UTC()
 	for _, row := range rows {
 		rowSymbol := normalizeSymbol(asString(row["symbol"]))
-		if symbol != "" && rowSymbol != symbol {
-			continue
+		if symbol != "" {
+			name := strings.ToLower(asString(row["name"]))
+			if rowSymbol != symbol && !strings.Contains(name, strings.ToLower(query)) {
+				continue
+			}
 		}
-		filtered = append(filtered, map[string]any{
+		out := map[string]any{
 			"symbol":               rowSymbol,
 			"date":                 date,
 			"name":                 asString(row["name"]),
@@ -929,7 +1037,9 @@ func (n *NasdaqEarningsEngine) fetchEarningsCalendarDay(ctx context.Context, dat
 			"marketCapitalization": asString(row["marketCap"]),
 			"marketCapValue":       float64PtrFromFinancialString(asString(row["marketCap"])),
 			"source":               "nasdaq",
-		})
+		}
+		n.addNormalizedCalendarFields(out, nowUTC)
+		filtered = append(filtered, out)
 	}
 	return filtered, nil
 }
@@ -1868,13 +1978,15 @@ func waitForRateLimit(ctx context.Context, ch <-chan time.Time) error {
 }
 
 func filterCalendarRowsBySymbol(rows []map[string]any, symbol string) []map[string]any {
+	query := strings.TrimSpace(symbol)
 	symbol = normalizeSymbol(symbol)
 	if symbol == "" || len(rows) == 0 {
 		return rows
 	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		if normalizeSymbol(asString(row["symbol"])) == symbol {
+		name := strings.ToLower(asString(row["name"]))
+		if normalizeSymbol(asString(row["symbol"])) == symbol || strings.Contains(name, strings.ToLower(query)) {
 			out = append(out, row)
 		}
 	}
@@ -1985,9 +2097,10 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, strings.Join(conditions, " AND ")
 	if err != nil || len(rows) == 0 {
 		return nil
 	}
+	nowUTC := time.Now().UTC()
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, map[string]any{
+		event := map[string]any{
 			"symbol":               asString(row["symbol"]),
 			"date":                 asString(row["date"]),
 			"name":                 asString(row["name"]),
@@ -2001,7 +2114,9 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, strings.Join(conditions, " AND ")
 			"marketCapitalization": asString(row["market_cap"]),
 			"marketCapValue":       float64OrNil(row["market_cap_value"]),
 			"source":               "nasdaq",
-		})
+		}
+		n.addNormalizedCalendarFields(event, nowUTC)
+		out = append(out, event)
 	}
 	return out
 }

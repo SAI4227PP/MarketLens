@@ -21,7 +21,7 @@ func getRiskEngine() (*riskengine.RiskEngine, error) {
 	riskEngineOnce.Do(func() {
 		cfg := riskengine.RiskEngineConfig{
 			ClickHouseEndpoint: envOrDefault("RISK_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("RISK_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("RISK_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("RISK_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

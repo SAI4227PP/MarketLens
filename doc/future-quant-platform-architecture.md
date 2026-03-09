@@ -9,6 +9,10 @@ Design goals:
 - reproducible pipelines with auditable data lineage
 - low-latency factor and portfolio workflows
 
+Storage baseline:
+- use a unified analytics database `market_data`
+- separate markets by explicit dimensions (`exchange`, `currency`, `symbol`) rather than per-market databases
+
 ---
 
 ## 2. Layered Model

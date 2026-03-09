@@ -22,7 +22,7 @@ func getFactorLibraryEngine() (*factorlibengine.FactorLibraryEngine, error) {
 	factorLibraryEngineOnce.Do(func() {
 		cfg := factorlibengine.FactorLibraryConfig{
 			ClickHouseEndpoint: envOrDefault("FACTORLIB_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("FACTORLIB_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("FACTORLIB_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("FACTORLIB_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

@@ -118,7 +118,7 @@ Implementation:
 - `PostgresRecordStore.Save`
 
 Database/table:
-- database: `finnhub_market`
+- database: `market_data`
 - table: `market_data`
 
 Write semantics:
@@ -131,7 +131,7 @@ Implementation:
 - `ClickHouseRecordStore.Save`
 
 Database/table:
-- database: `finnhub_market`
+- database: `market_data`
 - table: `rest_data`
 
 Write semantics:

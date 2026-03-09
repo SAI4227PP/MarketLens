@@ -21,7 +21,7 @@ func getSearchEngine() (*searchengine.SearchEngine, error) {
 	searchEngineOnce.Do(func() {
 		cfg := searchengine.SearchEngineConfig{
 			ClickHouseEndpoint: envOrDefault("SEARCH_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("SEARCH_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("SEARCH_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("SEARCH_TIMEOUT_SECONDS", 10),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {

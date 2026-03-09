@@ -275,9 +275,9 @@ func FinnhubStartHandler(w http.ResponseWriter, r *http.Request) {
 			MaxSymbols:     intEnvOrDefault("FINNHUB_MAX_SYMBOLS", 50),
 			RedisAddr:      envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379"),
 			RedisTTL:       durationSecondsEnvOrDefault("FINNHUB_REDIS_TTL_SECONDS", 21600),
-			PostgresDSN:    envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"),
+			PostgresDSN:    envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			ClickHouseEndpoint:  envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
-			ClickHouseDatabase:  envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market"),
+			ClickHouseDatabase:  envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data"),
 			ClickHouseRestTable: envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data"),
 		}), nil
 	})
@@ -383,13 +383,13 @@ func redisLatestPriceKeyForSource(source string) string {
 func postgresDSNForSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "finnhub":
-		return envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable")
+		return envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	case "nse":
-		return envOrDefault("NSE_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/nse_market?sslmode=disable")
+		return envOrDefault("NSE_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	case "alpaca":
-		return envOrDefault("ALPACA_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"))
+		return envOrDefault("ALPACA_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"))
 	default:
-		return envOrDefault("POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable")
+		return envOrDefault("POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	}
 }
 
@@ -399,9 +399,9 @@ func loadNSEConfig(path string) (connectors.NSEConfig, error) {
 		MaxSymbols:          50,
 		RedisAddr:           "localhost:6379",
 		RedisTTL:            6 * time.Hour,
-		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/nse_market?sslmode=disable",
+		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable",
 		ClickHouseEndpoint:  "http://localhost:8123",
-		ClickHouseDatabase:  "nse_market",
+		ClickHouseDatabase:  "market_data",
 		ClickHouseRestTable: "rest_data",
 		PollInterval:        5 * time.Second,
 		Universe:            connectors.UniverseConfig{SymbolMode: "all"},

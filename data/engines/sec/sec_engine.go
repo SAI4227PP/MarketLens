@@ -304,7 +304,7 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		cfg.RedisTTL = 6 * time.Hour
 	}
 	if cfg.PostgresDSN == "" {
-		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
+		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
 	}
 	if cfg.TradeStreamKey == "" {
 		cfg.TradeStreamKey = "market.price.latest"
@@ -316,7 +316,7 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if cfg.ClickHouseDatabase == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.ClickHouseRestTable == "" {
 		cfg.ClickHouseRestTable = "rest_data"

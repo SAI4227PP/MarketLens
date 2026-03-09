@@ -70,10 +70,10 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/sec/universe/load/stop", SECUniverseLoadStopHandler)
 	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
 
-	// Nasdaq earnings engine endpoints.
-	mux.HandleFunc("/v1/nasdaq/calendar-earnings", NasdaqCalendarEarningsHandler)
-	mux.HandleFunc("/v1/nasdaq/stock-earnings", NasdaqStockEarningsHandler)
-	mux.HandleFunc("/v1/nasdaq/earnings-estimate", NasdaqEarningsEstimateHandler)
+	// Calendar events engine endpoints.
+	mux.HandleFunc("/v1/calendar-events/calendar-earnings", NasdaqCalendarEarningsHandler)
+	mux.HandleFunc("/v1/calendar-events/stock-earnings", NasdaqStockEarningsHandler)
+	mux.HandleFunc("/v1/calendar-events/earnings-estimate", NasdaqEarningsEstimateHandler)
 
 	// Economic macro data endpoint.
 	mux.HandleFunc("/v1/economic", EconomicHandler)

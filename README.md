@@ -81,6 +81,8 @@ All feature work should follow this lifecycle:
   - `vol_30d(x)`
 
 ## 6. ClickHouse Baseline
+Default analytical database target is `market_data` (multi-exchange), with `exchange` as a first-class dimension for symbol collision safety and global factor modeling.
+
 Primary datasets include:
 - factor core: `fundamental_factors`, `factor_timeseries`, `factor_snapshot`
 - rank layer: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`, `factor_rank_snapshot`
@@ -106,7 +108,7 @@ Recommended entry points:
 - [Feature Store Guide](doc/Engines/feature-store-engine-professional-guide.md)
 - [Factor Library Guide](doc/Engines/factor-library-engine-professional-guide.md)
 - [Economic Engine Guide](doc/Engines/economic-engine-professional-guide.md)
-- [Nasdaq Engine Guide](doc/Engines/nasdaq-engine-professional-guide.md)
+- [Calendar Events Engine Guide (NASDAQ + NSE)](doc/Engines/nasdaq-engine-professional-guide.md)
 - [Meta Strategy Engine Guide](doc/Engines/meta-strategy-engine-professional-guide.md)
 - [Portfolio Guide](doc/Engines/portfolio-optimizer-engine-professional-guide.md)
 - [Risk Guide](doc/Engines/risk-engine-professional-guide.md)
@@ -115,6 +117,16 @@ Recommended entry points:
 - [SEC Engine Guide](doc/Engines/sec-engine-professional-guide.md)
 - [Time Series Guide](doc/Engines/timeseries-engine-professional-guide.md)
 - [ClickHouse Guide](doc/clickhouse-professional-guide.md)
+
+Calendar events quick examples:
+- `GET /v1/calendar-events/calendar-earnings?exchange=NSE&symbol=RELIANCE`
+- `GET /v1/calendar-events/calendar-earnings?exchange=NASDAQ&name=Apple`
+- `GET /v1/calendar-events/stock-earnings?exchange=NSE&name=Tata%20Consultancy`
+- `GET /v1/calendar-events/earnings-estimate?exchange=NASDAQ&symbol=MSFT`
+
+Notes:
+- `exchange` supports `NASDAQ` and `NSE` (`market` is also accepted as an alias).
+- `stock-earnings` and `earnings-estimate` accept either `symbol` or `name`.
 
 ## 8. Local Development
 Prerequisites:

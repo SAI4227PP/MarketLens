@@ -289,9 +289,11 @@ GET /v1/macro/crash-probability
 - `ECONOMIC_TIMEOUT_SECONDS`
 - `ECONOMIC_CACHE_TTL_SECONDS`
 - Shared infrastructure fallback (supported):
+- `MARKET_DATA_POSTGRES_DSN`
+- `MARKET_DATA_CLICKHOUSE_DATABASE`
 - `FINNHUB_REDIS_ADDR`
-- `FINNHUB_POSTGRES_DSN`
-- `FINNHUB_CLICKHOUSE_ENDPOINT`, `FINNHUB_CLICKHOUSE_DATABASE`, `FINNHUB_CLICKHOUSE_REST_TABLE`
+- `FINNHUB_POSTGRES_DSN` (compatibility fallback)
+- `FINNHUB_CLICKHOUSE_ENDPOINT`, `FINNHUB_CLICKHOUSE_DATABASE`, `FINNHUB_CLICKHOUSE_REST_TABLE` (compatibility fallback)
 
 ## 10. Next Recommended Enhancements
 - add feature freshness metadata (`featureAgeDays`) in macro responses

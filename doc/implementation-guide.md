@@ -364,7 +364,7 @@ Runtime execution note:
 - Factor Library: `doc/Engines/factor-library-engine-professional-guide.md`
 - Feature Store: `doc/Engines/feature-store-engine-professional-guide.md`
 - Economic: `doc/Engines/economic-engine-professional-guide.md`
-- Nasdaq: `doc/Engines/nasdaq-engine-professional-guide.md`
+- Calendar Events (Nasdaq): `doc/Engines/nasdaq-engine-professional-guide.md`
 - Meta Strategy: `doc/Engines/meta-strategy-engine-professional-guide.md`
 - Portfolio: `doc/Engines/portfolio-optimizer-engine-professional-guide.md`
 - Risk: `doc/Engines/risk-engine-professional-guide.md`

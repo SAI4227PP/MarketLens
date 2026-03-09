@@ -23,7 +23,7 @@ func getFeatureStoreEngine() (*featurestoreengine.FeatureStoreEngine, error) {
 	featureStoreEngineOnce.Do(func() {
 		cfg := featurestoreengine.FeatureStoreConfig{
 			ClickHouseEndpoint: envOrDefault("FEATURESTORE_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("FEATURESTORE_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("FEATURESTORE_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("FEATURESTORE_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
