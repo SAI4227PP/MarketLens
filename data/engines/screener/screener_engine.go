@@ -152,7 +152,8 @@ fr.score AS score`
 		if scoreMode {
 			sortExpr = scoreOrder
 		}
-		query := fmt.Sprintf(`SELECT
+		query := fmt.Sprintf(`WITH (SELECT max(date) FROM %s.factor_rank_sector) AS latest_date
+SELECT
 fr.symbol AS symbol,
 fr.exchange AS exchange,
 fr.currency AS currency,
@@ -176,7 +177,7 @@ FROM %s.factor_rank_sector
 AS fr
 ANY LEFT JOIN %s.factor_snapshot AS fs
 ON fs.exchange = fr.exchange AND fs.currency = fr.currency AND fs.symbol = fr.symbol AND fs.date = fr.date
-WHERE fr.date = (SELECT max(date) FROM %s.factor_rank_sector)
+WHERE fr.date = latest_date
 AND %s
 ORDER BY %s
 LIMIT {limit:UInt32}
@@ -208,7 +209,8 @@ FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.C
 		if len(scoreConditions) > 0 {
 			scoreWhereClause += " AND " + strings.Join(scoreConditions, " AND ")
 		}
-		query := fmt.Sprintf(`SELECT
+		query := fmt.Sprintf(`WITH (SELECT max(%s) FROM %s.%s) AS latest_anchor
+SELECT
 fr.symbol AS symbol,
 fr.exchange AS exchange,
 fr.currency AS currency,
@@ -227,12 +229,12 @@ fr.revenue_growth AS revenue_growth,
 fr.earnings_momentum AS earnings_momentum%s
 FROM %s.%s
 AS fr
-WHERE fr.%s = (SELECT max(%s) FROM %s.%s)
+WHERE fr.%s = latest_anchor
 AND %s
 ORDER BY %s
 LIMIT {limit:UInt32}
 OFFSET {offset:UInt32}
-FORMAT JSONEachRow`, selectScore, s.cfg.ClickHouseDatabase, rankTable, anchorColumn, anchorColumn, s.cfg.ClickHouseDatabase, rankTable, scoreWhereClause, sortExpr)
+FORMAT JSONEachRow`, anchorColumn, s.cfg.ClickHouseDatabase, rankTable, selectScore, anchorColumn, scoreWhereClause, sortExpr)
 		rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
 		if err != nil {
 			return nil, err
