@@ -1,24 +1,28 @@
-﻿# FRED Engine Professional Guide
+# Economic Engine Professional Guide
 
 ## 1. Scope and Objectives
-This document specifies the in-house FRED macro engine in `MarketLens`.
+This document specifies the in-house economic macro engine in `MarketLens`.
 
 Primary objectives:
-- provide direct macro-economic ingestion from FRED (original source)
+- provide direct macro-economic ingestion from the upstream economic data source (FRED)
 - normalize and cache series observations for low-latency API responses
 - persist payloads to Redis, PostgreSQL, and ClickHouse
 - maintain structured macro storage in ClickHouse for downstream quant features
 - serve precomputed macro signals/regimes from ClickHouse for production speed
 
 Primary implementation:
-- `data/engines/fred/fred_engine.go`
-- `api/routes/fred_routes.go`
+- `data/engines/economic/economic_engine.go`
+- `api/routes/economic_routes.go`
 - `api/routes/router.go`
 - `data/storage/clickhouse_store.go`
 
+Data source website (upstream):
+- Federal Reserve Economic Data (FRED), Federal Reserve Bank of St. Louis: `https://fred.stlouisfed.org/`
+- API base URL used by this engine: `https://api.stlouisfed.org/fred`
+
 ## 2. End-to-End Pipeline
 ```text
-FRED API (/series/observations)
+Upstream economic data API (/series/observations)
           |
           v
 Rate Limit + Retry + User-Agent
@@ -41,8 +45,8 @@ Route Responses
 ```
 
 ## 3. API Surface
-Registered FRED/macro endpoints:
-- `/v1/fred/economic`
+Registered economic/macro endpoints:
+- `/v1/economic`
 - `/v1/macro/indicators`
 - `/v1/macro/signals`
 - `/v1/macro/regime`
@@ -58,11 +62,11 @@ Registered FRED/macro endpoints:
 - Lookup order:
 - Redis cache
 - ClickHouse `macro_data`
-- FRED API fallback
+- Upstream API fallback
 Sample response:
 ```json
 {
-  "source": "fred",
+  "source": "economic",
   "series": "GDP",
   "from": "2024-01-01",
   "to": "2026-03-08",
@@ -91,7 +95,7 @@ Sample response:
 Sample response:
 ```json
 {
-  "source": "fred",
+  "source": "economic",
   "asOf": "2026-03-08",
   "indicators": {
     "gdp": 29210.4,
@@ -119,7 +123,7 @@ Sample response:
 Sample response:
 ```json
 {
-  "source": "fred",
+  "source": "economic",
   "asOf": "2026-03-08",
   "signals": {
     "yieldSpread": {
@@ -149,7 +153,7 @@ Sample response:
 Sample response:
 ```json
 {
-  "source": "fred",
+  "source": "economic",
   "asOf": "2026-03-08",
   "growth": "slowdown",
   "inflation": "moderate",
@@ -178,7 +182,7 @@ Sample response:
 Sample response:
 ```json
 {
-  "source": "fred",
+  "source": "economic",
   "asOf": "2026-03-08",
   "regime": "expansion",
   "probabilities": {
@@ -208,7 +212,7 @@ Sample response:
 Sample response:
 ```json
 {
-  "source": "fred",
+  "source": "economic",
   "asOf": "2026-03-08",
   "asset": "SPX",
   "crashProbability": 0.27,
@@ -237,15 +241,15 @@ Operational requirement:
 - ingest `macro_data` so MVs can populate
 
 ## 5. Caching and TTL
-- Series cache key: `fred:economic:<series>:<from>:<to>:<limit>`
-- Indicator cache key: `fred:macro:indicators`
-- Signals cache key: `fred:macro:signals`
-- Regime cache key: `fred:macro:regime`
-- HMM cache key: `fred:macro:hmm-regime`
-- Crash cache key: `fred:macro:crash-probability`
+- Series cache key: `economic:economic:<series>:<from>:<to>:<limit>`
+- Indicator cache key: `economic:macro:indicators`
+- Signals cache key: `economic:macro:signals`
+- Regime cache key: `economic:macro:regime`
+- HMM cache key: `economic:macro:hmm-regime`
+- Crash cache key: `economic:macro:crash-probability`
 
 TTL:
-- controlled by `FREDEngineConfig.CacheTTL` (default 6h)
+- controlled by `EconomicEngineConfig.CacheTTL` (default 6h)
 
 ## 6. Request Safety Controls
 - Request timeout: `RequestTimeout` (default 20s)
@@ -257,14 +261,14 @@ TTL:
 
 ## 7. Error Modes
 Common failure outcomes:
-- missing API key (`FRED_API_KEY is not set`)
+- missing API key (`ECONOMIC_API_KEY is not set`)
 - ClickHouse precompute tables empty for strict endpoints:
 - `macro_signals_daily is empty; run ClickHouse setup and ingest macro_data`
 - `macro_features_daily is empty; run ClickHouse setup and ingest macro_data`
 
 ## 8. Example Requests
 ```http
-GET /v1/fred/economic?series=GDP&from=2020-01-01&limit=200
+GET /v1/economic?series=GDP&from=2020-01-01&limit=200
 GET /v1/macro/indicators
 GET /v1/macro/signals
 GET /v1/macro/regime
@@ -273,18 +277,24 @@ GET /v1/macro/crash-probability
 ```
 
 ## 9. Environment Variables
-- `FRED_API_KEY`
-- `FRED_BASE_URL`
-- `FRED_REDIS_ADDR`
-- `FRED_REDIS_TTL_SECONDS`
-- `FRED_POSTGRES_DSN`
-- `FRED_CLICKHOUSE_ENDPOINT`
-- `FRED_CLICKHOUSE_DATABASE`
-- `FRED_CLICKHOUSE_REST_TABLE`
-- `FRED_TIMEOUT_SECONDS`
-- `FRED_CACHE_TTL_SECONDS`
+- Primary (current):
+- `ECONOMIC_API_KEY`
+- `ECONOMIC_BASE_URL`
+- `ECONOMIC_REDIS_ADDR`
+- `ECONOMIC_REDIS_TTL_SECONDS`
+- `ECONOMIC_POSTGRES_DSN`
+- `ECONOMIC_CLICKHOUSE_ENDPOINT`
+- `ECONOMIC_CLICKHOUSE_DATABASE`
+- `ECONOMIC_CLICKHOUSE_REST_TABLE`
+- `ECONOMIC_TIMEOUT_SECONDS`
+- `ECONOMIC_CACHE_TTL_SECONDS`
+- Shared infrastructure fallback (supported):
+- `FINNHUB_REDIS_ADDR`
+- `FINNHUB_POSTGRES_DSN`
+- `FINNHUB_CLICKHOUSE_ENDPOINT`, `FINNHUB_CLICKHOUSE_DATABASE`, `FINNHUB_CLICKHOUSE_REST_TABLE`
 
 ## 10. Next Recommended Enhancements
 - add feature freshness metadata (`featureAgeDays`) in macro responses
 - add historical regime timeline endpoint
 - add confidence calibration using rolling out-of-sample windows
+

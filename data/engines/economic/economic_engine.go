@@ -1,4 +1,4 @@
-package fredengine
+package economicengine
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-type FREDEngineConfig struct {
+type EconomicEngineConfig struct {
 	BaseURL             string
 	APIKey              string
 	RedisAddr           string
@@ -34,8 +34,8 @@ type FREDEngineConfig struct {
 	RequestInterval     time.Duration
 }
 
-type FREDEngine struct {
-	cfg         FREDEngineConfig
+type EconomicEngine struct {
+	cfg         EconomicEngineConfig
 	client      *http.Client
 	redisClient *redis.Client
 	rateTicker  *time.Ticker
@@ -45,10 +45,10 @@ type FREDEngine struct {
 	initErr     error
 }
 
-const fredCurrency = "USD"
-const fredExchange = "NASDAQ"
+const economicCurrency = "USD"
+const economicExchange = "NASDAQ"
 
-type fredObservationResponse struct {
+type economicObservationResponse struct {
 	RealtimeStart string `json:"realtime_start"`
 	RealtimeEnd   string `json:"realtime_end"`
 	ObservationStart string `json:"observation_start"`
@@ -69,7 +69,7 @@ type fredObservationResponse struct {
 	} `json:"observations"`
 }
 
-func NewFREDEngineWithConfig(cfg FREDEngineConfig) *FREDEngine {
+func NewEconomicEngineWithConfig(cfg EconomicEngineConfig) *EconomicEngine {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://api.stlouisfed.org/fred"
 	}
@@ -110,23 +110,23 @@ func NewFREDEngineWithConfig(cfg FREDEngineConfig) *FREDEngine {
 	chStore := storage.NewClickHouseRecordStore(cfg.ClickHouseEndpoint, cfg.ClickHouseDatabase, cfg.ClickHouseRestTable)
 	if pgErr == nil {
 		if err := pgStore.Setup(context.Background()); err != nil {
-			initErr = fmt.Errorf("fred postgres setup failed: %w", err)
+			initErr = fmt.Errorf("economic postgres setup failed: %w", err)
 		} else {
 			if err := chStore.Setup(context.Background()); err != nil {
-				initErr = fmt.Errorf("fred clickhouse setup failed: %w", err)
+				initErr = fmt.Errorf("economic clickhouse setup failed: %w", err)
 			} else {
 				composed = storage.NewCompositeStore(redisStore, pgStore, chStore)
 			}
 		}
 	} else {
-		initErr = fmt.Errorf("fred postgres init failed: %w", pgErr)
+		initErr = fmt.Errorf("economic postgres init failed: %w", pgErr)
 	}
 	if initErr == nil && composed == nil {
 		composed = storage.NewCompositeStore(redisStore, pgStore)
 	}
 
 	rateTicker := time.NewTicker(cfg.RequestInterval)
-	return &FREDEngine{
+	return &EconomicEngine{
 		cfg:         cfg,
 		client:      &http.Client{Timeout: cfg.RequestTimeout},
 		redisClient: redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}),
@@ -138,7 +138,7 @@ func NewFREDEngineWithConfig(cfg FREDEngineConfig) *FREDEngine {
 	}
 }
 
-func (f *FREDEngine) Close() error {
+func (f *EconomicEngine) Close() error {
 	if f.rateTicker != nil {
 		f.rateTicker.Stop()
 	}
@@ -151,11 +151,11 @@ func (f *FREDEngine) Close() error {
 	return nil
 }
 
-func (f *FREDEngine) FetchEconomic(ctx context.Context, series, from, to string, limit int) (map[string]any, error) {
+func (f *EconomicEngine) FetchEconomic(ctx context.Context, series, from, to string, limit int) (map[string]any, error) {
 	if strings.TrimSpace(f.cfg.APIKey) == "" {
-		return nil, errors.New("FRED_API_KEY is not set")
+		return nil, errors.New("ECONOMIC_API_KEY is not set")
 	}
-	resolved := normalizeFREDSeries(series)
+	resolved := normalizeEconomicSeries(series)
 	if resolved == "" {
 		return nil, errors.New("series is required")
 	}
@@ -203,7 +203,7 @@ func (f *FREDEngine) FetchEconomic(ctx context.Context, series, from, to string,
 	})
 
 	payload := map[string]any{
-		"source":      "fred",
+		"source":      "economic",
 		"series":      resolved,
 		"from":        from,
 		"to":          to,
@@ -213,7 +213,7 @@ func (f *FREDEngine) FetchEconomic(ctx context.Context, series, from, to string,
 		"realtimeFrom": raw.RealtimeStart,
 		"realtimeTo":   raw.RealtimeEnd,
 	}
-	if err := f.persist(ctx, "macro", "/fred/economic", resolved, payload); err != nil {
+	if err := f.persist(ctx, "macro", "/economic", resolved, payload); err != nil {
 		return nil, err
 	}
 	_ = f.insertMacroRows(ctx, resolved, raw.Units, data)
@@ -221,8 +221,8 @@ func (f *FREDEngine) FetchEconomic(ctx context.Context, series, from, to string,
 	return payload, nil
 }
 
-func (f *FREDEngine) FetchMacroIndicators(ctx context.Context) (map[string]any, error) {
-	const cacheKey = "fred:macro:indicators"
+func (f *EconomicEngine) FetchMacroIndicators(ctx context.Context) (map[string]any, error) {
+	const cacheKey = "economic:macro:indicators"
 	if cached := f.getCachedPayload(ctx, cacheKey); cached != nil {
 		cached["servedFrom"] = "redis"
 		return cached, nil
@@ -257,7 +257,7 @@ func (f *FREDEngine) FetchMacroIndicators(ctx context.Context) (map[string]any, 
 	}
 	asOf := latestDateValue(asOfByKey)
 	payload := map[string]any{
-		"source": "fred",
+		"source": "economic",
 		"asOf":   asOf,
 		"indicators": map[string]any{
 			"gdp":          floatValueOrNil(values, "gdp"),
@@ -276,8 +276,8 @@ func (f *FREDEngine) FetchMacroIndicators(ctx context.Context) (map[string]any, 
 	return payload, nil
 }
 
-func (f *FREDEngine) FetchMacroSignals(ctx context.Context) (map[string]any, error) {
-	const cacheKey = "fred:macro:signals"
+func (f *EconomicEngine) FetchMacroSignals(ctx context.Context) (map[string]any, error) {
+	const cacheKey = "economic:macro:signals"
 	if cached := f.getCachedPayload(ctx, cacheKey); cached != nil {
 		cached["servedFrom"] = "redis"
 		return cached, nil
@@ -290,8 +290,8 @@ func (f *FREDEngine) FetchMacroSignals(ctx context.Context) (map[string]any, err
 	return nil, errors.New("macro_signals_daily is empty; run ClickHouse setup and ingest macro_data")
 }
 
-func (f *FREDEngine) FetchMacroRegime(ctx context.Context) (map[string]any, error) {
-	const cacheKey = "fred:macro:regime"
+func (f *EconomicEngine) FetchMacroRegime(ctx context.Context) (map[string]any, error) {
+	const cacheKey = "economic:macro:regime"
 	if cached := f.getCachedPayload(ctx, cacheKey); cached != nil {
 		cached["servedFrom"] = "redis"
 		return cached, nil
@@ -366,7 +366,7 @@ func (f *FREDEngine) FetchMacroRegime(ctx context.Context) (map[string]any, erro
 	}
 
 	payload := map[string]any{
-		"source":     "fred",
+		"source":     "economic",
 		"asOf":       firstNonEmpty(asString(signals["asOf"]), asString(indicators["asOf"])),
 		"growth":     growth,
 		"inflation":  inflation,
@@ -387,8 +387,8 @@ func (f *FREDEngine) FetchMacroRegime(ctx context.Context) (map[string]any, erro
 	return payload, nil
 }
 
-func (f *FREDEngine) FetchMacroHMMRegime(ctx context.Context) (map[string]any, error) {
-	const cacheKey = "fred:macro:hmm-regime"
+func (f *EconomicEngine) FetchMacroHMMRegime(ctx context.Context) (map[string]any, error) {
+	const cacheKey = "economic:macro:hmm-regime"
 	if cached := f.getCachedPayload(ctx, cacheKey); cached != nil {
 		cached["servedFrom"] = "redis"
 		return cached, nil
@@ -417,7 +417,7 @@ func (f *FREDEngine) FetchMacroHMMRegime(ctx context.Context) (map[string]any, e
 	regime := maxProbabilityKey(probabilities)
 
 	payload := map[string]any{
-		"source": "fred",
+		"source": "economic",
 		"asOf":   features.AsOf,
 		"regime": regime,
 		"probabilities": probabilities,
@@ -436,8 +436,8 @@ func (f *FREDEngine) FetchMacroHMMRegime(ctx context.Context) (map[string]any, e
 	return payload, nil
 }
 
-func (f *FREDEngine) FetchMacroCrashProbability(ctx context.Context) (map[string]any, error) {
-	const cacheKey = "fred:macro:crash-probability"
+func (f *EconomicEngine) FetchMacroCrashProbability(ctx context.Context) (map[string]any, error) {
+	const cacheKey = "economic:macro:crash-probability"
 	if cached := f.getCachedPayload(ctx, cacheKey); cached != nil {
 		cached["servedFrom"] = "redis"
 		return cached, nil
@@ -462,7 +462,7 @@ func (f *FREDEngine) FetchMacroCrashProbability(ctx context.Context) (map[string
 	crashProbability := sigmoid(score)
 
 	payload := map[string]any{
-		"source": "fred",
+		"source": "economic",
 		"asOf":   features.AsOf,
 		"asset":  "SPX",
 		"crashProbability": crashProbability,
@@ -481,14 +481,14 @@ func (f *FREDEngine) FetchMacroCrashProbability(ctx context.Context) (map[string
 	return payload, nil
 }
 
-func (f *FREDEngine) fetchObservations(ctx context.Context, series, from, to string, limit int) (fredObservationResponse, error) {
+func (f *EconomicEngine) fetchObservations(ctx context.Context, series, from, to string, limit int) (economicObservationResponse, error) {
 	if err := waitForRateLimit(ctx, f.rateLimiter); err != nil {
-		return fredObservationResponse{}, err
+		return economicObservationResponse{}, err
 	}
 	base := strings.TrimRight(f.cfg.BaseURL, "/")
 	u, err := url.Parse(base + "/series/observations")
 	if err != nil {
-		return fredObservationResponse{}, err
+		return economicObservationResponse{}, err
 	}
 	q := u.Query()
 	q.Set("series_id", series)
@@ -504,14 +504,14 @@ func (f *FREDEngine) fetchObservations(ctx context.Context, series, from, to str
 	}
 	u.RawQuery = q.Encode()
 
-	out := fredObservationResponse{}
-	if err := f.doFREDGetJSON(ctx, u.String(), &out); err != nil {
-		return fredObservationResponse{}, err
+	out := economicObservationResponse{}
+	if err := f.doEconomicGetJSON(ctx, u.String(), &out); err != nil {
+		return economicObservationResponse{}, err
 	}
 	return out, nil
 }
 
-func (f *FREDEngine) fetchLatestObservation(ctx context.Context, series string) (string, float64, bool, error) {
+func (f *EconomicEngine) fetchLatestObservation(ctx context.Context, series string) (string, float64, bool, error) {
 	if err := waitForRateLimit(ctx, f.rateLimiter); err != nil {
 		return "", 0, false, err
 	}
@@ -528,8 +528,8 @@ func (f *FREDEngine) fetchLatestObservation(ctx context.Context, series string) 
 	q.Set("limit", "1")
 	u.RawQuery = q.Encode()
 
-	out := fredObservationResponse{}
-	if err := f.doFREDGetJSON(ctx, u.String(), &out); err != nil {
+	out := economicObservationResponse{}
+	if err := f.doEconomicGetJSON(ctx, u.String(), &out); err != nil {
 		return "", 0, false, err
 	}
 	if len(out.Observations) == 0 {
@@ -546,12 +546,12 @@ func (f *FREDEngine) fetchLatestObservation(ctx context.Context, series string) 
 	return out.Observations[0].Date, v, true, nil
 }
 
-func (f *FREDEngine) persist(ctx context.Context, category, endpoint, symbol string, payload any) error {
+func (f *EconomicEngine) persist(ctx context.Context, category, endpoint, symbol string, payload any) error {
 	if f.initErr != nil {
 		return f.initErr
 	}
 	if f.store == nil {
-		return errors.New("fred store is not initialized")
+		return errors.New("economic store is not initialized")
 	}
 	payloadWithCurrency := payload
 	if m, ok := payload.(map[string]any); ok {
@@ -559,8 +559,8 @@ func (f *FREDEngine) persist(ctx context.Context, category, endpoint, symbol str
 		for k, v := range m {
 			copied[k] = v
 		}
-		copied["exchange"] = fredExchange
-		copied["currency"] = fredCurrency
+		copied["exchange"] = economicExchange
+		copied["currency"] = economicCurrency
 		payloadWithCurrency = copied
 	}
 	raw, err := json.Marshal(payloadWithCurrency)
@@ -568,7 +568,7 @@ func (f *FREDEngine) persist(ctx context.Context, category, endpoint, symbol str
 		return err
 	}
 	return f.store.Save(ctx, storage.MarketDataRecord{
-		Provider: "fred",
+		Provider: "economic",
 		Category: category,
 		Endpoint: endpoint,
 		Symbol:   symbol,
@@ -577,7 +577,7 @@ func (f *FREDEngine) persist(ctx context.Context, category, endpoint, symbol str
 	})
 }
 
-func (f *FREDEngine) insertMacroRows(ctx context.Context, series, units string, rows []map[string]any) error {
+func (f *EconomicEngine) insertMacroRows(ctx context.Context, series, units string, rows []map[string]any) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -594,7 +594,7 @@ func (f *FREDEngine) insertMacroRows(ctx context.Context, series, units string, 
 			"series":     series,
 			"value":      row["value"],
 			"units":      strings.TrimSpace(units),
-			"source":     "fred",
+			"source":     "economic",
 			"ingested_at": now,
 		}
 		raw, err := json.Marshal(out)
@@ -615,7 +615,7 @@ func (f *FREDEngine) insertMacroRows(ctx context.Context, series, units string, 
 	return f.mirrorMacroRowsToPostgres(ctx, pgRows)
 }
 
-func (f *FREDEngine) mirrorMacroRowsToPostgres(ctx context.Context, rows []map[string]any) error {
+func (f *EconomicEngine) mirrorMacroRowsToPostgres(ctx context.Context, rows []map[string]any) error {
 	if f.pgStore == nil || len(rows) == 0 {
 		return nil
 	}
@@ -636,7 +636,7 @@ func (f *FREDEngine) mirrorMacroRowsToPostgres(ctx context.Context, rows []map[s
 	return nil
 }
 
-func (f *FREDEngine) clickhouseExec(ctx context.Context, query string, body []byte) error {
+func (f *EconomicEngine) clickhouseExec(ctx context.Context, query string, body []byte) error {
 	endpoint := strings.TrimRight(f.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
 		return errors.New("clickhouse endpoint is not configured")
@@ -676,7 +676,7 @@ func (f *FREDEngine) clickhouseExec(ctx context.Context, query string, body []by
 	return nil
 }
 
-func normalizeFREDSeries(raw string) string {
+func normalizeEconomicSeries(raw string) string {
 	s := strings.TrimSpace(strings.ToUpper(raw))
 	if s == "" {
 		return ""
@@ -717,11 +717,11 @@ func normalizeYYYYMMDD(raw string) string {
 	return raw
 }
 
-func (f *FREDEngine) economicCacheKey(series, from, to string, limit int) string {
-	return fmt.Sprintf("fred:economic:%s:%s:%s:%d", series, from, to, limit)
+func (f *EconomicEngine) economicCacheKey(series, from, to string, limit int) string {
+	return fmt.Sprintf("economic:economic:%s:%s:%s:%d", series, from, to, limit)
 }
 
-func (f *FREDEngine) getCachedPayload(ctx context.Context, key string) map[string]any {
+func (f *EconomicEngine) getCachedPayload(ctx context.Context, key string) map[string]any {
 	if f.redisClient == nil || strings.TrimSpace(key) == "" {
 		return nil
 	}
@@ -736,7 +736,7 @@ func (f *FREDEngine) getCachedPayload(ctx context.Context, key string) map[strin
 	return nil
 }
 
-func (f *FREDEngine) setCachedPayload(ctx context.Context, key string, payload map[string]any) {
+func (f *EconomicEngine) setCachedPayload(ctx context.Context, key string, payload map[string]any) {
 	if f.redisClient == nil || strings.TrimSpace(key) == "" || payload == nil {
 		return
 	}
@@ -775,7 +775,7 @@ func gzipCompress(data []byte) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-func (f *FREDEngine) fetchEconomicFromClickHouse(ctx context.Context, series, from, to string, limit int) map[string]any {
+func (f *EconomicEngine) fetchEconomicFromClickHouse(ctx context.Context, series, from, to string, limit int) map[string]any {
 	if strings.TrimSpace(f.cfg.ClickHouseEndpoint) == "" {
 		return nil
 	}
@@ -815,7 +815,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase, strings.Join(conditions, " AND ")
 		})
 	}
 	return map[string]any{
-		"source":      "fred",
+		"source":      "economic",
 		"series":      series,
 		"from":        from,
 		"to":          to,
@@ -827,7 +827,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase, strings.Join(conditions, " AND ")
 	}
 }
 
-func (f *FREDEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string) ([]map[string]any, error) {
+func (f *EconomicEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(f.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
 		return nil, errors.New("clickhouse endpoint is not configured")
@@ -866,7 +866,7 @@ func (f *FREDEngine) clickhouseQueryJSONEachRow(ctx context.Context, query strin
 	return rows, nil
 }
 
-func (f *FREDEngine) fetchLatestSeriesValue(ctx context.Context, series string) (float64, string, bool, error) {
+func (f *EconomicEngine) fetchLatestSeriesValue(ctx context.Context, series string) (float64, string, bool, error) {
 	query := fmt.Sprintf(`SELECT
 toString(date) AS date,
 value
@@ -942,7 +942,7 @@ func latestDateValue(dates map[string]string) string {
 	return latest
 }
 
-func (f *FREDEngine) fetchMacroSignalsFromClickHouse(ctx context.Context) map[string]any {
+func (f *EconomicEngine) fetchMacroSignalsFromClickHouse(ctx context.Context) map[string]any {
 	query := fmt.Sprintf(`SELECT
 toString(date) AS date,
 yield_spread,
@@ -967,7 +967,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
 	asOf := asString(row["date"])
 
 	return map[string]any{
-		"source": "fred",
+		"source": "economic",
 		"asOf":   asOf,
 		"signals": map[string]any{
 			"yieldSpread": map[string]any{
@@ -1001,7 +1001,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
 	}
 }
 
-func (f *FREDEngine) fetchMacroFeaturesFromClickHouse(ctx context.Context) (hmmFeatures, bool) {
+func (f *EconomicEngine) fetchMacroFeaturesFromClickHouse(ctx context.Context) (hmmFeatures, bool) {
 	query := fmt.Sprintf(`SELECT
 toString(date) AS date,
 gdp_growth,
@@ -1033,7 +1033,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
 	}, true
 }
 
-func (f *FREDEngine) fetchSeriesValueAtOrBefore(ctx context.Context, series string, target time.Time) (float64, string, bool, error) {
+func (f *EconomicEngine) fetchSeriesValueAtOrBefore(ctx context.Context, series string, target time.Time) (float64, string, bool, error) {
 	query := fmt.Sprintf(`SELECT
 toString(date) AS date,
 value
@@ -1084,7 +1084,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
 	return bestValue, bestDate, true, nil
 }
 
-func (f *FREDEngine) doFREDGetJSON(ctx context.Context, requestURL string, out any) error {
+func (f *EconomicEngine) doEconomicGetJSON(ctx context.Context, requestURL string, out any) error {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
@@ -1101,11 +1101,11 @@ func (f *FREDEngine) doFREDGetJSON(ctx context.Context, requestURL string, out a
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 				msg, _ := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
-				lastErr = fmt.Errorf("fred transient failure status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
+				lastErr = fmt.Errorf("economic transient failure status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 			} else if resp.StatusCode >= 400 {
 				msg, _ := io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
-				return fmt.Errorf("fred request failed status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
+				return fmt.Errorf("economic request failed status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 			} else {
 				decodeErr := json.NewDecoder(resp.Body).Decode(out)
 				_ = resp.Body.Close()
@@ -1124,7 +1124,7 @@ func (f *FREDEngine) doFREDGetJSON(ctx context.Context, requestURL string, out a
 	if lastErr != nil {
 		return lastErr
 	}
-	return errors.New("fred request failed with unknown error")
+	return errors.New("economic request failed with unknown error")
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -1223,7 +1223,7 @@ type hmmFeatures struct {
 	YieldSpread  float64
 }
 
-func (f *FREDEngine) getLatestHMMFeatures(ctx context.Context) (hmmFeatures, error) {
+func (f *EconomicEngine) getLatestHMMFeatures(ctx context.Context) (hmmFeatures, error) {
 	features, ok := f.fetchMacroFeaturesFromClickHouse(ctx)
 	if !ok {
 		return hmmFeatures{}, errors.New("macro_features_daily is empty; run ClickHouse setup and ingest macro_data")
@@ -1285,3 +1285,4 @@ func asBoolFromAny(v any) bool {
 		return false
 	}
 }
+

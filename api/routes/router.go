@@ -75,8 +75,8 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/nasdaq/stock-earnings", NasdaqStockEarningsHandler)
 	mux.HandleFunc("/v1/nasdaq/earnings-estimate", NasdaqEarningsEstimateHandler)
 
-	// FRED macro-economic data endpoint.
-	mux.HandleFunc("/v1/fred/economic", FREDEconomicHandler)
+	// Economic macro data endpoint.
+	mux.HandleFunc("/v1/economic", EconomicHandler)
 	mux.HandleFunc("/v1/macro/indicators", MacroIndicatorsHandler)
 	mux.HandleFunc("/v1/macro/signals", MacroSignalsHandler)
 	mux.HandleFunc("/v1/macro/regime", MacroRegimeHandler)

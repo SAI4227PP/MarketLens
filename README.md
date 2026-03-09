@@ -105,7 +105,7 @@ Recommended entry points:
 - [Correlation Engine Guide](doc/Engines/correlation-engine-professional-guide.md)
 - [Feature Store Guide](doc/Engines/feature-store-engine-professional-guide.md)
 - [Factor Library Guide](doc/Engines/factor-library-engine-professional-guide.md)
-- [FRED Engine Guide](doc/Engines/fred-engine-professional-guide.md)
+- [Economic Engine Guide](doc/Engines/economic-engine-professional-guide.md)
 - [Nasdaq Engine Guide](doc/Engines/nasdaq-engine-professional-guide.md)
 - [Meta Strategy Engine Guide](doc/Engines/meta-strategy-engine-professional-guide.md)
 - [Portfolio Guide](doc/Engines/portfolio-optimizer-engine-professional-guide.md)

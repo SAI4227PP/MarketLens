@@ -268,8 +268,8 @@ This section tracks production-relevant components currently implemented in this
   - `GET /v1/research/meta-strategy/select`
   - `GET /v1/research/meta-strategy/optimize`
   - `GET /v1/research/strategy-health`
-- Macro (FRED):
-  - `GET /v1/fred/economic`
+- Macro (Economic):
+  - `GET /v1/economic`
   - `GET /v1/macro/indicators`
   - `GET /v1/macro/signals`
   - `GET /v1/macro/regime`
@@ -363,7 +363,7 @@ Runtime execution note:
 - Correlation: `doc/Engines/correlation-engine-professional-guide.md`
 - Factor Library: `doc/Engines/factor-library-engine-professional-guide.md`
 - Feature Store: `doc/Engines/feature-store-engine-professional-guide.md`
-- FRED: `doc/Engines/fred-engine-professional-guide.md`
+- Economic: `doc/Engines/economic-engine-professional-guide.md`
 - Nasdaq: `doc/Engines/nasdaq-engine-professional-guide.md`
 - Meta Strategy: `doc/Engines/meta-strategy-engine-professional-guide.md`
 - Portfolio: `doc/Engines/portfolio-optimizer-engine-professional-guide.md`

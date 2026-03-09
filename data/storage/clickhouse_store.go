@@ -1732,7 +1732,7 @@ func defaultExchangeFromSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+	case "finnhub", "alpaca", "nasdaq", "sec", "economic":
 		return "NASDAQ"
 	default:
 		return ""
@@ -1743,7 +1743,7 @@ func defaultCurrencyFromSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "INR"
-	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+	case "finnhub", "alpaca", "nasdaq", "sec", "economic":
 		return "USD"
 	default:
 		return ""

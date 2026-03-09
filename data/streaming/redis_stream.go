@@ -82,7 +82,7 @@ func defaultExchangeForSource(evt connectors.MarketEvent) string {
 	switch strings.ToLower(strings.TrimSpace(evt.Source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+	case "finnhub", "alpaca", "nasdaq", "sec", "economic":
 		return "NASDAQ"
 	default:
 		return ""

@@ -120,7 +120,7 @@ Status:
 
 ### 4.1 Runtime component flow
 ```text
-Connectors (Finnhub / NSE / SEC / FRED)
+Connectors (Finnhub / NSE / SEC / Economic)
                 |
                 v
 ClickHouseRecordStore
@@ -179,7 +179,7 @@ ClickHouse Query Serving
 ## 5. Reference Dataflow (Target)
 
 ```text
-Data Sources (NSE, Finnhub, SEC, FRED, etc.)
+Data Sources (NSE, Finnhub, SEC, Economic, etc.)
                 |
                 v
 L0 Raw Data (rest_data)
@@ -426,7 +426,7 @@ Risk tasks:
 ```text
                  DATA SOURCES
  ------------------------------------------------
-  NSE | Finnhub | SEC | FRED | (optional) Crypto
+  NSE | Finnhub | SEC | Economic | (optional) Crypto
  ------------------------------------------------
                     |
                     v
@@ -630,3 +630,4 @@ Required controls:
 ### 12.9 Outcome
 
 With this layer, MarketLens moves from "manual strategy authoring + evaluation" to "automated strategy discovery + evaluation + registry-driven promotion", which is the core capability of a modern quant research platform.
+
