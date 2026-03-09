@@ -58,7 +58,13 @@ func PortfolioRiskHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
-	if symbols == "" {
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	useFeature := strings.EqualFold(source, "feature")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
+	featureN := intQueryOrDefault(r, "feature_n", 20)
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
+	if !useFeature && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
@@ -77,7 +83,13 @@ func PortfolioRiskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	withRiskEngine(w, r, func(ctx context.Context, e *riskengine.RiskEngine) (any, error) {
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
 		return e.Risk(ctx, symbols, weights, benchmark, period, confidence)
 	})
 }
-

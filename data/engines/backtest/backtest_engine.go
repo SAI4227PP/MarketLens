@@ -21,6 +21,7 @@ type BacktestEngineConfig struct {
 
 type BacktestRequest struct {
 	Source    string
+	FeatureName string
 	Factor    string
 	Model     string
 	Strategy  string
@@ -64,6 +65,7 @@ func NewBacktestEngineWithConfig(cfg BacktestEngineConfig) *BacktestEngine {
 
 func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[string]any, error) {
 	useAlphaSignals := strings.EqualFold(strings.TrimSpace(req.Source), "alpha")
+	useFeatureStore := strings.EqualFold(strings.TrimSpace(req.Source), "feature")
 	factorExpr := ""
 	factorLabel := ""
 	factorMode := ""
@@ -73,6 +75,11 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 	var err error
 	if useAlphaSignals {
 		factorLabel, factorMode, err = resolveAlphaSignalConfig(req.Strategy, req.Horizon)
+		if err != nil {
+			return nil, err
+		}
+	} else if useFeatureStore {
+		factorLabel, factorMode, err = resolveFeatureStoreConfig(req.FeatureName)
 		if err != nil {
 			return nil, err
 		}
@@ -101,6 +108,11 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 	weighting := ""
 	if useAlphaSignals {
 		weighting, err = resolveAlphaSignalWeighting(req.Weighting)
+		if err != nil {
+			return nil, err
+		}
+	} else if useFeatureStore {
+		weightExpr, weighting, err = resolveWeighting(req.Weighting)
 		if err != nil {
 			return nil, err
 		}
@@ -137,10 +149,15 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 		if err != nil {
 			return nil, err
 		}
+	} else if useFeatureStore {
+		rows, err = b.queryFeatureRows(ctx, factorLabel, exchange, currency, rebalanceExpr, top, weightExpr, neutralCfg, forwardPeriods, fromDate, toDate)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		rows, err = b.queryPrecomputedRows(ctx, factorLabel, factorMode, req.Normalize, req.Neutralize, weighting, forwardPeriods, params)
 	}
-	if !useAlphaSignals && (err != nil || len(rows) == 0) {
+	if !useAlphaSignals && !useFeatureStore && (err != nil || len(rows) == 0) {
 		scoreExpr := "raw_factor"
 		if req.Normalize {
 			// Normalization is evaluated in the `scored` CTE, where `rebal_date` is
@@ -302,6 +319,9 @@ FORMAT JSONEachRow`, factorExpr, forwardPeriods, b.cfg.ClickHouseDatabase, rebal
 			if useAlphaSignals {
 				return "alpha_signals"
 			}
+			if useFeatureStore {
+				return "feature_store"
+			}
 			return "factor_snapshot"
 		}(),
 		"factor":      factorLabel,
@@ -340,6 +360,7 @@ FORMAT JSONEachRow`, factorExpr, forwardPeriods, b.cfg.ClickHouseDatabase, rebal
 
 func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map[string]any, error) {
 	useAlphaSignals := strings.EqualFold(strings.TrimSpace(req.Source), "alpha")
+	useFeatureStore := strings.EqualFold(strings.TrimSpace(req.Source), "feature")
 	factorExpr := ""
 	factorLabel := ""
 	factorMode := ""
@@ -349,6 +370,11 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 	var err error
 	if useAlphaSignals {
 		factorLabel, factorMode, err = resolveAlphaSignalConfig(req.Strategy, req.Horizon)
+		if err != nil {
+			return nil, err
+		}
+	} else if useFeatureStore {
+		factorLabel, factorMode, err = resolveFeatureStoreConfig(req.FeatureName)
 		if err != nil {
 			return nil, err
 		}
@@ -369,6 +395,11 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 	weighting := ""
 	if useAlphaSignals {
 		weighting, err = resolveAlphaSignalWeighting(req.Weighting)
+		if err != nil {
+			return nil, err
+		}
+	} else if useFeatureStore {
+		weightExpr, weighting, err = resolveWeighting(req.Weighting)
 		if err != nil {
 			return nil, err
 		}
@@ -407,6 +438,11 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 		var rows []map[string]any
 		if useAlphaSignals {
 			rows, err = b.queryAlphaSignalRows(ctx, factorLabel, factorMode, exchange, currency, "date", fp, top, weighting, fromDate, toDate)
+			if err != nil {
+				return nil, err
+			}
+		} else if useFeatureStore {
+			rows, err = b.queryFeatureRows(ctx, factorLabel, exchange, currency, "date", top, weightExpr, neutralCfg, fp, fromDate, toDate)
 			if err != nil {
 				return nil, err
 			}
@@ -493,6 +529,9 @@ FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, neutra
 		"sourceMode":  func() string {
 			if useAlphaSignals {
 				return "alpha_signals"
+			}
+			if useFeatureStore {
+				return "feature_store"
 			}
 			return "factor_snapshot"
 		}(),
@@ -668,6 +707,75 @@ FORMAT JSONEachRow`, b.cfg.ClickHouseDatabase, forwardPeriods, b.cfg.ClickHouseD
 	return b.clickhouseQueryJSONEachRow(ctx, query, params, 512)
 }
 
+func (b *BacktestEngine) queryFeatureRows(
+	ctx context.Context,
+	featureName, exchange, currency, rebalanceExpr string,
+	top int,
+	weightExpr string,
+	neutralCfg neutralizationConfig,
+	forwardPeriods int,
+	fromDate, toDate string,
+) ([]map[string]any, error) {
+	query := fmt.Sprintf(`WITH base AS (
+	SELECT
+		f.date AS date,
+		f.symbol AS symbol,
+		f.feature_value AS factor_value,
+		ifNull(s.sector, 'unknown') AS neutral_sector,
+		ifNull(s.industry, 'unknown') AS neutral_industry,
+		ntile(10) OVER (PARTITION BY f.date ORDER BY ifNull(s.market_cap, 0) ASC) AS neutral_mcap_bucket,
+		ifNull(s.market_cap, 0) AS market_cap,
+		(leadInFrame(p.close_price, %d) OVER (PARTITION BY f.symbol ORDER BY p.d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) / nullIf(p.close_price, 0)) - 1 AS next_return
+	FROM %s.feature_store AS f
+	ANY INNER JOIN %s.daily_prices AS p
+	ON p.symbol = f.symbol
+	AND p.d = f.date
+	AND p.exchange = f.exchange
+	AND p.currency = f.currency
+	ANY LEFT JOIN %s.factor_snapshot AS s
+	ON s.symbol = f.symbol
+	AND s.date = f.date
+	AND s.exchange = f.exchange
+	AND s.currency = f.currency
+	WHERE f.feature_name = {feature_name:String}
+	AND f.date >= {from_date:Date}
+	AND f.date <= {to_date:Date}
+	AND ({exchange:String} = '' OR upper(f.exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(f.currency) = upper({currency:String}))
+), ranked AS (
+	SELECT
+		%s AS rebal_date,
+		symbol,
+		factor_value,
+		neutral_sector,
+		neutral_industry,
+		neutral_mcap_bucket,
+		market_cap,
+		next_return,
+		rank() OVER (PARTITION BY %s ORDER BY factor_value DESC) AS factor_rank
+	FROM base
+	WHERE factor_value IS NOT NULL
+	AND next_return IS NOT NULL
+)
+SELECT
+	toString(rebal_date) AS date,
+	%s AS portfolio_return
+FROM ranked
+WHERE factor_rank <= {top:UInt32}
+GROUP BY rebal_date
+ORDER BY rebal_date ASC
+FORMAT JSONEachRow`, forwardPeriods, b.cfg.ClickHouseDatabase, b.cfg.ClickHouseDatabase, b.cfg.ClickHouseDatabase, rebalanceExpr, neutralCfg.RankPartition, weightExpr)
+	params := map[string]string{
+		"feature_name": featureName,
+		"from_date":    fromDate,
+		"to_date":      toDate,
+		"exchange":     exchange,
+		"currency":     currency,
+		"top":          strconv.Itoa(top),
+	}
+	return b.clickhouseQueryJSONEachRow(ctx, query, params, 512)
+}
+
 func (b *BacktestEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(b.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
@@ -764,6 +872,27 @@ func resolveAlphaSignalConfig(rawStrategy, rawHorizon string) (strategy, horizon
 		return "", "", fmt.Errorf("invalid horizon for alpha source: %s", rawHorizon)
 	}
 	return strategy, horizon, nil
+}
+
+func resolveFeatureStoreConfig(rawFeatureName string) (featureName, mode string, err error) {
+	featureName = strings.ToLower(strings.TrimSpace(rawFeatureName))
+	if featureName == "" {
+		return "", "", errors.New("feature_name is required when source=feature")
+	}
+	if !isSafeFeatureName(featureName) {
+		return "", "", fmt.Errorf("invalid feature_name: %s", rawFeatureName)
+	}
+	return featureName, "feature_store", nil
+}
+
+func isSafeFeatureName(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			continue
+		}
+		return false
+	}
+	return s != ""
 }
 
 func resolveAlphaSignalWeighting(raw string) (string, error) {

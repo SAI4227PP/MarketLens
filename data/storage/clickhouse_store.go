@@ -530,6 +530,32 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(date)
 ORDER BY (factor_name, date, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.feature_definitions (
+feature_name String CODEC(ZSTD(3)),
+expression String CODEC(ZSTD(3)),
+frequency LowCardinality(String),
+category LowCardinality(String),
+source_table LowCardinality(String),
+enabled UInt8,
+lookback_window UInt16,
+created_at DateTime CODEC(Delta(4), ZSTD(3)),
+updated_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY (feature_name)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.feature_store (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+feature_name LowCardinality(String),
+feature_value Float64 CODEC(ZSTD(3)),
+ts DateTime CODEC(Delta(4), ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (symbol, feature_name, date, exchange, currency)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
 symbol String CODEC(ZSTD(3)),
 name String CODEC(ZSTD(3)),
@@ -952,6 +978,43 @@ FROM base`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_snapshot ADD COLUMN IF NOT EXISTS industry LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_snapshot ADD COLUMN IF NOT EXISTS country LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_timeseries ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS factor_name String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS source_table LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS formula String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS frequency LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS category LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS enabled UInt8", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS normalize UInt8", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS neutralize LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS lookback_window UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_definitions ADD COLUMN IF NOT EXISTS updated_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS exchange LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS currency LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS symbol String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS date Date", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS factor_name LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS factor_value Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS normalized_value Nullable(Float64)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS neutralized_value Nullable(Float64)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_library_values ADD COLUMN IF NOT EXISTS ingested_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS feature_name String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS expression String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS frequency LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS category LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS source_table LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS enabled UInt8", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS lookback_window UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_definitions ADD COLUMN IF NOT EXISTS updated_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS symbol String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS date Date", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS feature_name LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS feature_value Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS exchange LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS currency LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS ts DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.feature_store ADD COLUMN IF NOT EXISTS ingested_at DateTime", c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS time_classification LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS market_cap_value Nullable(Float64)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS confidence_score Nullable(Float64)", c.database),
@@ -970,6 +1033,9 @@ FROM base`, c.database, c.database, c.database),
 		if err := c.exec(ctx, q, nil); err != nil {
 			return err
 		}
+	}
+	if err := c.migrateFeatureStoreOrderKeyIfEnabled(ctx); err != nil {
+		return err
 	}
 	optional := []string{
 		fmt.Sprintf(`ALTER TABLE %s.fundamental_factors
@@ -1074,10 +1140,50 @@ ADD INDEX IF NOT EXISTS idx_signal signal TYPE set(8) GRANULARITY 4`, c.database
 ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
 ADD INDEX IF NOT EXISTS idx_enabled enabled TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
+ADD INDEX IF NOT EXISTS idx_factor_updated_at updated_at TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_library_values
 ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_library_values
 ADD INDEX IF NOT EXISTS idx_date date TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_definitions
+ADD INDEX IF NOT EXISTS idx_feature_name feature_name TYPE set(100) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_definitions
+ADD INDEX IF NOT EXISTS idx_feature_enabled enabled TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_definitions
+ADD INDEX IF NOT EXISTS idx_feature_updated_at updated_at TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_name feature_name TYPE set(100) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_date date TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_exchange exchange TYPE set(32) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_currency currency TYPE set(16) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_symbol symbol TYPE set(5000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_value feature_value TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD INDEX IF NOT EXISTS idx_feature_ts ts TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD PROJECTION IF NOT EXISTS feature_latest_projection
+(
+SELECT exchange, currency, symbol, date, feature_name, feature_value, ts
+ORDER BY (feature_name, exchange, currency, date, feature_value, symbol)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD PROJECTION IF NOT EXISTS feature_timeseries_projection
+(
+SELECT symbol, date, feature_name, feature_value, ts, exchange, currency
+ORDER BY (symbol, feature_name, exchange, currency, date, ts)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.feature_store
+ADD PROJECTION IF NOT EXISTS feature_symbol_history_projection
+(
+SELECT symbol, feature_name, date, feature_value, exchange, currency, ts
+ORDER BY (symbol, feature_name, date, exchange, currency, ts)
+)`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
 ADD PROJECTION IF NOT EXISTS backtest_projection
 (
@@ -1109,6 +1215,76 @@ ADD INDEX IF NOT EXISTS idx_marketcap market_cap TYPE minmax GRANULARITY 4`, c.d
 	}
 	_ = c.setupKafkaTickPipelineFromEnv(ctx)
 	return nil
+}
+
+func (c *ClickHouseRecordStore) migrateFeatureStoreOrderKeyIfEnabled(ctx context.Context) error {
+	if !envBoolOrDefault("FEATURE_STORE_MIGRATE_SYMBOL_FIRST", false) {
+		return nil
+	}
+	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
+		Endpoint:            c.endpoint,
+		RequestTimeout:      30 * time.Second,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	})
+	checkQ := `SELECT sorting_key
+FROM system.tables
+WHERE database = {database:String}
+AND name = 'feature_store'
+LIMIT 1
+FORMAT JSONEachRow`
+	rows, err := queryClient.QueryJSONEachRow(ctx, checkQ, map[string]string{
+		"database": c.database,
+	}, 1)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	sortingKey := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rows[0]["sorting_key"])))
+	symbolIdx := strings.Index(sortingKey, "symbol")
+	featureIdx := strings.Index(sortingKey, "feature_name")
+	dateIdx := strings.Index(sortingKey, "date")
+	if symbolIdx >= 0 && featureIdx > symbolIdx && dateIdx > featureIdx {
+		return nil
+	}
+
+	tmpTable := "feature_store_symbol_key_tmp"
+	backupTable := "feature_store_backup_" + time.Now().UTC().Format("20060102150405")
+
+	dropTmpQ := fmt.Sprintf("DROP TABLE IF EXISTS %s.%s", c.database, tmpTable)
+	if err := c.exec(ctx, dropTmpQ, nil); err != nil {
+		return err
+	}
+	createTmpQ := fmt.Sprintf(`CREATE TABLE %s.%s (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+feature_name LowCardinality(String),
+feature_value Float64 CODEC(ZSTD(3)),
+ts DateTime CODEC(Delta(4), ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (symbol, feature_name, date, exchange, currency)
+SETTINGS index_granularity = 8192`, c.database, tmpTable)
+	if err := c.exec(ctx, createTmpQ, nil); err != nil {
+		return err
+	}
+	backfillQ := fmt.Sprintf(`INSERT INTO %s.%s
+(exchange, currency, symbol, date, feature_name, feature_value, ts, ingested_at)
+SELECT exchange, currency, symbol, date, feature_name, feature_value, ts, ingested_at
+FROM %s.feature_store`, c.database, tmpTable, c.database)
+	if err := c.exec(ctx, backfillQ, nil); err != nil {
+		return err
+	}
+	swapQ := fmt.Sprintf(`RENAME TABLE
+%s.feature_store TO %s.%s,
+%s.%s TO %s.feature_store`, c.database, c.database, backupTable, c.database, tmpTable, c.database)
+	return c.exec(ctx, swapQ, nil)
 }
 
 func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecord) error {
@@ -1344,6 +1520,21 @@ func gzipCompressBytes(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return b.Bytes(), nil
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if raw == "" {
+		return fallback
+	}
+	switch raw {
+	case "1", "true", "yes", "y", "on":
+		return true
+	case "0", "false", "no", "n", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Context) error {

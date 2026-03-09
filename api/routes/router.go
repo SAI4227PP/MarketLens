@@ -91,6 +91,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Factor library endpoints.
 	mux.HandleFunc("/v1/factors/definitions", FactorDefinitionsHandler)
 	mux.HandleFunc("/v1/factors/compute", FactorComputeHandler)
+	mux.HandleFunc("/v1/factors/compute-all", FactorComputeAllHandler)
+	// Feature store endpoints.
+	mux.HandleFunc("/v1/features", FeatureStoreHandler)
 
 	// Asset symbol search endpoint.
 	mux.HandleFunc("/v1/search", SearchHandler)

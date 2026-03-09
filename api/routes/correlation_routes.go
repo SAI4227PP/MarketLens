@@ -59,16 +59,36 @@ func CorrelationHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
-	if symbols == "" {
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	useFeature := strings.EqualFold(source, "feature")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
+	featureN := intQueryOrDefault(r, "feature_n", 20)
+	if !useFeature && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
 	metric := strings.TrimSpace(r.URL.Query().Get("metric"))
-	if metric == "" {
+	if metric == "" && !useFeature {
 		metric = "price"
 	}
 	period := strings.TrimSpace(r.URL.Query().Get("period"))
 	withCorrelationEngine(w, r, func(ctx context.Context, e *correlationengine.CorrelationEngine) (any, error) {
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		if useFeature {
+			targetFeature := featureName
+			if targetFeature == "" {
+				targetFeature = metric
+			}
+			return e.CorrelationFeature(ctx, symbols, targetFeature, period)
+		}
 		return e.Correlation(ctx, symbols, metric, period)
 	})
 }
@@ -78,12 +98,18 @@ func CorrelationRollingHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
-	if symbols == "" {
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	useFeature := strings.EqualFold(source, "feature")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
+	featureN := intQueryOrDefault(r, "feature_n", 20)
+	if !useFeature && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
 	metric := strings.TrimSpace(r.URL.Query().Get("metric"))
-	if metric == "" {
+	if metric == "" && !useFeature {
 		metric = "price"
 	}
 	period := strings.TrimSpace(r.URL.Query().Get("period"))
@@ -112,6 +138,34 @@ func CorrelationRollingHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		withCorrelationEngine(w, r, func(ctx context.Context, e *correlationengine.CorrelationEngine) (any, error) {
+			if useFeature && symbols == "" {
+				resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+				if err != nil {
+					return nil, err
+				}
+				symbols = resolved
+			}
+			if useFeature {
+				results := make([]map[string]any, 0, len(windows))
+				for _, w := range windows {
+					item, err := e.RollingCorrelationFeature(ctx, symbols, firstNonEmptyFeature(featureName, metric), period, w)
+					if err != nil {
+						return nil, err
+					}
+					results = append(results, map[string]any{
+						"window": w,
+						"result": item,
+					})
+				}
+				return map[string]any{
+					"source":      "clickhouse",
+					"sourceMode":  "feature_store",
+					"metric":      firstNonEmptyFeature(featureName, metric),
+					"symbols":     strings.Split(symbols, ","),
+					"windows":     windows,
+					"results":     results,
+				}, nil
+			}
 			return e.RollingCorrelationMulti(ctx, symbols, metric, period, windows)
 		})
 		return
@@ -126,6 +180,24 @@ func CorrelationRollingHandler(w http.ResponseWriter, r *http.Request) {
 		window = parsed
 	}
 	withCorrelationEngine(w, r, func(ctx context.Context, e *correlationengine.CorrelationEngine) (any, error) {
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		if useFeature {
+			return e.RollingCorrelationFeature(ctx, symbols, firstNonEmptyFeature(featureName, metric), period, window)
+		}
 		return e.RollingCorrelation(ctx, symbols, metric, period, window)
 	})
+}
+
+func firstNonEmptyFeature(featureName, metric string) string {
+	f := strings.TrimSpace(featureName)
+	if f != "" {
+		return f
+	}
+	return strings.TrimSpace(metric)
 }

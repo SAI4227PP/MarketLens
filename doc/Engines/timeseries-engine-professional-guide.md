@@ -4,15 +4,17 @@
 - `GET /v1/timeseries`
 
 ## Query Params
-- `metric` (required if `metrics` is not set)
+- `metric` (required if `metrics` is not set, except when `source=feature` with `feature_name`)
 - `metrics` (required if `metric` is not set; comma-separated list)
-- `symbol` or `symbols` (required unless `source=alpha`; comma-separated for multi-symbol)
-- `source` (optional): `manual` (default) or `alpha`
+- `symbol` or `symbols` (required unless `source=alpha|feature`; comma-separated for multi-symbol)
+- `source` (optional): `manual` (default), `alpha`, or `feature`
 - `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
 - `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
-- `exchange` (optional when `source=alpha`): exchange filter
-- `currency` (optional when `source=alpha`): currency filter
+- `feature_name` (optional when `source=feature`): lowercase snake_case feature id from `feature_store`
+- `exchange` (optional when `source=alpha|feature`): exchange filter for universe resolution
+- `currency` (optional when `source=alpha|feature`): currency filter for universe resolution
 - `alpha_n` (optional when `source=alpha`, default `20`, max `500`)
+- `feature_n` (optional when `source=feature`, default `alpha_n`)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `5y`)
 - `interval` (optional): `1m`, `5m`, `1h`, `1d`, `1w`, `1mo` (default `1d`)
 - `forward_fill` (optional): `true|false` (default `false`), supported for `1d|1w|1mo`
@@ -150,6 +152,17 @@ Notes:
 - when `source=alpha` and symbols are not provided, engine resolves symbols from latest `alpha_signals` LONG rows
 - resolved symbols are then fetched through normal timeseries read path
 
+### 6. Feature Universe Series
+Request:
+```http
+GET /v1/timeseries?source=feature&feature_name=quality_score&feature_n=20&exchange=NASDAQ&currency=USD&metric=quality_score&period=1y&interval=1d
+```
+
+Notes:
+- when `source=feature` and symbols are not provided, engine resolves symbols from latest `feature_store` values for the selected feature
+- if `feature_name` is omitted, engine falls back to `metric` (or first item from `metrics`) as the feature id
+- response includes `sourceMode: "feature_store"`
+
 Note:
 - Use `forward_fill=true` (query param uses underscore).
 
@@ -266,6 +279,8 @@ Response:
 - `1m`/`5m`/`1h` -> `factor_agg_1m`/`factor_agg_5m`/`factor_agg_1h`
 - non-price metrics source: `factor_timeseries`
 - Optional alpha mode (`source=alpha`) resolves symbol universe from `alpha_signals` before metric fetch.
+- Optional feature mode (`source=feature`) resolves symbol universe from `feature_store` before feature-series fetch.
+- Feature mode reads from `feature_store` and supports `1d|1w|1mo` intervals; intraday `1m|5m|1h` is rejected for feature source.
 - values are aggregated as latest point per `symbol + as_of_date` using `argMax(metric, ts)`
 - Query is parameterized and metric is allowlisted
 - `metrics` mode runs each metric through the same allowlisted path and returns series grouped by metric

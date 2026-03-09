@@ -18,14 +18,16 @@ type AlphaEngineConfig struct {
 }
 
 type AlphaSignalRequest struct {
-	Strategy string
-	Horizon  string
-	Exchange string
-	Currency string
-	Sector   string
-	LongN    int
-	ShortN   int
-	Persist  bool
+	Source      string
+	FeatureName string
+	Strategy    string
+	Horizon     string
+	Exchange    string
+	Currency    string
+	Sector      string
+	LongN       int
+	ShortN      int
+	Persist     bool
 }
 
 type AlphaEngine struct {
@@ -56,6 +58,9 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 	cfg, err := normalizeAlphaRequest(req)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Source == "feature" {
+		return a.generateFeatureSignals(ctx, cfg)
 	}
 	table, anchor, asOfExpr, rankCol, peRankCol := resolveAlphaSource(cfg.Horizon)
 	params := map[string]string{}
@@ -105,6 +110,7 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 
 	return map[string]any{
 		"source":    "clickhouse",
+		"sourceMode": "factor_rank",
 		"strategy":  cfg.Strategy,
 		"horizon":   cfg.Horizon,
 		"exchange":  cfg.Exchange,
@@ -116,6 +122,99 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 		"persisted": cfg.Persist,
 		"inserted":  inserted,
 		"rows":      signals,
+	}, nil
+}
+
+func (a *AlphaEngine) generateFeatureSignals(ctx context.Context, cfg AlphaSignalRequest) (map[string]any, error) {
+	qp := map[string]string{
+		"feature_name": cfg.FeatureName,
+		"exchange":     cfg.Exchange,
+		"currency":     cfg.Currency,
+	}
+	if cfg.LongN > 0 {
+		qp["long_limit"] = strconv.Itoa(cfg.LongN)
+	}
+	if cfg.ShortN > 0 {
+		qp["short_limit"] = strconv.Itoa(cfg.ShortN)
+	}
+	filters := []string{
+		"r.feature_name = {feature_name:String}",
+		"({exchange:String} = '' OR upper(r.exchange) = upper({exchange:String}))",
+		"({currency:String} = '' OR upper(r.currency) = upper({currency:String}))",
+		"r.date = latest_date",
+	}
+	parts := make([]string, 0, 2)
+	expected := 0
+	if cfg.LongN > 0 {
+		expected += cfg.LongN
+		parts = append(parts, `SELECT
+toString(latest_date) AS as_of,
+toString(r.date) AS trade_date,
+r.exchange AS exchange,
+r.currency AS currency,
+r.symbol AS symbol,
+{feature_name:String} AS factor,
+'LONG' AS signal,
+1.0 AS confidence,
+r.feature_value AS score,
+'daily' AS horizon
+FROM `+a.cfg.ClickHouseDatabase+`.feature_store AS r
+WHERE `+strings.Join(filters, " AND ")+`
+ORDER BY r.feature_value DESC, r.symbol ASC
+LIMIT {long_limit:UInt32}`)
+	}
+	if cfg.ShortN > 0 {
+		expected += cfg.ShortN
+		parts = append(parts, `SELECT
+toString(latest_date) AS as_of,
+toString(r.date) AS trade_date,
+r.exchange AS exchange,
+r.currency AS currency,
+r.symbol AS symbol,
+{feature_name:String} AS factor,
+'SHORT' AS signal,
+1.0 AS confidence,
+r.feature_value AS score,
+'daily' AS horizon
+FROM `+a.cfg.ClickHouseDatabase+`.feature_store AS r
+WHERE `+strings.Join(filters, " AND ")+`
+ORDER BY r.feature_value ASC, r.symbol ASC
+LIMIT {short_limit:UInt32}`)
+	}
+	query := fmt.Sprintf(`WITH (
+SELECT max(date) FROM %s.feature_store
+WHERE feature_name = {feature_name:String}
+AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+) AS latest_date
+%s
+FORMAT JSONEachRow`, a.cfg.ClickHouseDatabase, strings.Join(parts, "\nUNION ALL\n"))
+	signals, err := a.queryClient.QueryJSONEachRow(ctx, query, qp, expected)
+	if err != nil {
+		return nil, err
+	}
+	longCount, shortCount := countSignalsBySide(signals)
+	inserted := 0
+	if cfg.Persist && len(signals) > 0 {
+		if err := a.persistSignals(ctx, signals); err != nil {
+			return nil, err
+		}
+		inserted = len(signals)
+	}
+	return map[string]any{
+		"source":     "clickhouse",
+		"sourceMode": "feature_store",
+		"strategy":   cfg.FeatureName,
+		"horizon":    "daily",
+		"exchange":   cfg.Exchange,
+		"currency":   cfg.Currency,
+		"sector":     "",
+		"count":      len(signals),
+		"longCount":  longCount,
+		"shortCount": shortCount,
+		"persisted":  cfg.Persist,
+		"inserted":   inserted,
+		"rows":       signals,
 	}, nil
 }
 
@@ -218,28 +317,50 @@ func (a *AlphaEngine) persistSignals(ctx context.Context, rows []map[string]any)
 
 func normalizeAlphaRequest(req AlphaSignalRequest) (AlphaSignalRequest, error) {
 	cfg := req
+	cfg.Source = strings.ToLower(strings.TrimSpace(cfg.Source))
+	if cfg.Source == "" {
+		cfg.Source = "rank"
+	}
+	switch cfg.Source {
+	case "rank", "feature":
+	default:
+		return AlphaSignalRequest{}, fmt.Errorf("invalid source: %s", cfg.Source)
+	}
+	cfg.FeatureName = strings.ToLower(strings.TrimSpace(cfg.FeatureName))
+	if cfg.Source == "feature" {
+		if cfg.FeatureName == "" {
+			return AlphaSignalRequest{}, errors.New("feature_name is required when source=feature")
+		}
+		if !isSafeFactorName(cfg.FeatureName) {
+			return AlphaSignalRequest{}, fmt.Errorf("invalid feature_name: %s", cfg.FeatureName)
+		}
+	}
 	cfg.Strategy = strings.ToLower(strings.TrimSpace(cfg.Strategy))
 	if cfg.Strategy == "" {
 		cfg.Strategy = "momentum"
 	}
-	switch cfg.Strategy {
-	case "momentum", "quality", "value":
-	default:
-		return AlphaSignalRequest{}, fmt.Errorf("invalid strategy: %s", cfg.Strategy)
+	if cfg.Source != "feature" {
+		switch cfg.Strategy {
+		case "momentum", "quality", "value":
+		default:
+			return AlphaSignalRequest{}, fmt.Errorf("invalid strategy: %s", cfg.Strategy)
+		}
 	}
 	cfg.Horizon = strings.ToLower(strings.TrimSpace(cfg.Horizon))
 	if cfg.Horizon == "" {
 		cfg.Horizon = "intraday"
 	}
-	switch cfg.Horizon {
-	case "intraday", "daily", "sector":
-	default:
-		return AlphaSignalRequest{}, fmt.Errorf("invalid horizon: %s", cfg.Horizon)
+	if cfg.Source != "feature" {
+		switch cfg.Horizon {
+		case "intraday", "daily", "sector":
+		default:
+			return AlphaSignalRequest{}, fmt.Errorf("invalid horizon: %s", cfg.Horizon)
+		}
 	}
 	cfg.Exchange = strings.ToUpper(strings.TrimSpace(cfg.Exchange))
 	cfg.Currency = strings.ToUpper(strings.TrimSpace(cfg.Currency))
 	cfg.Sector = strings.TrimSpace(cfg.Sector)
-	if cfg.Horizon == "sector" && cfg.Sector == "" {
+	if cfg.Source != "feature" && cfg.Horizon == "sector" && cfg.Sector == "" {
 		return AlphaSignalRequest{}, errors.New("sector is required when horizon=sector")
 	}
 	if cfg.LongN <= 0 {
@@ -255,6 +376,19 @@ func normalizeAlphaRequest(req AlphaSignalRequest) (AlphaSignalRequest, error) {
 		cfg.ShortN = 500
 	}
 	return cfg, nil
+}
+
+func isSafeFactorName(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func resolveAlphaSource(horizon string) (table, anchor, asOfExpr, rankCol, peRankCol string) {

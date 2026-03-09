@@ -57,14 +57,16 @@ func AlphaSignalsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := alphaengine.AlphaSignalRequest{
-		Strategy: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("strategy"))),
-		Horizon:  strings.TrimSpace(strings.ToLower(r.URL.Query().Get("horizon"))),
-		Exchange: strings.TrimSpace(r.URL.Query().Get("exchange")),
-		Currency: strings.TrimSpace(r.URL.Query().Get("currency")),
-		Sector:   strings.TrimSpace(r.URL.Query().Get("sector")),
-		LongN:    intQueryOrDefault(r, "long_n", 20),
-		ShortN:   intQueryOrDefault(r, "short_n", 20),
-		Persist:  parseBool(r.URL.Query().Get("persist")),
+		Source:      strings.TrimSpace(strings.ToLower(r.URL.Query().Get("source"))),
+		FeatureName: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("feature_name"))),
+		Strategy:    strings.TrimSpace(strings.ToLower(r.URL.Query().Get("strategy"))),
+		Horizon:     strings.TrimSpace(strings.ToLower(r.URL.Query().Get("horizon"))),
+		Exchange:    strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Currency:    strings.TrimSpace(r.URL.Query().Get("currency")),
+		Sector:      strings.TrimSpace(r.URL.Query().Get("sector")),
+		LongN:       intQueryOrDefault(r, "long_n", 20),
+		ShortN:      intQueryOrDefault(r, "short_n", 20),
+		Persist:     parseBool(r.URL.Query().Get("persist")),
 	}
 	withAlphaEngine(w, r, func(ctx context.Context, e *alphaengine.AlphaEngine) (any, error) {
 		return e.GenerateSignals(ctx, req)

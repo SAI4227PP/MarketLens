@@ -5,14 +5,16 @@
 - `GET /v1/portfolio/backtest`
 
 ## Query Params
-- `symbols` (required unless `source=alpha`; comma-separated, at least 2)
+- `symbols` (required unless `source=alpha|feature`; comma-separated, at least 2)
 - symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
-- `source` (optional): `manual` (default) or `alpha`
+- `source` (optional): `manual` (default), `alpha`, or `feature`
 - `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
 - `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
-- `exchange` (optional when `source=alpha`): exchange filter
-- `currency` (optional when `source=alpha`): currency filter
+- `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
+- `exchange` (optional when `source=alpha|feature`): exchange filter for universe resolution
+- `currency` (optional when `source=alpha|feature`): currency filter for universe resolution
 - `alpha_n` (optional when `source=alpha`, default `20`, max `500`): number of LONG alpha symbols to resolve
+- `feature_n` (optional when `source=feature`, default `alpha_n`, max enforced by engine): top feature-ranked symbols to resolve
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `risk_free_rate` (optional annual decimal; default `0.02`)
 - `frontier_points` (optional integer; default `20`, min `2`, max `100`)
@@ -30,6 +32,11 @@ GET /v1/portfolio/optimize?symbols=AAPL,NVDA,MSFT&period=1y&risk_free_rate=0.02&
 Alpha-driven request:
 ```http
 GET /v1/portfolio/optimize?source=alpha&strategy=momentum&horizon=daily&alpha_n=20&period=1y
+```
+
+Feature-driven request:
+```http
+GET /v1/portfolio/optimize?source=feature&feature_name=quality_score&feature_n=20&exchange=NASDAQ&currency=USD&period=1y
 ```
 
 Response:
@@ -126,18 +133,21 @@ Response:
 - Annualized expected returns are clamped to a bounded range before optimization for stability.
 - Returns both max-sharpe and minimum-variance allocations plus an efficient frontier.
 - Frontier points now include portfolio weights for each return/volatility point.
+- In `source=feature` mode, the symbol set is resolved from latest `feature_store` rows for the requested `feature_name`, ordered by `feature_value DESC`.
 
 ## Portfolio Backtest
 
 ### Query Params
-- `symbols` (required unless `source=alpha`; comma-separated, at least 2)
+- `symbols` (required unless `source=alpha|feature`; comma-separated, at least 2)
 - symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
-- `source` (optional): `manual` (default) or `alpha`
+- `source` (optional): `manual` (default), `alpha`, or `feature`
 - `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
 - `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
-- `exchange` (optional when `source=alpha`): exchange filter
-- `currency` (optional when `source=alpha`): currency filter
+- `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
+- `exchange` (optional when `source=alpha|feature`): exchange filter for universe resolution
+- `currency` (optional when `source=alpha|feature`): currency filter for universe resolution
 - `alpha_n` (optional when `source=alpha`, default `20`, max `500`)
+- `feature_n` (optional when `source=feature`, default `alpha_n`)
 - `weights` (optional; comma-separated, aligned to symbols; defaults to equal weights)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `rebalance` (optional): `daily`, `weekly`, `monthly`, `quarterly` (default `monthly`)
@@ -153,6 +163,11 @@ GET /v1/portfolio/backtest?symbols=AAPL,NVDA,MSFT&weights=0.4,0.35,0.25&period=3
 Alpha-driven request:
 ```http
 GET /v1/portfolio/backtest?source=alpha&strategy=value&horizon=daily&alpha_n=20&period=1y&rebalance=monthly
+```
+
+Feature-driven request:
+```http
+GET /v1/portfolio/backtest?source=feature&feature_name=quality_score&feature_n=20&period=1y&rebalance=monthly&exchange=NASDAQ&currency=USD
 ```
 
 Response:
@@ -192,6 +207,7 @@ Response:
 - Rebalancing is calendar-driven: `daily`, ISO `weekly`, `monthly`, or `quarterly`.
 - Returns are computed from aligned `daily_returns` rows across all requested symbols.
 - In `source=alpha` mode, the symbol set is resolved from latest `alpha_signals` LONG rows before return alignment.
+- In `source=feature` mode, the symbol set is resolved from latest `feature_store` rows for the selected `feature_name` before return alignment.
 - Weights drift with relative performance between rebalance dates, then reset to target weights on rebalance dates.
 - `performance.sharpe` uses annualized mean return (not CAGR) and annualized volatility from portfolio daily returns.
 - `performance.sortino` is included and uses downside deviation relative to `risk_free_rate`.

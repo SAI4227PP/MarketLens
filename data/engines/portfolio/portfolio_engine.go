@@ -141,6 +141,72 @@ FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, p.cfg.ClickHouseDatabase)
 	return strings.Join(out, ","), nil
 }
 
+func (p *PortfolioEngine) ResolveSymbolsFromFeature(ctx context.Context, featureName, exchange, currency string, limit int) (string, error) {
+	f := strings.ToLower(strings.TrimSpace(featureName))
+	if f == "" {
+		return "", errors.New("feature_name is required")
+	}
+	if !isSafeFeatureName(f) {
+		return "", fmt.Errorf("invalid feature_name: %s", featureName)
+	}
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	ccy := strings.ToUpper(strings.TrimSpace(currency))
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	query := fmt.Sprintf(`WITH (SELECT max(date) FROM %s.feature_store
+	WHERE feature_name = {feature_name:String}
+	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+) AS latest_date
+SELECT
+exchange,
+symbol
+FROM %s.feature_store
+WHERE feature_name = {feature_name:String}
+AND date = latest_date
+AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+ORDER BY feature_value DESC, symbol ASC
+LIMIT {limit:UInt32}
+FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, p.cfg.ClickHouseDatabase)
+	params := map[string]string{
+		"feature_name": f,
+		"exchange":     ex,
+		"currency":     ccy,
+		"limit":        strconv.Itoa(limit),
+	}
+	rows, err := p.queryClient.QueryJSONEachRow(ctx, query, params, limit)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", errors.New("no feature symbols found for the selected feature_name")
+	}
+	out := make([]string, 0, len(rows))
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		rex := strings.ToUpper(strings.TrimSpace(asString(row["exchange"])))
+		rsym := strings.ToUpper(strings.TrimSpace(asString(row["symbol"])))
+		if rex == "" || rsym == "" || !isSafePortfolioSymbol(rex) || !isSafePortfolioSymbol(rsym) {
+			continue
+		}
+		label := rex + ":" + rsym
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	if len(out) == 0 {
+		return "", errors.New("no valid feature symbols found after filtering")
+	}
+	return strings.Join(out, ","), nil
+}
+
 func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64, turnoverLambda float64, prevWeightsRaw string) (map[string]any, error) {
 	assets := normalizePortfolioAssets(rawSymbols)
 	if len(assets) < 2 {
@@ -1276,6 +1342,19 @@ func assetLabels(assets []portfolioAsset) []string {
 func isSafePortfolioSymbol(s string) bool {
 	for _, r := range s {
 		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSafeFeatureName(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
 			continue
 		}
 		return false

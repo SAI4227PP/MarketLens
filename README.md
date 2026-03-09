@@ -34,6 +34,7 @@ Engine-specific implementation references:
 - [Correlation Engine Guide](c:\MarketLens\doc\Engines\correlation-engine-professional-guide.md)
 - [FRED Engine Guide](c:\MarketLens\doc\Engines\fred-engine-professional-guide.md)
 - [Factor Library Engine Guide](c:\MarketLens\doc\Engines\factor-library-engine-professional-guide.md)
+- [Feature Store Engine Guide](c:\MarketLens\doc\Engines\feature-store-engine-professional-guide.md)
 - [Nasdaq Engine Guide](c:\MarketLens\doc\Engines\nasdaq-engine-professional-guide.md)
 - [Portfolio Engine Guide](c:\MarketLens\doc\Engines\portfolio-optimizer-engine-professional-guide.md)
 - [Risk Engine Guide](c:\MarketLens\doc\Engines\risk-engine-professional-guide.md)
@@ -85,6 +86,19 @@ Rust runtime env knobs:
 - `CLICKHOUSE_DATABASE` (default `marketlens`)
 - `CLICKHOUSE_TICKS_TABLE` (default `ticks`)
 
+Feature/factor automation knobs:
+- `FEATURE_AUTOMATION_ENABLED` (default `false`)
+- `FEATURE_AUTOMATION_RUN_ON_START` (default `true`)
+- `FEATURE_AUTOMATION_INTERVAL_MINUTES` (default `60`)
+- `FEATURE_AUTOMATION_LOOKBACK_DAYS` (default `30`)
+- `FEATURE_AUTOMATION_EXCHANGE` (optional filter)
+- `FEATURE_AUTOMATION_CURRENCY` (optional filter)
+- `FEATURE_AUTOMATION_COMPUTE_FEATURES` (default `true`)
+- `FEATURE_AUTOMATION_COMPUTE_FACTORS` (default `true`)
+- `FEATURE_AUTOMATION_ENSURE_SCHEMA` (default `true`)
+- `FEATURE_AUTOMATION_CLICKHOUSE_ENDPOINT` (optional override)
+- `FEATURE_AUTOMATION_CLICKHOUSE_DATABASE` (optional override)
+
 ## Current Implementation Baseline
 - Rust analytics stack with:
   - momentum and volatility engines
@@ -107,18 +121,20 @@ Rust runtime env knobs:
   - `/health`
 - Search and analytics:
   - `/v1/search`
-  - `/v1/alpha/signals`
+  - `/v1/alpha/signals` (supports `source=rank|feature`, `feature_name=` for feature mode)
   - `/v1/factors/definitions`
   - `/v1/factors/compute`
-  - `/v1/timeseries` (supports `metric=`, multi-metric `metrics=roe,pe,market_cap`, and `forward_fill=true`)
-  - `/v1/correlation`
-  - `/v1/correlation/rolling` (supports `window=60`, return-based rolling correlation)
-  - `/v1/portfolio/optimize`
-  - `/v1/portfolio/backtest`
-  - `/v1/portfolio/risk`
-  - `/v1/backtest`
-  - `/v1/backtest/decay`
-  - `/v1/screener`
+  - `/v1/factors/compute-all`
+  - `/v1/features` (single feature-store endpoint; use `action=definitions|compute|query`)
+  - `/v1/timeseries` (supports `source=alpha|feature`, `metric=`/`metrics=`, `feature_name=`, `feature_n=`, `forward_fill=true`)
+  - `/v1/correlation` (supports `source=feature`, `feature_name=`, `feature_n=`)
+  - `/v1/correlation/rolling` (supports `window=60`, `source=feature`, `feature_name=`, `feature_n=`)
+  - `/v1/portfolio/optimize` (supports `source=alpha|feature`, `feature_name=`, `feature_n=`)
+  - `/v1/portfolio/backtest` (supports `source=alpha|feature`, `feature_name=`, `feature_n=`)
+  - `/v1/portfolio/risk` (supports `source=feature`, `feature_name=`, `feature_n=`)
+  - `/v1/backtest` (supports `source=alpha|feature`, `feature_name=` for feature mode)
+  - `/v1/backtest/decay` (supports `source=alpha|feature`, `feature_name=` for feature mode)
+  - `/v1/screener` (supports `source=feature`, `feature_name=`, `exchange=`, `currency=`)
   - `/v1/screener/cross-asset`
 - Macro (FRED):
   - `/v1/fred/economic`
@@ -138,6 +154,9 @@ Production storage currently includes:
   - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
   - `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`, `factor_rank_snapshot`
+  - `factor_definitions`, `factor_library_values`
+- Feature layer:
+  - `feature_definitions`, `feature_store`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
 - Macro:

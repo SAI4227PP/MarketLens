@@ -4,6 +4,7 @@
 - `GET /v1/factors/definitions`
 - `POST /v1/factors/definitions`
 - `POST /v1/factors/compute`
+- `POST /v1/factors/compute-all`
 
 ## Purpose
 Define and compute custom factors by configuration instead of writing new pipelines.
@@ -46,6 +47,11 @@ Notes:
 ## Compute API
 ```http
 POST /v1/factors/compute?factor_name=quality_score&from_date=2025-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
+```
+
+Batch compute all enabled factors:
+```http
+POST /v1/factors/compute-all?from_date=2025-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
 ```
 
 Compute behavior:

@@ -31,6 +31,7 @@ Screener Engine
         v
 ClickHouse
   - factor_snapshot
+  - feature_store (feature-source mode)
   - factor_rank_intraday (latest bucket for intraday score mode)
   - factor_rank_daily (latest date for daily score mode)
   - factor_rank_sector (latest date for sector strategy)
@@ -50,6 +51,8 @@ Registered screener endpoints:
 Engine method: `ScreenFundamentals`
 
 Query params:
+- `source` (`manual` default, `feature`)
+- `feature_name` (required for `source=feature`; lowercase snake_case)
 - `pe_lt`
 - `roe_gt`
 - `pb_lt`
@@ -57,6 +60,8 @@ Query params:
 - `sector`
 - `industry`
 - `country`
+- `exchange` (optional source filter)
+- `currency` (optional source filter)
 - `debt_to_equity_lt`
 - `profit_margin_gt`
 - `revenue_growth_gt`
@@ -70,6 +75,12 @@ Query params:
 Data source:
 - `factor_snapshot`
 - materialized from `fundamental_factors` + latest `earnings_analytics`
+
+Feature source mode (`source=feature`):
+- reads latest `feature_store` date for selected `feature_name` with optional `exchange/currency` filters
+- joins `factor_snapshot` on `(exchange, currency, symbol, date)` to return fundamental columns
+- default ordering in feature mode: `feature_value DESC, roe DESC, pe ASC, market_cap DESC`
+- response includes `sourceMode: "feature_store"`
 
 Default ordering:
 - `roe DESC, pe ASC, market_cap DESC`
@@ -198,6 +209,11 @@ Sample response (`sort_by=score`):
     }
   ]
 }
+```
+
+Sample request (`source=feature`):
+```http
+GET /v1/screener?source=feature&feature_name=quality_score&exchange=NASDAQ&currency=USD&limit=50
 ```
 
 ### 3.2 Cross-asset screener
@@ -373,6 +389,7 @@ GET /v1/screener?strategy=momentum
 GET /v1/screener?strategy=balanced&sort_by=score
 GET /v1/screener?strategy=daily&sort_by=score
 GET /v1/screener?strategy=sector&sector=Technology&sort_by=score
+GET /v1/screener?source=feature&feature_name=quality_score&exchange=NASDAQ&currency=USD&sort_by=score
 GET /v1/screener?sector=technology&roe_gt=20&market_cap_gt=1000000000
 GET /v1/screener/cross-asset?macro_regime=expansion
 ```

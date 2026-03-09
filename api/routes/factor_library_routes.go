@@ -97,3 +97,18 @@ func FactorComputeHandler(w http.ResponseWriter, r *http.Request) {
 		return e.ComputeFactor(ctx, req)
 	})
 }
+
+func FactorComputeAllHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodPost) {
+		return
+	}
+	req := factorlibengine.FactorComputeRequest{
+		FromDate: strings.TrimSpace(r.URL.Query().Get("from_date")),
+		ToDate:   strings.TrimSpace(r.URL.Query().Get("to_date")),
+		Exchange: strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Currency: strings.TrimSpace(r.URL.Query().Get("currency")),
+	}
+	withFactorLibraryEngine(w, r, func(ctx context.Context, e *factorlibengine.FactorLibraryEngine) (any, error) {
+		return e.ComputeFactor(ctx, req)
+	})
+}

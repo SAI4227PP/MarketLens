@@ -4,12 +4,14 @@
 This document aligns engine responsibilities in MarketLens after alpha signal engine rollout.
 
 The standard flow is:
-factors -> ranks -> signals -> portfolio -> risk -> backtest/research feedback
+raw data -> feature store/factor library -> ranks/signals -> portfolio -> risk -> backtest/research feedback
 
 ## Engine Map
 
 | Engine | Purpose | Primary Inputs | Primary Outputs | Used By |
 |---|---|---|---|---|
+| Feature Store Engine | Centralized feature definitions, computation, and retrieval. | `factor_snapshot` (and supported source tables), feature definitions | `feature_store`, feature query datasets | Alpha, backtest, portfolio, risk, screener, research |
+| Factor Library Engine | Config-driven factor definitions and rank generation. | `factor_snapshot`, factor definitions | `factor_library_values`, `factor_rank_snapshot` | Alpha, backtest, screener, research |
 | Alpha Engine | Generate trading signals from ranked factors (`LONG`/`SHORT`). | `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector` | API signal rows, optional `alpha_signals` persisted rows | Portfolio engine, risk workflows, backtesting/research |
 | Backtest Engine | Historical simulation and strategy diagnostics. | factor/rank snapshots, returns series, strategy params | Sharpe, drawdown, turnover, hit ratio, decay diagnostics | Quant research, strategy iteration |
 | Correlation Engine | Correlation analytics for diversification and risk. | Price/return series, selected symbols/factors | Pairwise and matrix correlations, rolling correlation | Risk engine, portfolio optimization |
@@ -27,12 +29,18 @@ factors -> ranks -> signals -> portfolio -> risk -> backtest/research feedback
 - Strategy layer behavior:
   - `LONG`: top N by strategy order
   - `SHORT`: bottom N by strategy order
+- Source modes:
+  - `source=rank` (default): reads factor rank tables
+  - `source=feature`: reads latest `feature_store` values for `feature_name`
 - Current query pattern:
   - latest anchor is computed once via `WITH (SELECT max(anchor) ...) AS latest_anchor`
   - `LONG` + `SHORT` are combined into a single ClickHouse roundtrip via `UNION ALL`
 - Persistence target: `alpha_signals` (optional, `persist=true`)
 
 ## Integration Contracts
+- Feature contract:
+  - feature identifiers are lowercase snake_case
+  - feature values are computed centrally once and reused across engines
 - Rank-table contract for alpha/screener:
   - intraday anchor: `bucket`
   - daily/sector anchor: `date`

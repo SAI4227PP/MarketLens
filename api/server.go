@@ -13,6 +13,11 @@ import (
 )
 
 func main() {
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	startFeatureFactorAutomation(rootCtx, loadAutomationConfig())
+
 	mux := routes.NewMux()
 
 	addr := envOrDefault("API_ADDR", ":8080")
@@ -43,6 +48,7 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		log.Printf("shutdown signal received: %s", sig.String())
+		rootCancel()
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {

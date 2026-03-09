@@ -58,6 +58,8 @@ func ScreenerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := screenerengine.ScreenerFilter{
+		Source:      strings.TrimSpace(strings.ToLower(r.URL.Query().Get("source"))),
+		FeatureName: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("feature_name"))),
 		PELT:        queryFloatPtrKey(r, "pe_lt"),
 		ROEGT:       queryFloatPtrKey(r, "roe_gt"),
 		PBLT:        queryFloatPtrKey(r, "pb_lt"),
@@ -65,6 +67,8 @@ func ScreenerHandler(w http.ResponseWriter, r *http.Request) {
 		Sector:      strings.TrimSpace(r.URL.Query().Get("sector")),
 		Industry:    strings.TrimSpace(r.URL.Query().Get("industry")),
 		Country:     strings.TrimSpace(r.URL.Query().Get("country")),
+		Exchange:    strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Currency:    strings.TrimSpace(r.URL.Query().Get("currency")),
 		DebtToEquityLT:   queryFloatPtrKey(r, "debt_to_equity_lt"),
 		ProfitMarginGT:   queryFloatPtrKey(r, "profit_margin_gt"),
 		RevenueGrowthGT:  queryFloatPtrKey(r, "revenue_growth_gt"),

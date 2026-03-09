@@ -4,8 +4,13 @@
 - `GET /v1/portfolio/risk`
 
 ## Query Params
-- `symbols` (required; comma-separated, at least 1)
+- `symbols` (required unless `source=feature`; comma-separated, at least 1)
 - symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
+- `source` (optional): `manual` (default) or `feature`
+- `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
+- `feature_n` (optional when `source=feature`, default `20`): top feature-ranked symbols to resolve
+- `exchange` (optional when `source=feature`): exchange filter for feature-universe resolution
+- `currency` (optional when `source=feature`): currency filter for feature-universe resolution
 - `weights` (optional; comma-separated, aligned to `symbols`; defaults to equal weight)
 - `benchmark` (optional; supports `EXCHANGE:SYMBOL`; default `NASDAQ:SPY`)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
@@ -15,6 +20,11 @@
 Request:
 ```http
 GET /v1/portfolio/risk?symbols=AAPL,NVDA,MSFT&weights=0.4,0.35,0.25&benchmark=SPY&period=1y&confidence=0.95
+```
+
+Feature-driven request:
+```http
+GET /v1/portfolio/risk?source=feature&feature_name=quality_score&feature_n=20&exchange=NASDAQ&currency=USD&period=1y&confidence=0.95
 ```
 
 Response:
@@ -119,6 +129,7 @@ Response:
 - VaR/ES return `0` when fewer than 10 return observations are available (small-sample guard).
 - VaR/ES are computed on benchmark-aligned portfolio returns for consistent risk windows.
 - Engine rejects mixed-currency universes to avoid cross-currency contamination.
+- In `source=feature` mode, symbols are auto-resolved from latest `feature_store` rows for `feature_name` (highest `feature_value` first).
 
 ## Data Sources
 - `daily_returns`: covariance, volatility, beta, VaR, expected shortfall
