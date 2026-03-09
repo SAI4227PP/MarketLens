@@ -27,6 +27,17 @@ func (l *AlphaLab) materializeGraphCandidates(ctx context.Context, req RunReques
 	if len(graph) == 0 {
 		return 0, errByHash, nil
 	}
+	budget := req.GraphBudget
+	if budget <= 0 {
+		budget = len(graph)
+	}
+	if budget > len(graph) {
+		budget = len(graph)
+	}
+	for i := budget; i < len(graph); i++ {
+		errByHash[graph[i].StrategyHash] = "graph materialization budget exceeded"
+	}
+	graph = graph[:budget]
 
 	sem := make(chan struct{}, maxInt(1, min(req.Concurrency, 16)))
 	var wg sync.WaitGroup

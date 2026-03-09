@@ -35,6 +35,10 @@ type RunRequest struct {
 	WFTrainMonths int
 	WFTestMonths  int
 	WFStepMonths  int
+	GraphDepth    int
+	GraphRatio    float64
+	GraphOps      string
+	GraphBudget   int
 }
 
 type AlphaLab struct {
@@ -107,6 +111,27 @@ func (l *AlphaLab) Run(ctx context.Context, req RunRequest) (map[string]any, err
 	if req.Concurrency > 64 {
 		req.Concurrency = 64
 	}
+	if req.GraphDepth <= 0 {
+		req.GraphDepth = 2
+	}
+	if req.GraphDepth > 4 {
+		req.GraphDepth = 4
+	}
+	if req.GraphRatio <= 0 {
+		req.GraphRatio = 0.33
+	}
+	if req.GraphRatio > 0.95 {
+		req.GraphRatio = 0.95
+	}
+	if strings.TrimSpace(req.GraphOps) == "" {
+		req.GraphOps = "add,sub,mul,div,log,sqrt"
+	}
+	if req.GraphBudget <= 0 {
+		req.GraphBudget = min(600, req.Count)
+	}
+	if req.GraphBudget > req.Count {
+		req.GraphBudget = req.Count
+	}
 	if req.PersistTopN <= 0 {
 		req.PersistTopN = 20
 	}
@@ -120,7 +145,7 @@ func (l *AlphaLab) Run(ctx context.Context, req RunRequest) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	candidates := generateCandidates(req.Count, req.Seed, dynamicFactors)
+	candidates := generateCandidates(req.Count, req.Seed, dynamicFactors, req)
 	graphPrepared, graphPrepFailed := 0, 0
 	graphPrepErrors := map[string]string{}
 	if len(candidates) > 0 {
@@ -189,6 +214,10 @@ func (l *AlphaLab) Run(ctx context.Context, req RunRequest) (map[string]any, err
 		"run_id":              runID,
 		"factor_universe_size": len(dynamicFactors),
 		"generated":           len(candidates),
+		"graph_depth":         req.GraphDepth,
+		"graph_ratio":         req.GraphRatio,
+		"graph_ops":           req.GraphOps,
+		"graph_budget":        req.GraphBudget,
 		"graph_features_prepared": graphPrepared,
 		"graph_features_failed":   graphPrepFailed,
 		"evaluated":           len(results),

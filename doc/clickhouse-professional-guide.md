@@ -165,6 +165,7 @@ factor_snapshot
 - Simple filtered scans (indexed dimensions): p50 10-40 ms, p95 50-150 ms
 - Aggregated factor/returns queries: p50 20-80 ms, p95 80-250 ms
 - Score-mode screener via `factor_rank_intraday`: typically lower than on-the-fly score computation
+- AlphaLab graph mode (`source=feature`) read cost scales with generated feature count and lookback window.
 
 ### 6.3 Latency Budget (typical API request)
 ```text
@@ -178,6 +179,8 @@ Total                            15-185 ms (normal)
 Note:
 - Numbers are practical targets, not hard guarantees.
 - Use production metrics/traces to baseline your hardware and data volume.
+- For Alpha Research Graph scale control, cap per-run graph feature materialization via `graph_budget` to limit ClickHouse compute pressure.
+- Rolling operators (`mean_20d`, `vol_30d`) use window functions over `(exchange, currency, symbol, date)` and should be budgeted accordingly.
 
 ---
 

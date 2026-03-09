@@ -105,6 +105,9 @@ GET /v1/portfolio/risk?source=feature&feature_name=quality_score&feature_n=20
 - `frequency` currently supports `daily`.
 - Expressions are validated against an allowlist for safety.
 - Current default source table is `factor_snapshot`.
+- Time-series expression operators supported:
+  - `mean_20d(x)` -> rolling 20-day mean by `(exchange, currency, symbol)`
+  - `vol_30d(x)` -> rolling 30-day `stddevSamp` by `(exchange, currency, symbol)`
 
 ## Internal Automation (No API Trigger Required)
 Feature/factor compute can run automatically in the API process via env config:

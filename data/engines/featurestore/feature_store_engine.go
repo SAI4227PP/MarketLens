@@ -185,23 +185,27 @@ AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))`, f.c
 	if err != nil {
 		return nil, err
 	}
+	compiledExpr, err := rewriteTimeSeriesOperators(def.Expression, sourceDateExpr)
+	if err != nil {
+		return nil, err
+	}
 	insertQ := fmt.Sprintf(`INSERT INTO %s.feature_store
 (exchange, currency, symbol, date, feature_name, feature_value, ts, ingested_at)
 SELECT
 exchange,
 currency,
-symbol,
-%s AS date,
-{feature_name:String} AS feature_name,
-toFloat64(%s) AS feature_value,
+	symbol,
+	%s AS date,
+	{feature_name:String} AS feature_name,
+	toFloat64(%s) AS feature_value,
 %s AS ts,
 now() AS ingested_at
 FROM %s.%s
-WHERE %s >= {from_date:Date}
+	WHERE %s >= {from_date:Date}
 AND %s <= {to_date:Date}
 AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
 AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
-AND isFinite(toFloat64(%s))`, f.cfg.ClickHouseDatabase, sourceDateExpr, def.Expression, sourceTSExpr, f.cfg.ClickHouseDatabase, def.SourceTable, sourceDateExpr, sourceDateExpr, def.Expression)
+AND isFinite(toFloat64(%s))`, f.cfg.ClickHouseDatabase, sourceDateExpr, compiledExpr, sourceTSExpr, f.cfg.ClickHouseDatabase, def.SourceTable, sourceDateExpr, sourceDateExpr, compiledExpr)
 	if err := f.queryClient.Execute(ctx, insertQ, params, nil); err != nil {
 		return nil, err
 	}
@@ -438,6 +442,8 @@ func normalizeFeatureDefinition(def FeatureDefinition) (FeatureDefinition, error
 }
 
 var featureIdentRegexp = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+var mean20Regexp = regexp.MustCompile(`(?i)mean_20d\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)`)
+var vol30Regexp = regexp.MustCompile(`(?i)vol_30d\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)`)
 
 func validateFeatureExpression(expr string) error {
 	raw := strings.TrimSpace(expr)
@@ -454,11 +460,9 @@ func validateFeatureExpression(expr string) error {
 	if !isSafeExprChars(raw) {
 		return errors.New("expression contains unsupported characters")
 	}
-	allowedCols := map[string]struct{}{
-		"pe": {}, "pb": {}, "roe": {}, "price": {}, "market_cap": {}, "debt_to_equity": {}, "profit_margin": {}, "revenue_growth": {}, "earnings_momentum": {},
-	}
+	allowedCols := allowedFeatureColumns()
 	allowedFuncs := map[string]struct{}{
-		"log": {}, "ln": {}, "exp": {}, "abs": {}, "sqrt": {}, "pow": {}, "greatest": {}, "least": {}, "ifnull": {}, "nullif": {},
+		"log": {}, "ln": {}, "exp": {}, "abs": {}, "sqrt": {}, "pow": {}, "greatest": {}, "least": {}, "ifnull": {}, "nullif": {}, "mean_20d": {}, "vol_30d": {},
 	}
 	for _, token := range featureIdentRegexp.FindAllString(raw, -1) {
 		x := strings.ToLower(strings.TrimSpace(token))
@@ -543,6 +547,66 @@ func sourceDateAndTSExpr(sourceTable string) (string, string, error) {
 		return "toDate(ts)", "ts", nil
 	default:
 		return "", "", fmt.Errorf("unsupported source_table: %s", sourceTable)
+	}
+}
+
+func rewriteTimeSeriesOperators(expr, orderExpr string) (string, error) {
+	out := strings.TrimSpace(expr)
+	if out == "" {
+		return "", errors.New("expression is required")
+	}
+	if strings.TrimSpace(orderExpr) == "" {
+		orderExpr = "date"
+	}
+
+	replaceWindow := func(input string, re *regexp.Regexp, aggExpr func(col string) string) (string, error) {
+		replErr := error(nil)
+		replaced := re.ReplaceAllStringFunc(input, func(raw string) string {
+			m := re.FindStringSubmatch(raw)
+			if len(m) < 2 {
+				replErr = errors.New("invalid time-series operator format")
+				return raw
+			}
+			col := strings.ToLower(strings.TrimSpace(m[1]))
+			if _, ok := allowedFeatureColumns()[col]; !ok {
+				replErr = fmt.Errorf("time-series operator uses unsupported column: %s", col)
+				return raw
+			}
+			return aggExpr(col)
+		})
+		if replErr != nil {
+			return "", replErr
+		}
+		return replaced, nil
+	}
+
+	var err error
+	out, err = replaceWindow(out, mean20Regexp, func(col string) string {
+		return fmt.Sprintf(
+			"avg(ifNull(%s,0)) OVER (PARTITION BY exchange, currency, symbol ORDER BY %s ROWS BETWEEN 19 PRECEDING AND CURRENT ROW)",
+			col,
+			orderExpr,
+		)
+	})
+	if err != nil {
+		return "", err
+	}
+	out, err = replaceWindow(out, vol30Regexp, func(col string) string {
+		return fmt.Sprintf(
+			"ifNull(stddevSamp(ifNull(%s,0)) OVER (PARTITION BY exchange, currency, symbol ORDER BY %s ROWS BETWEEN 29 PRECEDING AND CURRENT ROW),0)",
+			col,
+			orderExpr,
+		)
+	})
+	if err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+func allowedFeatureColumns() map[string]struct{} {
+	return map[string]struct{}{
+		"pe": {}, "pb": {}, "roe": {}, "price": {}, "market_cap": {}, "debt_to_equity": {}, "profit_margin": {}, "revenue_growth": {}, "earnings_momentum": {},
 	}
 }
 

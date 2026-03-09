@@ -24,7 +24,7 @@ type StrategyCandidate struct {
 	StrategyHash string
 }
 
-func generateCandidates(count int, seed int64, factors []string) []StrategyCandidate {
+func generateCandidates(count int, seed int64, factors []string, req RunRequest) []StrategyCandidate {
 	if count <= 0 {
 		count = 200
 	}
@@ -72,9 +72,26 @@ func generateCandidates(count int, seed int64, factors []string) []StrategyCandi
 			Formula: f,
 		})
 	}
-	graphBudget := min(maxInt(count/3, 24), 600)
-	if graphBudget > 0 {
-		graph := generateGraphCandidates(allowed, graphBudget, r)
+	graphRatio := req.GraphRatio
+	if graphRatio <= 0 {
+		graphRatio = 0.33
+	}
+	if graphRatio > 0.95 {
+		graphRatio = 0.95
+	}
+	graphTarget := int(math.Round(float64(count) * graphRatio))
+	graphTarget = maxInt(graphTarget, 0)
+	if req.GraphBudget > 0 && graphTarget > req.GraphBudget {
+		graphTarget = req.GraphBudget
+	}
+	if graphTarget > 0 {
+		graph := generateGraphCandidates(
+			allowed,
+			graphTarget,
+			r,
+			req.GraphDepth,
+			parseGraphOps(req.GraphOps),
+		)
 		candidates = append(candidates, graph...)
 	}
 	for len(candidates) < count {
@@ -103,16 +120,75 @@ func generateCandidates(count int, seed int64, factors []string) []StrategyCandi
 	return dedupeAndLimitCandidates(candidates, count)
 }
 
-func generateGraphCandidates(factors []string, limit int, r *rand.Rand) []StrategyCandidate {
+type graphOps struct {
+	Add  bool
+	Sub  bool
+	Mul  bool
+	Div  bool
+	Log  bool
+	Sqrt bool
+}
+
+func parseGraphOps(raw string) graphOps {
+	out := graphOps{
+		Add:  true,
+		Sub:  true,
+		Mul:  true,
+		Div:  true,
+		Log:  true,
+		Sqrt: true,
+	}
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return out
+	}
+	out = graphOps{}
+	for _, part := range strings.Split(s, ",") {
+		switch strings.TrimSpace(part) {
+		case "add", "+":
+			out.Add = true
+		case "sub", "-":
+			out.Sub = true
+		case "mul", "*":
+			out.Mul = true
+		case "div", "/":
+			out.Div = true
+		case "log":
+			out.Log = true
+		case "sqrt":
+			out.Sqrt = true
+		}
+	}
+	// Fallback to sane defaults if caller passed only unsupported tokens.
+	if !out.Add && !out.Sub && !out.Mul && !out.Div && !out.Log && !out.Sqrt {
+		return graphOps{Add: true, Sub: true, Mul: true, Div: true, Log: true, Sqrt: true}
+	}
+	return out
+}
+
+func generateGraphCandidates(factors []string, limit int, r *rand.Rand, depth int, ops graphOps) []StrategyCandidate {
 	if limit <= 0 || len(factors) == 0 || r == nil {
 		return nil
 	}
+	if depth <= 0 {
+		depth = 1
+	}
+	if depth > 4 {
+		depth = 4
+	}
 	if len(factors) == 1 {
+		base := fmt.Sprintf("ifNull(%s,0)", factors[0])
+		formula := base
+		if ops.Log {
+			formula = fmt.Sprintf("log(abs(%s)+1)", base)
+		} else if ops.Sqrt {
+			formula = fmt.Sprintf("sqrt(abs(%s))", base)
+		}
 		return []StrategyCandidate{
 			{
 				Name:    "graph_single_0001",
 				Source:  "feature",
-				Formula: fmt.Sprintf("log(abs(ifNull(%s,0))+1)", factors[0]),
+				Formula: formula,
 			},
 		}
 	}
@@ -120,60 +196,92 @@ func generateGraphCandidates(factors []string, limit int, r *rand.Rand) []Strate
 	nextName := func() string {
 		return fmt.Sprintf("graph_%04d", len(out)+1)
 	}
+	addExpr := func(expr string) {
+		if strings.TrimSpace(expr) == "" || len(out) >= limit {
+			return
+		}
+		out = append(out, StrategyCandidate{
+			Name:    nextName(),
+			Source:  "feature",
+			Formula: expr,
+		})
+	}
+	bases := make([]string, 0, limit)
 
-	// Deterministic pairwise graph seeds.
+	// Deterministic depth-1 pairwise graph seeds.
 	for i := 0; i < len(factors) && len(out) < limit; i++ {
 		for j := i + 1; j < len(factors) && len(out) < limit; j++ {
 			a := factors[i]
 			b := factors[j]
-			base := []string{
-				fmt.Sprintf("(ifNull(%s,0)+ifNull(%s,0))", a, b),
-				fmt.Sprintf("(ifNull(%s,0)-ifNull(%s,0))", a, b),
-				fmt.Sprintf("(ifNull(%s,0)*ifNull(%s,0))", a, b),
-				fmt.Sprintf("(ifNull(%s,0)/nullIf(abs(ifNull(%s,0)),0.000001))", a, b),
+			if ops.Add {
+				expr := fmt.Sprintf("(ifNull(%s,0)+ifNull(%s,0))", a, b)
+				bases = append(bases, expr)
+				addExpr(expr)
 			}
-			for _, f := range base {
-				if len(out) >= limit {
-					break
-				}
-				out = append(out, StrategyCandidate{
-					Name:    nextName(),
-					Source:  "feature",
-					Formula: f,
-				})
+			if ops.Sub {
+				expr := fmt.Sprintf("(ifNull(%s,0)-ifNull(%s,0))", a, b)
+				bases = append(bases, expr)
+				addExpr(expr)
 			}
-			transformed := []string{
-				fmt.Sprintf("log(abs(%s)+1)", base[0]),
-				fmt.Sprintf("sqrt(abs(%s))", base[2]),
+			if ops.Mul {
+				expr := fmt.Sprintf("(ifNull(%s,0)*ifNull(%s,0))", a, b)
+				bases = append(bases, expr)
+				addExpr(expr)
 			}
-			for _, f := range transformed {
-				if len(out) >= limit {
-					break
-				}
-				out = append(out, StrategyCandidate{
-					Name:    nextName(),
-					Source:  "feature",
-					Formula: f,
-				})
+			if ops.Div {
+				expr := fmt.Sprintf("(ifNull(%s,0)/nullIf(abs(ifNull(%s,0)),0.000001))", a, b)
+				bases = append(bases, expr)
+				addExpr(expr)
 			}
 		}
 	}
 
-	// Random deeper compositions to expand the graph without exploding expression size.
-	for len(out) < limit {
-		a := factors[r.Intn(len(factors))]
-		b := factors[r.Intn(len(factors))]
-		c := factors[r.Intn(len(factors))]
-		if a == "" || b == "" || c == "" {
-			continue
+	if len(bases) == 0 {
+		bases = append(bases, "ifNull(roe,0)")
+	}
+
+	// Optional unary transforms over depth-1 outputs.
+	if depth >= 2 {
+		for _, base := range bases {
+			if len(out) >= limit {
+				break
+			}
+			if ops.Log {
+				addExpr(fmt.Sprintf("log(abs(%s)+1)", base))
+			}
+			if len(out) >= limit {
+				break
+			}
+			if ops.Sqrt {
+				addExpr(fmt.Sprintf("sqrt(abs(%s))", base))
+			}
 		}
-		inner := fmt.Sprintf("(ifNull(%s,0)+ifNull(%s,0))", a, b)
-		formula := fmt.Sprintf("(%s/nullIf(log(abs(ifNull(%s,0))+1),0.000001))", inner, c)
-		out = append(out, StrategyCandidate{
-			Name:    nextName(),
-			Source:  "feature",
-			Formula: formula,
-		})
+	}
+
+	// Random deeper compositions (depth >= 3).
+	for depth >= 3 && len(out) < limit {
+		a := bases[r.Intn(len(bases))]
+		b := factors[r.Intn(len(factors))]
+		exprB := fmt.Sprintf("ifNull(%s,0)", b)
+		choice := r.Intn(4)
+		switch choice {
+		case 0:
+			if ops.Mul {
+				addExpr(fmt.Sprintf("(%s*%s)", a, exprB))
+			}
+		case 1:
+			if ops.Div {
+				addExpr(fmt.Sprintf("(%s/nullIf(abs(%s),0.000001))", a, exprB))
+			}
+		case 2:
+			if ops.Add {
+				addExpr(fmt.Sprintf("(%s+%s)", a, exprB))
+			}
+		default:
+			if ops.Sub {
+				addExpr(fmt.Sprintf("(%s-%s)", a, exprB))
+			}
+		}
 	}
 	return out
 }

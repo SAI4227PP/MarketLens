@@ -31,6 +31,10 @@ Query params:
 - `seed` optional deterministic generator seed
 - `exchange` optional exchange filter
 - `currency` optional currency filter
+- `graph_depth` graph composition depth for generated feature candidates (default `2`, max `4`)
+- `graph_ratio` share of generated candidates reserved for graph/features (default `0.33`, max `0.95`)
+- `graph_ops` comma-separated graph operators (`add,sub,mul,div,log,sqrt`)
+- `graph_budget` hard cap for graph feature materialization per run (default `600`, capped by `count`)
 
 Response (sample):
 ```json
@@ -124,6 +128,12 @@ Alpha research graph candidate types:
 Graph operators currently used:
 - binary: `+`, `-`, `*`, guarded `/` (with `nullIf`)
 - unary transforms: `log(abs(x)+1)`, `sqrt(abs(x))`
+- depth and operator set are controlled by `graph_depth` and `graph_ops`
+- total graph feature materialization is bounded by `graph_budget`
+
+Feature expression time-series operators:
+- `mean_20d(x)` -> 20-day rolling average window
+- `vol_30d(x)` -> 30-day rolling volatility (`stddevSamp`) window
 
 Model/factor fallback behavior:
 - weighted candidates use `model=weighted` with custom `roe_w/em_w/pe_w`

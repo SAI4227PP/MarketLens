@@ -74,6 +74,10 @@ func AlphaLabRunHandler(w http.ResponseWriter, r *http.Request) {
 		WFTrainMonths: intQueryOrDefault(r, "wf_train_months", 24),
 		WFTestMonths:  intQueryOrDefault(r, "wf_test_months", 6),
 		WFStepMonths:  intQueryOrDefault(r, "wf_step_months", 6),
+		GraphDepth:    intQueryOrDefault(r, "graph_depth", 2),
+		GraphRatio:    floatQueryOrDefault(r, "graph_ratio", 0.33),
+		GraphOps:      strings.TrimSpace(r.URL.Query().Get("graph_ops")),
+		GraphBudget:   intQueryOrDefault(r, "graph_budget", 600),
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("seed")); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
@@ -83,6 +87,18 @@ func AlphaLabRunHandler(w http.ResponseWriter, r *http.Request) {
 	withAlphaLab(w, r, func(ctx context.Context, l *alphalab.AlphaLab) (any, error) {
 		return l.Run(ctx, req)
 	})
+}
+
+func floatQueryOrDefault(r *http.Request, key string, fallback float64) float64 {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return fallback
+	}
+	return v
 }
 
 func AlphaLabStrategiesHandler(w http.ResponseWriter, r *http.Request) {
