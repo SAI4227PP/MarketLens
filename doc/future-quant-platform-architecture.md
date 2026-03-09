@@ -188,7 +188,7 @@ L6 Risk Engine (beta, VaR, ES, tracking error, exposures)
 
 ## 6. Immediate Next Step: Alpha Signal Layer
 
-### 5.1 Proposed table
+### 6.1 Proposed table
 `alpha_signals`
 
 Suggested schema:
@@ -211,13 +211,13 @@ Engine suggestion:
 - `PARTITION BY toYYYYMM(trade_date)`
 - `ORDER BY (strategy, trade_date, exchange, signal, confidence, symbol)`
 
-### 5.2 Proposed signal engine responsibilities
+### 6.2 Proposed signal engine responsibilities
 - read from `factor_rank_intraday` / `factor_rank_daily` / `factor_rank_sector`
 - apply strategy rules and thresholds
 - write deterministic signal snapshots to `alpha_signals`
 - expose API endpoint for latest and historical signals
 
-### 5.3 First strategy templates
+### 6.3 First strategy templates
 - `momentum_top_bottom`
   - long top N by momentum score/rank
   - short bottom N
@@ -299,3 +299,176 @@ The platform works today, but the next scale step needs a formal architecture up
 In short:
 - current system = strong foundation
 - updated architecture = scalable research platform with production-grade strategy lifecycle
+
+---
+
+## 11. Institutional Blueprint (Detailed)
+
+MarketLens is already close to a real quant research platform. The next step is formal adoption of a hedge-fund style multi-layer factor architecture, so strategy development stays fast while data and execution scale safely.
+
+### 11.1 Institutional layer model
+- `L0` Raw Data Layer
+- `L1` Normalized Market Data
+- `L2` Feature Engineering
+- `L3` Factor Layer
+- `L4` Alpha Signals
+- `L5` Portfolio + Risk
+
+### 11.2 L0: Raw data (ingestion)
+Purpose:
+- preserve exact upstream API responses for reproducibility
+
+Current implementation:
+- table: `rest_data`
+- key fields: `provider`, `endpoint`, `exchange`, `symbol`, `payload`, `fetched_at`
+
+Example:
+- `provider=finnhub`, `endpoint=quote`, `exchange=NASDAQ`, `symbol=AAPL`, `payload={...}`
+
+Benefits:
+- replay ingestion
+- audit trail
+- debugging
+
+### 11.3 L1: Normalized market data
+Purpose:
+- transform raw payloads into standardized market records
+
+Current implementation:
+- `ticks`
+- `daily_prices`
+- `daily_returns`
+- `symbol_master`
+
+Example normalized row:
+- `exchange=NASDAQ`, `symbol=AAPL`, `price=190`, `currency=USD`
+
+### 11.4 L2: Feature engineering
+Purpose:
+- compute model inputs (not final investable factors)
+
+Current implementation:
+- `factor_timeseries`
+- `asset_factors_daily`
+- `macro_features_daily`
+- `macro_signals_daily`
+
+Feature examples:
+- `pe`, `pb`, `roe`, `revenue_growth`, `earnings_momentum`, `yield_spread`, `inflation`
+
+### 11.5 L3: Factor layer
+Purpose:
+- transform features into ranking/selection-ready factor structures
+
+Current implementation:
+- `factor_rank_intraday`
+- `factor_rank_daily`
+- `factor_rank_sector`
+
+This is the start of alpha research and candidate selection.
+
+### 11.6 L4: Alpha signals (next missing layer)
+Purpose:
+- generate trade intent from factor ranks
+
+Target examples:
+- long top decile quality
+- short bottom decile value
+- momentum breakout
+
+Proposed storage:
+- `alpha_signals`
+
+Example:
+- `symbol=NVDA`, `signal=LONG`, `confidence=0.82`, `factor=momentum`
+
+Signal flow:
+```text
+factor_ranks
+    |
+    v
+alpha_models
+    |
+    v
+alpha_signals
+```
+
+### 11.7 L5: Portfolio + Risk
+Portfolio construction tasks:
+- portfolio optimization
+- position sizing
+- constraints and limits
+
+Risk tasks:
+- beta, tracking error, VaR, expected shortfall
+- factor and sector exposures
+
+### 11.8 Full institutional target flow
+```text
+                 DATA SOURCES
+ ------------------------------------------------
+  NSE | Finnhub | SEC | FRED | (optional) Crypto
+ ------------------------------------------------
+                    |
+                    v
+              RAW DATA LAYER
+                (rest_data)
+                    |
+                    v
+         NORMALIZED MARKET DATA
+      ticks | daily_prices | daily_returns
+                    |
+                    v
+          FEATURE ENGINEERING
+   factor_timeseries | macro_features
+                    |
+                    v
+               FACTOR LAYER
+   factor_rank_intraday / daily / sector
+                    |
+                    v
+               ALPHA MODELS
+             signal generation
+                    |
+                    v
+           PORTFOLIO CONSTRUCTION
+              optimize weights
+                    |
+                    v
+                 RISK ENGINE
+      beta | VaR | tracking error | exposure
+```
+
+### 11.9 Current status snapshot
+| Layer | Status |
+|---|---|
+| Raw data | `Implemented` |
+| Normalized data | `Implemented` |
+| Feature layer | `Implemented` |
+| Factor layer | `Implemented` |
+| Portfolio engine | `Implemented` |
+| Risk engine | `Implemented` |
+| Alpha signal engine | `Missing` |
+
+### 11.10 Example alpha strategy
+Momentum-style candidate selection:
+```sql
+SELECT symbol
+FROM factor_rank_intraday
+WHERE roe_rank <= 20
+ORDER BY roe_rank
+```
+
+Then:
+- portfolio engine converts candidates/signals into weights
+- risk engine validates portfolio risk before execution
+
+### 11.11 Practical conclusion
+MarketLens already contains most of the institutional stack. The critical upgrade is a dedicated alpha signal layer to complete the research-to-portfolio lifecycle:
+- raw data
+- normalized data
+- features
+- factors
+- alpha signals
+- portfolio
+- risk
