@@ -3,6 +3,7 @@
 ## Endpoint
 - `GET /v1/research/meta-strategy/select`
 - `GET /v1/research/meta-strategy/optimize`
+- `GET /v1/research/strategy-health`
 
 ## Purpose
 Select a deployable subset of strategies from AlphaLab outputs by combining:
@@ -73,10 +74,13 @@ Optimization params:
 - `turnover_lambda` (`>=0`, default `0`)
 - `prev_weights` optional comma-separated weights aligned to selected strategy order
 - `persist` (`true|false`, default `true`): persist final allocation rows to `strategy_allocations`
+- `apply_health` (`true|false`, default `true`): apply Alpha Decay Monitor overlay from latest `strategy_health`
 
 Optimize response includes:
 - selected strategy set (post correlation gate)
 - optimized `weights` by `strategy_id` and ordered `weight_rows`
+- `weights_raw` before decay-health overlay
+- `health_overlay_applied`, `health_overlay`, `disabled_strategies`, `cash_weight`
 - `risk_contribution`
 - top-level `portfolio_expected_return`, `portfolio_volatility`, `portfolio_sharpe`
 - detailed metrics: expected return / volatility / sharpe / turnover / diversification ratio / HHI
@@ -88,6 +92,44 @@ Optimizer writes one row per selected strategy into `strategy_allocations`:
 - `objective`, `weight`
 - `expected_return`, `volatility`, `sharpe`
 - `created_at`
+
+## Alpha Decay Monitor
+Request:
+```http
+GET /v1/research/strategy-health?run_id=alphalab_genetic_20260309_120000&candidate_pool=200&lookback_days=252&persist=true
+```
+
+Response includes per-strategy:
+- `rolling_sharpe_30/60/90/180`
+- AlphaLab research checks: `research_score`, `research_sharpe`, `research_max_drawdown`, `research_capacity`, `research_alpha_decay`, `research_turnover`
+- `live_drawdown`, `drawdown_ratio`, `sharpe_ratio`
+- `decay_slope`, `decay_score`, `health_status`, `allocation_multiplier`
+- `status_reason` (human-readable disable/degrade reason)
+
+Persistence:
+- writes snapshots to `strategy_health` when `persist=true`
+
+Sample response (trimmed):
+```json
+{
+  "run_id": "alphalab_genetic_20260309_120000",
+  "evaluated": 3,
+  "healthy": 1,
+  "degrading": 1,
+  "disabled": 1,
+  "rows": [
+    {
+      "strategy_id": "alphalab_genetic_20260309_120000_007",
+      "rolling_sharpe_90": -0.62,
+      "drawdown_ratio": 3.0,
+      "decay_score": 0.19,
+      "health_status": "disabled",
+      "status_reason": "disabled: rolling_sharpe_90 below -0.5",
+      "allocation_multiplier": 0.0
+    }
+  ]
+}
+```
 
 ## Selection Logic
 1. Load candidate strategies from `alpha_strategies` (optionally filtered by `run_id`).
@@ -105,3 +147,6 @@ Optimizer writes one row per selected strategy into `strategy_allocations`:
 - Correlation uses overlapping dates only across each strategy pair.
 - If no candidates pass constraints, endpoint returns an error.
 - This layer is designed as a strategy-selection bridge between research registry and portfolio construction.
+- Default optimizer behavior applies alpha-decay health state:
+  - `health_status=disabled` -> force strategy effective weight to `0`
+  - `allocation_multiplier<1` -> proportionally downweight degrading strategies

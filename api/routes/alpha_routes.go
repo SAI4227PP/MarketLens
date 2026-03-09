@@ -61,6 +61,8 @@ func AlphaSignalsHandler(w http.ResponseWriter, r *http.Request) {
 		FeatureName: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("feature_name"))),
 		Strategy:    strings.TrimSpace(strings.ToLower(r.URL.Query().Get("strategy"))),
 		Horizon:     strings.TrimSpace(strings.ToLower(r.URL.Query().Get("horizon"))),
+		RunID:       strings.TrimSpace(r.URL.Query().Get("run_id")),
+		ApplyHealth: parseBool(r.URL.Query().Get("apply_health")),
 		Exchange:    strings.TrimSpace(r.URL.Query().Get("exchange")),
 		Currency:    strings.TrimSpace(r.URL.Query().Get("currency")),
 		Sector:      strings.TrimSpace(r.URL.Query().Get("sector")),

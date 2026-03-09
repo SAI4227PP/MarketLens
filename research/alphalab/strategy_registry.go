@@ -284,44 +284,70 @@ func (l *AlphaLab) ListStrategies(ctx context.Context, runID string, limit int) 
 		limit = 1000
 	}
 	q := fmt.Sprintf(`SELECT
-strategy_id,
-run_id,
-strategy_name,
-strategy_hash,
-factor_formula,
-generation,
-parent_a,
-parent_b,
-mutation_rate,
-model,
-effective_factor,
-candidate_factor,
-horizon,
-source_mode,
-period,
-rebalance,
-exchange,
-currency,
-sharpe,
-max_drawdown,
-win_rate,
-annual_return,
-volatility,
-research_score,
-walk_forward,
-window_count,
-train_sharpe,
-test_sharpe_std,
-wf_train_months,
-wf_test_months,
-wf_step_months,
-toString(metadata_json) AS metadata_json,
-toString(created_at) AS created_at
-FROM %s.alpha_strategies
-WHERE ({run_id:String} = '' OR run_id = {run_id:String})
-ORDER BY created_at DESC, research_score DESC
+s.strategy_id,
+s.run_id,
+s.strategy_name,
+s.strategy_hash,
+s.factor_formula,
+s.generation,
+s.parent_a,
+s.parent_b,
+s.mutation_rate,
+s.model,
+s.effective_factor,
+s.candidate_factor,
+s.horizon,
+s.source_mode,
+s.period,
+s.rebalance,
+s.exchange,
+s.currency,
+s.sharpe,
+s.max_drawdown,
+s.win_rate,
+s.annual_return,
+s.volatility,
+s.research_score,
+s.walk_forward,
+s.window_count,
+s.train_sharpe,
+s.test_sharpe_std,
+s.wf_train_months,
+s.wf_test_months,
+s.wf_step_months,
+ifNull(h.health_status, 'unknown') AS health_status,
+ifNull(h.allocation_multiplier, 1.0) AS allocation_multiplier,
+ifNull(h.decay_score, 0.0) AS decay_score,
+ifNull(a.latest_weight, 0.0) AS latest_alloc_weight,
+ifNull(a.optimization_id, '') AS latest_optimization_id,
+toString(s.metadata_json) AS metadata_json,
+toString(s.created_at) AS created_at
+FROM %s.alpha_strategies s
+LEFT JOIN (
+	SELECT
+		run_id,
+		strategy_id,
+		argMax(health_status, updated_at) AS health_status,
+		argMax(allocation_multiplier, updated_at) AS allocation_multiplier,
+		argMax(decay_score, updated_at) AS decay_score
+	FROM %s.strategy_health
+	GROUP BY run_id, strategy_id
+) h
+ON h.run_id = s.run_id AND h.strategy_id = s.strategy_id
+LEFT JOIN (
+	SELECT
+		run_id,
+		strategy_id,
+		argMax(weight, created_at) AS latest_weight,
+		argMax(optimization_id, created_at) AS optimization_id
+	FROM %s.strategy_allocations
+	GROUP BY run_id, strategy_id
+) a
+ON a.run_id = s.run_id AND a.strategy_id = s.strategy_id
+WHERE ({run_id:String} = '' OR s.run_id = {run_id:String})
+ORDER BY s.created_at DESC, s.research_score DESC
 LIMIT {limit:UInt32}
-FORMAT JSONEachRow`, l.cfg.ClickHouseDatabase)
+FORMAT JSONEachRow`, l.cfg.ClickHouseDatabase, l.cfg.ClickHouseDatabase, l.cfg.ClickHouseDatabase)
 	rows, err := l.query.QueryJSONEachRow(ctx, q, map[string]string{
 		"run_id": strings.TrimSpace(runID),
 		"limit":  strconv.Itoa(limit),

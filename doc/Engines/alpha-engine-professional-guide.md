@@ -25,6 +25,8 @@ Purpose:
 - `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
 - `strategy` (optional): `momentum`, `quality`, `value` (default `momentum`)
 - `horizon` (optional): `intraday`, `daily`, `sector` (default `intraday`)
+- `run_id` (required when `apply_health=true`): AlphaLab/MetaStrategy run id for health gating
+- `apply_health` (optional): `true|false` (default `false`); scales/blocks signals from latest `strategy_health`
 - `exchange` (optional): exchange filter (example `NASDAQ`)
 - `currency` (optional): currency filter (example `USD`)
 - `sector` (required when `horizon=sector`)
@@ -112,6 +114,16 @@ Engine/index setup:
   "shortCount": 20,
   "persisted": true,
   "inserted": 40,
+  "healthGate": {
+    "applied": true,
+    "run_id": "alphalab_genetic_20260309_120000",
+    "evaluated": 25,
+    "healthy": 17,
+    "degrading": 6,
+    "disabled": 2,
+    "effective_multiplier": 0.84,
+    "disableAll": false
+  },
   "rows": [
     {
       "as_of": "2026-03-09 10:35:00",
@@ -169,6 +181,8 @@ GET /v1/alpha/signals?source=feature&feature_name=quality_score&exchange=NASDAQ&
 - use `persist=false` for research iteration and dry runs
 - use `persist=true` for downstream portfolio/risk reproducibility
 - for sector mode, keep sector names normalized in upstream factor tables
+- optional health gate can be applied at signal time with `apply_health=true&run_id=...`
+- when health gate is applied, confidence is multiplied by effective health multiplier; if all strategies are disabled, no signals are returned
 - downstream consumers can use alpha universe directly:
   - backtest: `source=alpha`
   - portfolio optimize/backtest: `source=alpha`

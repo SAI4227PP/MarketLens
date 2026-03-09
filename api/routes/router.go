@@ -112,6 +112,8 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/portfolio/backtest", PortfolioBacktestHandler)
 	// Portfolio risk model engine endpoint.
 	mux.HandleFunc("/v1/portfolio/risk", PortfolioRiskHandler)
+	// Risk graph engine endpoint.
+	mux.HandleFunc("/v1/portfolio/risk-graph", PortfolioRiskGraphHandler)
 	// Factor backtest engine endpoint.
 	mux.HandleFunc("/v1/backtest", BacktestHandler)
 	// Factor decay analysis endpoint.
@@ -123,6 +125,8 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/research/meta-strategy/select", MetaStrategySelectHandler)
 	// Meta strategy ensemble optimizer endpoint.
 	mux.HandleFunc("/v1/research/meta-strategy/optimize", MetaStrategyOptimizeHandler)
+	// Alpha decay monitoring endpoint for strategy health.
+	mux.HandleFunc("/v1/research/strategy-health", StrategyHealthHandler)
 	// Feature/factor automation status endpoint.
 	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
 }

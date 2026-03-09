@@ -595,6 +595,26 @@ created_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(created_at)
 ORDER BY (run_id, optimization_id, strategy_id)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.strategy_health (
+strategy_id String CODEC(ZSTD(3)),
+run_id String CODEC(ZSTD(3)),
+rolling_sharpe_30 Float64 CODEC(ZSTD(3)),
+rolling_sharpe_60 Float64 CODEC(ZSTD(3)),
+rolling_sharpe_90 Float64 CODEC(ZSTD(3)),
+rolling_sharpe_180 Float64 CODEC(ZSTD(3)),
+research_sharpe Float64 CODEC(ZSTD(3)),
+live_drawdown Float64 CODEC(ZSTD(3)),
+drawdown_ratio Float64 CODEC(ZSTD(3)),
+sharpe_ratio Float64 CODEC(ZSTD(3)),
+decay_slope Float64 CODEC(ZSTD(3)),
+decay_score Float64 CODEC(ZSTD(3)),
+health_status LowCardinality(String),
+allocation_multiplier Float64 CODEC(ZSTD(3)),
+updated_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(updated_at)
+PARTITION BY toYYYYMM(updated_at)
+ORDER BY (run_id, strategy_id, updated_at)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_definitions (
 factor_name String CODEC(ZSTD(3)),
 formula String CODEC(ZSTD(3)),
@@ -1217,6 +1237,21 @@ FROM base`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS volatility Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS sharpe Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS strategy_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS run_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS rolling_sharpe_30 Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS rolling_sharpe_60 Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS rolling_sharpe_90 Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS rolling_sharpe_180 Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS research_sharpe Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS live_drawdown Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS drawdown_ratio Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS sharpe_ratio Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS decay_slope Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS decay_score Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS health_status LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS allocation_multiplier Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_health ADD COLUMN IF NOT EXISTS updated_at DateTime", c.database),
 	}
 	if err := c.createRestTable(ctx); err != nil {
 		return err
@@ -1427,6 +1462,16 @@ ADD INDEX IF NOT EXISTS idx_strategy_allocations_strategy strategy_id TYPE set(1
 ADD INDEX IF NOT EXISTS idx_strategy_allocations_weight weight TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.strategy_allocations
 ADD INDEX IF NOT EXISTS idx_strategy_allocations_created created_at TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_health
+ADD INDEX IF NOT EXISTS idx_strategy_health_run run_id TYPE set(256) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_health
+ADD INDEX IF NOT EXISTS idx_strategy_health_strategy strategy_id TYPE set(10000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_health
+ADD INDEX IF NOT EXISTS idx_strategy_health_status health_status TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_health
+ADD INDEX IF NOT EXISTS idx_strategy_health_score decay_score TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_health
+ADD INDEX IF NOT EXISTS idx_strategy_health_updated updated_at TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse

@@ -91,11 +91,33 @@ func MetaStrategyOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 		TurnoverLambda: floatQueryOrDefault(r, "turnover_lambda", 0.0),
 		PrevWeights:    strings.TrimSpace(r.URL.Query().Get("prev_weights")),
 		Persist:        true,
+		ApplyHealth:    true,
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("persist")); raw != "" {
+		req.Persist = parseBool(raw)
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("apply_health")); raw != "" {
+		req.ApplyHealth = parseBool(raw)
+	}
+	withMetaStrategyEngine(w, r, func(ctx context.Context, e *metastrategy.Engine) (any, error) {
+		return e.Optimize(ctx, req)
+	})
+}
+
+func StrategyHealthHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	req := metastrategy.HealthRequest{
+		RunID:         strings.TrimSpace(r.URL.Query().Get("run_id")),
+		CandidatePool: intQueryOrDefault(r, "candidate_pool", 200),
+		LookbackDays:  intQueryOrDefault(r, "lookback_days", 252),
+		Persist:       true,
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("persist")); raw != "" {
 		req.Persist = parseBool(raw)
 	}
 	withMetaStrategyEngine(w, r, func(ctx context.Context, e *metastrategy.Engine) (any, error) {
-		return e.Optimize(ctx, req)
+		return e.StrategyHealth(ctx, req)
 	})
 }

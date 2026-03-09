@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"marketlens/data/storage"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,8 @@ type AlphaSignalRequest struct {
 	FeatureName string
 	Strategy    string
 	Horizon     string
+	RunID       string
+	ApplyHealth bool
 	Exchange    string
 	Currency    string
 	Sector      string
@@ -98,6 +101,25 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 	if err != nil {
 		return nil, err
 	}
+	healthGate := map[string]any{
+		"applied": false,
+	}
+	if cfg.ApplyHealth {
+		summary, hErr := a.loadHealthOverlaySummary(ctx, cfg.RunID)
+		if hErr != nil {
+			return nil, hErr
+		}
+		multiplier := clamp01(asFloat64OrZero(summary["effective_multiplier"]))
+		signals = applyHealthToSignals(signals, multiplier)
+		disableAll := multiplier <= 0 || (asFloat64OrZero(summary["evaluated"]) > 0 && asFloat64OrZero(summary["disabled"]) >= asFloat64OrZero(summary["evaluated"]))
+		healthGate = summary
+		healthGate["applied"] = true
+		healthGate["signalMultiplier"] = multiplier
+		healthGate["disableAll"] = disableAll
+		if disableAll {
+			signals = signals[:0]
+		}
+	}
 	longCount, shortCount := countSignalsBySide(signals)
 
 	inserted := 0
@@ -121,6 +143,7 @@ func (a *AlphaEngine) GenerateSignals(ctx context.Context, req AlphaSignalReques
 		"shortCount": shortCount,
 		"persisted": cfg.Persist,
 		"inserted":  inserted,
+		"healthGate": healthGate,
 		"rows":      signals,
 	}, nil
 }
@@ -193,6 +216,25 @@ FORMAT JSONEachRow`, a.cfg.ClickHouseDatabase, strings.Join(parts, "\nUNION ALL\
 	if err != nil {
 		return nil, err
 	}
+	healthGate := map[string]any{
+		"applied": false,
+	}
+	if cfg.ApplyHealth {
+		summary, hErr := a.loadHealthOverlaySummary(ctx, cfg.RunID)
+		if hErr != nil {
+			return nil, hErr
+		}
+		multiplier := clamp01(asFloat64OrZero(summary["effective_multiplier"]))
+		signals = applyHealthToSignals(signals, multiplier)
+		disableAll := multiplier <= 0 || (asFloat64OrZero(summary["evaluated"]) > 0 && asFloat64OrZero(summary["disabled"]) >= asFloat64OrZero(summary["evaluated"]))
+		healthGate = summary
+		healthGate["applied"] = true
+		healthGate["signalMultiplier"] = multiplier
+		healthGate["disableAll"] = disableAll
+		if disableAll {
+			signals = signals[:0]
+		}
+	}
 	longCount, shortCount := countSignalsBySide(signals)
 	inserted := 0
 	if cfg.Persist && len(signals) > 0 {
@@ -214,6 +256,7 @@ FORMAT JSONEachRow`, a.cfg.ClickHouseDatabase, strings.Join(parts, "\nUNION ALL\
 		"shortCount": shortCount,
 		"persisted":  cfg.Persist,
 		"inserted":   inserted,
+		"healthGate": healthGate,
 		"rows":       signals,
 	}, nil
 }
@@ -360,6 +403,10 @@ func normalizeAlphaRequest(req AlphaSignalRequest) (AlphaSignalRequest, error) {
 	cfg.Exchange = strings.ToUpper(strings.TrimSpace(cfg.Exchange))
 	cfg.Currency = strings.ToUpper(strings.TrimSpace(cfg.Currency))
 	cfg.Sector = strings.TrimSpace(cfg.Sector)
+	cfg.RunID = strings.TrimSpace(cfg.RunID)
+	if cfg.ApplyHealth && cfg.RunID == "" {
+		return AlphaSignalRequest{}, errors.New("run_id is required when apply_health=true")
+	}
 	if cfg.Source != "feature" && cfg.Horizon == "sector" && cfg.Sector == "" {
 		return AlphaSignalRequest{}, errors.New("sector is required when horizon=sector")
 	}
@@ -484,4 +531,87 @@ func countSignalsBySide(rows []map[string]any) (longCount, shortCount int) {
 		}
 	}
 	return longCount, shortCount
+}
+
+func (a *AlphaEngine) loadHealthOverlaySummary(ctx context.Context, runID string) (map[string]any, error) {
+	q := fmt.Sprintf(`SELECT
+toString({run_id:String}) AS run_id,
+count() AS evaluated,
+countIf(lowerUTF8(health_status) = 'healthy') AS healthy,
+countIf(lowerUTF8(health_status) = 'degrading') AS degrading,
+countIf(lowerUTF8(health_status) = 'disabled') AS disabled,
+avg(allocation_multiplier) AS avg_multiplier,
+sum(abs(ifNull(alloc.latest_weight, 0.0))) AS alloc_weight_sum,
+sum((ifNull(alloc.latest_weight, 0.0)) * allocation_multiplier) AS alloc_weighted_multiplier_sum,
+toString(max(updated_at)) AS updated_at
+FROM %s.strategy_health h
+LEFT JOIN (
+	SELECT
+		strategy_id,
+		argMax(weight, created_at) AS latest_weight
+	FROM %s.strategy_allocations
+	WHERE run_id = {run_id:String}
+	GROUP BY strategy_id
+) alloc
+ON alloc.strategy_id = h.strategy_id
+WHERE h.run_id = {run_id:String}
+FORMAT JSONEachRow`, a.cfg.ClickHouseDatabase, a.cfg.ClickHouseDatabase)
+	rows, err := a.queryClient.QueryJSONEachRow(ctx, q, map[string]string{
+		"run_id": runID,
+	}, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("no strategy_health rows found for run_id=%s", runID)
+	}
+	row := rows[0]
+	evaluated := asFloat64OrZero(row["evaluated"])
+	if evaluated <= 0 {
+		return nil, fmt.Errorf("no strategy_health rows found for run_id=%s", runID)
+	}
+	weightedSum := asFloat64OrZero(row["alloc_weighted_multiplier_sum"])
+	weightSum := math.Abs(asFloat64OrZero(row["alloc_weight_sum"]))
+	avgMultiplier := asFloat64OrZero(row["avg_multiplier"])
+	effective := avgMultiplier
+	if weightSum > 1e-12 {
+		effective = weightedSum / weightSum
+	}
+	effective = clamp01(effective)
+	return map[string]any{
+		"run_id":                    asString(row["run_id"]),
+		"evaluated":                 evaluated,
+		"healthy":                   asFloat64OrZero(row["healthy"]),
+		"degrading":                 asFloat64OrZero(row["degrading"]),
+		"disabled":                  asFloat64OrZero(row["disabled"]),
+		"avg_multiplier":            avgMultiplier,
+		"effective_multiplier":      effective,
+		"allocation_weight_sum":     weightSum,
+		"last_health_update":        asString(row["updated_at"]),
+	}, nil
+}
+
+func applyHealthToSignals(rows []map[string]any, multiplier float64) []map[string]any {
+	if len(rows) == 0 {
+		return rows
+	}
+	m := clamp01(multiplier)
+	if m >= 0.999 {
+		return rows
+	}
+	for _, row := range rows {
+		row["confidence"] = clamp01(asFloat64OrZero(row["confidence"]) * m)
+		row["health_multiplier"] = m
+	}
+	return rows
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }

@@ -109,6 +109,9 @@ Notes:
 - Walk-forward metrics are persisted both as top-level columns and inside `metadata_json` for compatibility.
 
 Registry endpoint rows include the same top-level strategy fields above plus `metadata_json`.
+It now also includes latest deployment/health fields:
+- `health_status`, `allocation_multiplier`, `decay_score` (from latest `strategy_health`)
+- `latest_alloc_weight`, `latest_optimization_id` (from latest `strategy_allocations`)
 
 `strategy_returns` fields:
 - `strategy_id`, `run_id`, `date`

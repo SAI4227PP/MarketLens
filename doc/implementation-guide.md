@@ -242,13 +242,17 @@ This section tracks production-relevant components currently implemented in this
   - `GET /v1/screener`
   - `GET /v1/screener/cross-asset`
 - Alpha:
-  - `GET /v1/alpha/signals`
+  - `GET /v1/alpha/signals` (supports optional decay-health gate via `apply_health=true&run_id=...`)
 - Backtest:
   - `GET /v1/backtest`
 - Portfolio:
   - `GET /v1/portfolio/optimize`
   - `GET /v1/portfolio/backtest`
-  - `GET /v1/portfolio/risk`
+  - `GET /v1/portfolio/risk` (includes optional Risk Guard limits: `max_var`, `max_drawdown`, `max_beta`, `max_sector_exposure`, `max_position_size`)
+  - `GET /v1/portfolio/risk-graph` (hidden-correlation network across assets/strategies/factors)
+  - strict risk API:
+  - `RiskWithLimits(...)` is required for risk endpoint behavior
+  - request fails unless at least one risk-limit parameter is provided
 - Feature Store:
   - `GET /v1/features?action=definitions|query`
   - `POST /v1/features?action=definitions|compute`
@@ -263,6 +267,7 @@ This section tracks production-relevant components currently implemented in this
 - Meta Strategy:
   - `GET /v1/research/meta-strategy/select`
   - `GET /v1/research/meta-strategy/optimize`
+  - `GET /v1/research/strategy-health`
 - Macro (FRED):
   - `GET /v1/fred/economic`
   - `GET /v1/macro/indicators`
@@ -291,7 +296,7 @@ Runtime execution note:
   - `feature_definitions`, `feature_store`
   - `factor_definitions`, `factor_library_values`, `factor_rank_snapshot`
 - Research/registry:
-  - `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`, `strategy_allocations`
+  - `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`, `strategy_allocations`, `strategy_health`
 
 ### 17.3 Query/Engine Standards in Current Implementation
 - Search engine:
@@ -335,6 +340,8 @@ Runtime execution note:
   - ranks candidate strategies by score/risk/capacity/decay profile
   - enforces pairwise correlation gate using `strategy_returns`
   - outputs deployable low-correlation subset for portfolio layer
+  - applies Alpha Decay overlay from `strategy_health` during optimize (default `apply_health=true`)
+  - auto-disables `health_status=disabled` and scales degrading strategies by `allocation_multiplier`
 
 ### 17.4 ClickHouse Scale and Safety Controls
 - Multi-market correctness:
@@ -395,3 +402,4 @@ Production storage currently includes:
   - `strategy_genomes`
   - `strategy_metrics`
   - `strategy_allocations`
+  - `strategy_health`

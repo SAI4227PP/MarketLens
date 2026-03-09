@@ -125,6 +125,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `strategy_genomes` (genetic lineage store: weights, parents, generation, mutation rate)
 - `strategy_metrics` (research diagnostics history: sharpe/drawdown/win_rate/turnover/capacity/alpha_decay)
 - `strategy_allocations` (meta-strategy optimizer output: per-run strategy weights and portfolio-level stats)
+- `strategy_health` (alpha decay monitor snapshots: rolling sharpes, decay score, status, allocation multiplier)
 
 ---
 

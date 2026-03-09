@@ -47,6 +47,7 @@ type OptimizeRequest struct {
 	TurnoverLambda float64
 	PrevWeights    string
 	Persist        bool
+	ApplyHealth    bool
 }
 
 type Engine struct {
@@ -68,6 +69,9 @@ type strategyRow struct {
 	Capacity      float64
 	AlphaDecay    float64
 	Turnover      float64
+	HealthStatus        string
+	AllocationMultiplier float64
+	DecayScore          float64
 }
 
 func NewWithConfig(cfg Config) *Engine {
@@ -135,6 +139,9 @@ func (e *Engine) Select(ctx context.Context, req SelectRequest) (map[string]any,
 		if len(selected) >= req.SelectN {
 			break
 		}
+		if strings.EqualFold(strings.TrimSpace(c.HealthStatus), "disabled") {
+			continue
+		}
 		if c.Sharpe < req.MinSharpe {
 			continue
 		}
@@ -170,6 +177,9 @@ func (e *Engine) Select(ctx context.Context, req SelectRequest) (map[string]any,
 			"capacity":       x.Capacity,
 			"alpha_decay":    x.AlphaDecay,
 			"turnover":       x.Turnover,
+			"health_status":  x.HealthStatus,
+			"allocation_multiplier": x.AllocationMultiplier,
+			"decay_score":    x.DecayScore,
 		})
 	}
 
@@ -243,6 +253,9 @@ func (e *Engine) Optimize(ctx context.Context, req OptimizeRequest) (map[string]
 		if len(selected) >= selReq.SelectN {
 			break
 		}
+		if strings.EqualFold(strings.TrimSpace(c.HealthStatus), "disabled") {
+			continue
+		}
 		if c.Sharpe < selReq.MinSharpe {
 			continue
 		}
@@ -292,17 +305,72 @@ func (e *Engine) Optimize(ctx context.Context, req OptimizeRequest) (map[string]
 	default:
 		weights = optimizeMaxSharpePGD(mu, cov, req.RiskFreeRate, 1000, 0.03, req.MaxWeight, req.TurnoverLambda, prev)
 	}
-	expReturn, vol, sharpe := portfolioStats(weights, mu, cov, req.RiskFreeRate)
-	rc := riskContributions(weights, cov)
-	turnover := turnover(weights, prev)
-	hhi := herfindahlIndex(weights)
-	divRatio := diversificationRatio(weights, cov)
-	avgCorr := averagePairwiseCorrelation(selected, returnsByID)
-
-	selectedRows := make([]map[string]any, 0, len(selected))
 	selectedByID := make(map[string]strategyRow, len(selected))
 	for _, x := range selected {
 		selectedByID[x.StrategyID] = x
+	}
+	effectiveWeights := make([]float64, len(weights))
+	copy(effectiveWeights, weights)
+	healthOverlay := make([]map[string]any, 0, len(ids))
+	disabledStrategies := make([]string, 0, len(ids))
+	cashWeight := 0.0
+	if req.ApplyHealth {
+		for i, id := range ids {
+			s, ok := selectedByID[id]
+			multiplier := 1.0
+			status := "unknown"
+			decayScore := 0.0
+			if ok {
+				status = strings.TrimSpace(s.HealthStatus)
+				if status == "" {
+					status = "unknown"
+				}
+				decayScore = s.DecayScore
+				if s.AllocationMultiplier > 0 {
+					multiplier = s.AllocationMultiplier
+				}
+				if strings.EqualFold(status, "disabled") {
+					multiplier = 0
+				}
+			}
+			rawW := 0.0
+			if i < len(weights) {
+				rawW = weights[i]
+			}
+			adjW := rawW * multiplier
+			if i < len(effectiveWeights) {
+				effectiveWeights[i] = adjW
+			}
+			if strings.EqualFold(status, "disabled") && rawW > 0 {
+				disabledStrategies = append(disabledStrategies, id)
+			}
+			healthOverlay = append(healthOverlay, map[string]any{
+				"strategy_id":          id,
+				"health_status":        status,
+				"allocation_multiplier": multiplier,
+				"decay_score":          decayScore,
+				"raw_weight":           rawW,
+				"effective_weight":     adjW,
+			})
+		}
+		cashWeight = 1.0 - sumFloat(effectiveWeights)
+		if cashWeight < 0 {
+			cashWeight = 0
+		}
+	}
+	usedWeights := weights
+	if req.ApplyHealth {
+		usedWeights = effectiveWeights
+	}
+	expReturn, vol, sharpe := portfolioStats(usedWeights, mu, cov, req.RiskFreeRate)
+	rc := riskContributions(usedWeights, cov)
+	turnover := turnover(usedWeights, prev)
+	hhi := herfindahlIndex(usedWeights)
+	divRatio := diversificationRatio(usedWeights, cov)
+	avgCorr := averagePairwiseCorrelation(selected, returnsByID)
+
+	selectedRows := make([]map[string]any, 0, len(selected))
+	for _, x := range selected {
 		selectedRows = append(selectedRows, map[string]any{
 			"strategy_id":    x.StrategyID,
 			"strategy_hash":  x.StrategyHash,
@@ -317,22 +385,33 @@ func (e *Engine) Optimize(ctx context.Context, req OptimizeRequest) (map[string]
 			"capacity":       x.Capacity,
 			"alpha_decay":    x.AlphaDecay,
 			"turnover":       x.Turnover,
+			"health_status":  x.HealthStatus,
+			"allocation_multiplier": x.AllocationMultiplier,
+			"decay_score":    x.DecayScore,
 		})
 	}
 	weightRows := make([]map[string]any, 0, len(ids))
 	for i, id := range ids {
 		w := 0.0
+		rawW := 0.0
 		if i < len(weights) {
-			w = weights[i]
+			rawW = weights[i]
+		}
+		if i < len(usedWeights) {
+			w = usedWeights[i]
 		}
 		row := map[string]any{
 			"strategy_id": id,
 			"weight":      w,
+			"raw_weight":  rawW,
 		}
 		if s, ok := selectedByID[id]; ok {
 			row["sharpe"] = s.Sharpe
 			row["research_score"] = s.ResearchScore
 			row["max_drawdown"] = s.MaxDrawdown
+			row["health_status"] = s.HealthStatus
+			row["allocation_multiplier"] = s.AllocationMultiplier
+			row["decay_score"] = s.DecayScore
 		}
 		weightRows = append(weightRows, row)
 	}
@@ -347,7 +426,7 @@ func (e *Engine) Optimize(ctx context.Context, req OptimizeRequest) (map[string]
 
 	optimizationID := fmt.Sprintf("metaopt_%s", time.Now().UTC().Format("20060102_150405"))
 	if req.Persist {
-		if err := e.saveStrategyAllocations(ctx, req.RunID, optimizationID, objective, ids, weights, expReturn, vol, sharpe); err != nil {
+		if err := e.saveStrategyAllocations(ctx, req.RunID, optimizationID, objective, ids, usedWeights, expReturn, vol, sharpe); err != nil {
 			return nil, err
 		}
 	}
@@ -374,10 +453,15 @@ func (e *Engine) Optimize(ctx context.Context, req OptimizeRequest) (map[string]
 		},
 		"selected_rows": selectedRows,
 		"weight_rows":   weightRows,
-		"weights":       vectorByID(ids, weights),
+		"weights":       vectorByID(ids, usedWeights),
+		"weights_raw":   vectorByID(ids, weights),
 		"portfolio_expected_return": expReturn,
 		"portfolio_volatility":      vol,
 		"portfolio_sharpe":          sharpe,
+		"health_overlay_applied": req.ApplyHealth,
+		"health_overlay":         healthOverlay,
+		"disabled_strategies":    disabledStrategies,
+		"cash_weight":            cashWeight,
 		"risk_contribution": vectorByID(ids, rc),
 		"metrics": map[string]any{
 			"expected_return":      expReturn,
@@ -408,7 +492,10 @@ s.annual_return AS annual_return,
 s.volatility AS volatility,
 ifNull(m.capacity, 0.0) AS capacity,
 ifNull(m.alpha_decay, 0.0) AS alpha_decay,
-ifNull(m.turnover, 0.0) AS turnover
+ifNull(m.turnover, 0.0) AS turnover,
+ifNull(h.health_status, 'unknown') AS health_status,
+ifNull(h.allocation_multiplier, 1.0) AS allocation_multiplier,
+ifNull(h.decay_score, 0.0) AS decay_score
 FROM %s.alpha_strategies s
 LEFT JOIN (
 	SELECT
@@ -420,12 +507,23 @@ LEFT JOIN (
 	GROUP BY strategy_hash
 ) m
 ON m.strategy_hash = s.strategy_hash
+LEFT JOIN (
+	SELECT
+		run_id,
+		strategy_id,
+		argMax(health_status, updated_at) AS health_status,
+		argMax(allocation_multiplier, updated_at) AS allocation_multiplier,
+		argMax(decay_score, updated_at) AS decay_score
+	FROM %s.strategy_health
+	GROUP BY run_id, strategy_id
+) h
+ON h.run_id = s.run_id AND h.strategy_id = s.strategy_id
 WHERE ({run_id:String} = '' OR s.run_id = {run_id:String})
 ORDER BY
 	(s.research_score + (0.2 * s.sharpe) - (0.1 * abs(s.max_drawdown)) + (0.1 * ifNull(m.capacity, 0.0)) - (0.1 * ifNull(m.alpha_decay, 0.0))) DESC,
 	s.created_at DESC
 LIMIT {limit:UInt32}
-FORMAT JSONEachRow`, e.cfg.ClickHouseDatabase, e.cfg.ClickHouseDatabase)
+FORMAT JSONEachRow`, e.cfg.ClickHouseDatabase, e.cfg.ClickHouseDatabase, e.cfg.ClickHouseDatabase)
 
 	rows, err := e.query.QueryJSONEachRow(ctx, q, map[string]string{
 		"run_id": strings.TrimSpace(req.RunID),
@@ -450,6 +548,9 @@ FORMAT JSONEachRow`, e.cfg.ClickHouseDatabase, e.cfg.ClickHouseDatabase)
 			Capacity:      asFloat(r["capacity"]),
 			AlphaDecay:    asFloat(r["alpha_decay"]),
 			Turnover:      asFloat(r["turnover"]),
+			HealthStatus:  asString(r["health_status"]),
+			AllocationMultiplier: asFloat(r["allocation_multiplier"]),
+			DecayScore:    asFloat(r["decay_score"]),
 		})
 	}
 	return out, nil
@@ -1134,4 +1235,12 @@ func maxFloat(a, b float64) float64 {
 
 func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func sumFloat(values []float64) float64 {
+	out := 0.0
+	for _, v := range values {
+		out += v
+	}
+	return out
 }
