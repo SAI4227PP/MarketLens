@@ -39,6 +39,7 @@ Content-Type: application/json
 
 Notes:
 - `factor_name`: lowercase snake_case
+- `factor_name` is treated as unique (upsert semantics: replace existing definition for same name)
 - `frequency`: currently `daily`
 - `source_table`: currently `factor_snapshot`
 - `neutralize`: `none` or `sector`
@@ -65,3 +66,4 @@ Compute behavior:
 - `factor_library_values`
 
 These tables are created by ClickHouse `Setup()`.
+- Reads use deduplicated `factor_definitions` rows (`FINAL`) so accidental duplicate versions are not returned.

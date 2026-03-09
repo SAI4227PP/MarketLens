@@ -69,6 +69,12 @@ func (f *FactorLibraryEngine) UpsertDefinition(ctx context.Context, def FactorDe
 	if err := validateFormula(cfg.Formula); err != nil {
 		return nil, err
 	}
+	if err := f.queryClient.Execute(ctx, fmt.Sprintf(`ALTER TABLE %s.factor_definitions DELETE
+WHERE factor_name = {factor_name:String}`, f.cfg.ClickHouseDatabase), map[string]string{
+		"factor_name": cfg.FactorName,
+	}, nil); err != nil {
+		return nil, err
+	}
 	q := fmt.Sprintf(`INSERT INTO %s.factor_definitions
 (
 factor_name, formula, frequency, category, source_table, enabled, normalize, neutralize, lookback_window, created_at, updated_at
@@ -119,6 +125,7 @@ lookback_window,
 toString(created_at) AS created_at,
 toString(updated_at) AS updated_at
 FROM %s.factor_definitions
+FINAL
 WHERE %s
 ORDER BY updated_at DESC, factor_name ASC
 FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase, where)
@@ -319,6 +326,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
 func (f *FactorLibraryEngine) computeAllEnabled(ctx context.Context, req FactorComputeRequest) (map[string]any, error) {
 	q := fmt.Sprintf(`SELECT factor_name
 FROM %s.factor_definitions
+FINAL
 WHERE enabled = 1
 ORDER BY updated_at DESC, factor_name ASC
 FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
@@ -379,6 +387,7 @@ normalize,
 neutralize,
 lookback_window
 FROM %s.factor_definitions
+FINAL
 WHERE factor_name = {factor_name:String}
 AND enabled = 1
 ORDER BY updated_at DESC

@@ -18,8 +18,8 @@ type ClickHouseRecordStore struct {
 	database  string
 	restTable string
 	client    *http.Client
-	tickMu    sync.Mutex
-	tickReady map[string]struct{}
+	tickReady sync.Map // table -> struct{}
+	tickInit  sync.Map // table -> *sync.Mutex
 }
 
 type ClickHouseTick struct {
@@ -53,7 +53,6 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 		database:  database,
 		restTable: restTable,
 		client:    &http.Client{Timeout: 15 * time.Second},
-		tickReady: make(map[string]struct{}),
 	}
 }
 
@@ -501,6 +500,52 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(trade_date)
 ORDER BY (strategy, trade_date, exchange, signal, confidence, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.alpha_strategies (
+strategy_id String CODEC(ZSTD(3)),
+run_id String CODEC(ZSTD(3)),
+strategy_name String CODEC(ZSTD(3)),
+strategy_hash String CODEC(ZSTD(3)),
+factor_formula String CODEC(ZSTD(3)),
+model LowCardinality(String),
+effective_factor LowCardinality(String),
+candidate_factor LowCardinality(String),
+horizon LowCardinality(String),
+source_mode LowCardinality(String),
+period LowCardinality(String),
+rebalance LowCardinality(String),
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+sharpe Float64 CODEC(ZSTD(3)),
+max_drawdown Float64 CODEC(ZSTD(3)),
+win_rate Float64 CODEC(ZSTD(3)),
+annual_return Float64 CODEC(ZSTD(3)),
+volatility Float64 CODEC(ZSTD(3)),
+research_score Float64 CODEC(ZSTD(3)),
+walk_forward UInt8,
+window_count UInt16,
+train_sharpe Float64 CODEC(ZSTD(3)),
+test_sharpe_std Float64 CODEC(ZSTD(3)),
+wf_train_months UInt16,
+wf_test_months UInt16,
+wf_step_months UInt16,
+metadata_json JSON,
+created_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(created_at)
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (run_id, research_score, strategy_id)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.strategy_returns (
+strategy_id String CODEC(ZSTD(3)),
+run_id String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+ret Float64 CODEC(ZSTD(3)),
+drawdown Float64 CODEC(ZSTD(3)),
+equity Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (strategy_id, date, run_id)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_definitions (
 factor_name String CODEC(ZSTD(3)),
 formula String CODEC(ZSTD(3)),
@@ -553,7 +598,7 @@ feature_value Float64 CODEC(ZSTD(3)),
 ts DateTime CODEC(Delta(4), ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
-PARTITION BY toYYYYMM(date)
+PARTITION BY (toYYYYMM(date), exchange)
 ORDER BY (symbol, feature_name, date, exchange, currency)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
@@ -830,7 +875,7 @@ pb,
 roe,
 price,
 market_cap,
-sector,
+ifNull(sector, 'unknown') AS sector,
 industry,
 country,
 debt_to_equity,
@@ -843,9 +888,21 @@ earnings_momentum,
 	0.2 * revenue_growth +
 	0.2 * ifNull(earnings_momentum, 0) -
 	0.1 * pe
-) AS score,
+) AS raw_score,
 now() AS ingested_at
 FROM %s.factor_snapshot
+),
+sector_neutralized AS (
+SELECT
+	*,
+	raw_score - avg(raw_score) OVER (
+		PARTITION BY exchange, currency, bucket, sector
+	) AS sector_neutral_score,
+	ntile(10) OVER (
+		PARTITION BY exchange, currency, bucket
+		ORDER BY if(market_cap > 0, log10(market_cap), 0)
+	) AS market_cap_bucket
+FROM base
 )
 SELECT
 exchange,
@@ -869,9 +926,11 @@ toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket ORDER BY pe 
 toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket ORDER BY roe DESC, symbol ASC)) AS roe_rank,
 toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket ORDER BY pb ASC, symbol ASC)) AS pb_rank,
 toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket, sector ORDER BY roe DESC, symbol ASC)) AS sector_roe_rank,
-score,
+sector_neutral_score - avg(sector_neutral_score) OVER (
+	PARTITION BY exchange, currency, bucket, market_cap_bucket
+) AS score,
 ingested_at
-FROM base`, c.database, c.database, c.database),
+FROM sector_neutralized`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_rank_daily
 TO %s.factor_rank_daily AS
 WITH base AS (
@@ -885,7 +944,7 @@ pb,
 roe,
 price,
 market_cap,
-sector,
+ifNull(sector, 'unknown') AS sector,
 industry,
 country,
 debt_to_equity,
@@ -898,9 +957,21 @@ earnings_momentum,
 	0.2 * revenue_growth +
 	0.2 * ifNull(earnings_momentum, 0) -
 	0.1 * pe
-) AS score,
+) AS raw_score,
 now() AS ingested_at
 FROM %s.factor_snapshot
+),
+sector_neutralized AS (
+SELECT
+	*,
+	raw_score - avg(raw_score) OVER (
+		PARTITION BY exchange, currency, date, sector
+	) AS sector_neutral_score,
+	ntile(10) OVER (
+		PARTITION BY exchange, currency, date
+		ORDER BY if(market_cap > 0, log10(market_cap), 0)
+	) AS market_cap_bucket
+FROM base
 )
 SELECT
 exchange,
@@ -922,9 +993,11 @@ earnings_momentum,
 toUInt32(row_number() OVER (PARTITION BY exchange, currency, date ORDER BY pe ASC, symbol ASC)) AS pe_rank,
 toUInt32(row_number() OVER (PARTITION BY exchange, currency, date ORDER BY roe DESC, symbol ASC)) AS roe_rank,
 toUInt32(row_number() OVER (PARTITION BY exchange, currency, date ORDER BY pb ASC, symbol ASC)) AS pb_rank,
-score,
+sector_neutral_score - avg(sector_neutral_score) OVER (
+	PARTITION BY exchange, currency, date, market_cap_bucket
+) AS score,
 ingested_at
-FROM base`, c.database, c.database, c.database),
+FROM sector_neutralized`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_rank_sector
 TO %s.factor_rank_sector AS
 WITH base AS (
@@ -1025,6 +1098,42 @@ FROM base`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS roe_rank UInt32", c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS pb_rank UInt32", c.database),
 		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS sector_roe_rank UInt32", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS strategy_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS run_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS strategy_name String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS strategy_hash String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS factor_formula String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS model LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS effective_factor LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS candidate_factor LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS horizon LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS source_mode LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS period LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS rebalance LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS exchange LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS currency LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS sharpe Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS max_drawdown Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS win_rate Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS annual_return Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS volatility Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS research_score Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS walk_forward UInt8", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS window_count UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS train_sharpe Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS test_sharpe_std Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS wf_train_months UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS wf_test_months UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS wf_step_months UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS metadata_json JSON", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS strategy_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS run_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS date Date", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS ret Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS drawdown Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS equity Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS ingested_at DateTime", c.database),
 	}
 	if err := c.createRestTable(ctx); err != nil {
 		return err
@@ -1136,6 +1245,82 @@ ADD INDEX IF NOT EXISTS idx_trade_date trade_date TYPE minmax GRANULARITY 4`, c.
 ADD INDEX IF NOT EXISTS idx_strategy strategy TYPE set(32) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
 ADD INDEX IF NOT EXISTS idx_signal signal TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
+ADD INDEX IF NOT EXISTS idx_horizon horizon TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
+ADD PROJECTION IF NOT EXISTS alpha_signals_date_projection
+(
+SELECT trade_date, exchange, currency, strategy, signal, confidence, score, symbol, horizon
+ORDER BY (trade_date, exchange, currency, strategy, signal, confidence, symbol)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_run run_id TYPE set(256) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_hash strategy_hash TYPE set(10000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_score research_score TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_created created_at TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_walk_forward walk_forward TYPE set(2) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_effective_factor effective_factor TYPE set(128) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_period period TYPE set(16) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_rebalance rebalance TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD PROJECTION IF NOT EXISTS alpha_lab_listing_projection
+(
+SELECT
+run_id,
+strategy_id,
+strategy_name,
+strategy_hash,
+model,
+effective_factor,
+candidate_factor,
+period,
+rebalance,
+exchange,
+currency,
+research_score,
+created_at
+ORDER BY (run_id, created_at, research_score, strategy_id)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD PROJECTION IF NOT EXISTS alpha_lab_factor_projection
+(
+SELECT
+effective_factor,
+walk_forward,
+created_at,
+research_score,
+run_id,
+strategy_id,
+strategy_name
+ORDER BY (effective_factor, walk_forward, created_at, research_score, run_id, strategy_id)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_returns
+ADD INDEX IF NOT EXISTS idx_strategy_returns_date date TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_returns
+ADD INDEX IF NOT EXISTS idx_strategy_returns_run run_id TYPE set(256) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_returns
+ADD INDEX IF NOT EXISTS idx_strategy_returns_ret ret TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_returns
+ADD PROJECTION IF NOT EXISTS strategy_returns_timeseries_projection
+(
+SELECT strategy_id, run_id, date, ret, drawdown, equity
+ORDER BY (strategy_id, date, run_id)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
+MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
+MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
+MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
+MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
 ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
@@ -1228,7 +1413,7 @@ func (c *ClickHouseRecordStore) migrateFeatureStoreOrderKeyIfEnabled(ctx context
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     30 * time.Second,
 	})
-	checkQ := `SELECT sorting_key
+	checkQ := `SELECT sorting_key, partition_key
 FROM system.tables
 WHERE database = {database:String}
 AND name = 'feature_store'
@@ -1244,10 +1429,13 @@ FORMAT JSONEachRow`
 		return nil
 	}
 	sortingKey := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rows[0]["sorting_key"])))
+	partitionKey := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rows[0]["partition_key"])))
 	symbolIdx := strings.Index(sortingKey, "symbol")
 	featureIdx := strings.Index(sortingKey, "feature_name")
 	dateIdx := strings.Index(sortingKey, "date")
-	if symbolIdx >= 0 && featureIdx > symbolIdx && dateIdx > featureIdx {
+	sortingKeyOK := symbolIdx >= 0 && featureIdx > symbolIdx && dateIdx > featureIdx
+	partitionKeyOK := strings.Contains(partitionKey, "toyyyymm(date)") && strings.Contains(partitionKey, "exchange")
+	if sortingKeyOK && partitionKeyOK {
 		return nil
 	}
 
@@ -1268,7 +1456,7 @@ feature_value Float64 CODEC(ZSTD(3)),
 ts DateTime CODEC(Delta(4), ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
-PARTITION BY toYYYYMM(date)
+PARTITION BY (toYYYYMM(date), exchange)
 ORDER BY (symbol, feature_name, date, exchange, currency)
 SETTINGS index_granularity = 8192`, c.database, tmpTable)
 	if err := c.exec(ctx, createTmpQ, nil); err != nil {
@@ -1314,9 +1502,6 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 }
 
 func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick ClickHouseTick) error {
-	if table == "" {
-		table = "ticks"
-	}
 	tick.Symbol = strings.ToUpper(strings.TrimSpace(tick.Symbol))
 	tick.Exchange = strings.ToUpper(strings.TrimSpace(tick.Exchange))
 	tick.Source = strings.ToLower(strings.TrimSpace(tick.Source))
@@ -1327,6 +1512,7 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	if tick.Currency == "" {
 		tick.Currency = defaultCurrencyFromSource(tick.Source)
 	}
+	table = resolveTickTable(table, tick.Exchange)
 	if err := c.ensureTickTableOnce(ctx, table); err != nil {
 		return err
 	}
@@ -1336,6 +1522,51 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", c.database, table)
 	return c.exec(ctx, query, append(b, '\n'))
+}
+
+func resolveTickTable(table, exchange string) string {
+	t := strings.TrimSpace(table)
+	if t != "" && !strings.EqualFold(t, "auto") {
+		return t
+	}
+	if !envBoolOrDefault("CLICKHOUSE_TICKS_SPLIT_BY_EXCHANGE", false) && !strings.EqualFold(t, "auto") {
+		return "ticks"
+	}
+	return tickTableForExchange(exchange)
+}
+
+func tickTableForExchange(exchange string) string {
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	switch ex {
+	case "NSE", "BSE":
+		return "ticks_nse"
+	case "NASDAQ", "NYSE", "AMEX", "ARCA":
+		return "ticks_nasdaq"
+	default:
+		if ex == "" {
+			return "ticks_other"
+		}
+		return "ticks_" + sanitizeTableSuffix(strings.ToLower(ex))
+	}
+}
+
+func sanitizeTableSuffix(raw string) string {
+	if raw == "" {
+		return "other"
+	}
+	var b strings.Builder
+	for _, ch := range raw {
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteRune(ch)
+			continue
+		}
+		b.WriteByte('_')
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "other"
+	}
+	return out
 }
 
 func defaultExchangeFromSource(source string) string {
@@ -1406,20 +1637,24 @@ func normalizeRecordDimensions(record MarketDataRecord) (string, string, string)
 }
 
 func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table string) error {
-	c.tickMu.Lock()
-	if _, ok := c.tickReady[table]; ok {
-		c.tickMu.Unlock()
+	if _, ok := c.tickReady.Load(table); ok {
 		return nil
 	}
-	c.tickMu.Unlock()
+
+	lockAny, _ := c.tickInit.LoadOrStore(table, &sync.Mutex{})
+	tableLock := lockAny.(*sync.Mutex)
+	tableLock.Lock()
+	defer tableLock.Unlock()
+
+	if _, ok := c.tickReady.Load(table); ok {
+		return nil
+	}
 
 	if err := c.EnsureTickTable(ctx, table); err != nil {
 		return err
 	}
 
-	c.tickMu.Lock()
-	c.tickReady[table] = struct{}{}
-	c.tickMu.Unlock()
+	c.tickReady.Store(table, struct{}{})
 	return nil
 }
 
@@ -1441,6 +1676,7 @@ quality String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
 ORDER BY (exchange, symbol, event_time, sequence)
+TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192`, c.database, table)
 	return c.exec(ctx, query, nil)
 }
@@ -1552,7 +1788,11 @@ func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Contex
 	}
 	targetTable := strings.TrimSpace(os.Getenv("CLICKHOUSE_TICKS_TABLE"))
 	if targetTable == "" {
-		targetTable = "ticks"
+		if envBoolOrDefault("CLICKHOUSE_TICKS_SPLIT_BY_EXCHANGE", false) {
+			targetTable = "auto"
+		} else {
+			targetTable = "ticks"
+		}
 	}
 	kafkaTable := strings.TrimSpace(os.Getenv("CLICKHOUSE_KAFKA_TICKS_TABLE"))
 	if kafkaTable == "" {
@@ -1561,10 +1801,6 @@ func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Contex
 	consumerGroup := strings.TrimSpace(os.Getenv("CLICKHOUSE_KAFKA_GROUP"))
 	if consumerGroup == "" {
 		consumerGroup = "marketlens_clickhouse_ticks"
-	}
-
-	if err := c.EnsureTickTable(ctx, targetTable); err != nil {
-		return err
 	}
 
 	createKafkaTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
@@ -1601,6 +1837,45 @@ SETTINGS
 		return err
 	}
 
+	if strings.EqualFold(strings.TrimSpace(targetTable), "auto") {
+		nseTable := tickTableForExchange("NSE")
+		nasdaqTable := tickTableForExchange("NASDAQ")
+		otherTable := "ticks_other"
+		for _, tbl := range []string{nseTable, nasdaqTable, otherTable} {
+			if err := c.EnsureTickTable(ctx, tbl); err != nil {
+				return err
+			}
+		}
+		mvNSE := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
+TO %s.%s AS
+SELECT
+symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+FROM %s.%s
+WHERE upperUTF8(exchange) IN ('NSE', 'BSE')`, c.database, kafkaTable, nseTable, c.database, nseTable, c.database, kafkaTable)
+		if err := c.exec(ctx, mvNSE, nil); err != nil {
+			return err
+		}
+		mvUS := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
+TO %s.%s AS
+SELECT
+symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+FROM %s.%s
+WHERE upperUTF8(exchange) IN ('NASDAQ', 'NYSE', 'AMEX', 'ARCA')`, c.database, kafkaTable, nasdaqTable, c.database, nasdaqTable, c.database, kafkaTable)
+		if err := c.exec(ctx, mvUS, nil); err != nil {
+			return err
+		}
+		mvOther := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
+TO %s.%s AS
+SELECT
+symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+FROM %s.%s
+WHERE upperUTF8(exchange) NOT IN ('NSE', 'BSE', 'NASDAQ', 'NYSE', 'AMEX', 'ARCA')`, c.database, kafkaTable, otherTable, c.database, otherTable, c.database, kafkaTable)
+		return c.exec(ctx, mvOther, nil)
+	}
+
+	if err := c.EnsureTickTable(ctx, targetTable); err != nil {
+		return err
+	}
 	createMV := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT

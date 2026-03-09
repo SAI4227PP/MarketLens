@@ -58,9 +58,13 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		symbols = strings.TrimSpace(r.URL.Query().Get("strategy_ids"))
+	}
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	useAlpha := strings.EqualFold(source, "alpha")
 	useFeature := strings.EqualFold(source, "feature")
+	useStrategy := strings.EqualFold(source, "strategy")
 	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
@@ -68,7 +72,7 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	alphaN := intQueryOrDefault(r, "alpha_n", 20)
 	featureN := intQueryOrDefault(r, "feature_n", alphaN)
-	if !useAlpha && !useFeature && symbols == "" {
+	if !useAlpha && !useFeature && !useStrategy && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
@@ -134,7 +138,7 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			symbols = resolved
 		}
-		return e.Optimize(ctx, symbols, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight, transactionCostLambda, prevWeights)
+		return e.Optimize(ctx, symbols, source, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight, transactionCostLambda, prevWeights)
 	})
 }
 
@@ -143,9 +147,13 @@ func PortfolioBacktestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		symbols = strings.TrimSpace(r.URL.Query().Get("strategy_ids"))
+	}
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	useAlpha := strings.EqualFold(source, "alpha")
 	useFeature := strings.EqualFold(source, "feature")
+	useStrategy := strings.EqualFold(source, "strategy")
 	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
@@ -153,7 +161,7 @@ func PortfolioBacktestHandler(w http.ResponseWriter, r *http.Request) {
 	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	alphaN := intQueryOrDefault(r, "alpha_n", 20)
 	featureN := intQueryOrDefault(r, "feature_n", alphaN)
-	if !useAlpha && !useFeature && symbols == "" {
+	if !useAlpha && !useFeature && !useStrategy && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
@@ -195,6 +203,6 @@ func PortfolioBacktestHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			symbols = resolved
 		}
-		return e.Backtest(ctx, symbols, weights, period, rebalance, initialCapital, riskFreeRate)
+		return e.Backtest(ctx, symbols, source, weights, period, rebalance, initialCapital, riskFreeRate)
 	})
 }

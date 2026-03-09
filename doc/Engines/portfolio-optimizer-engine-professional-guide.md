@@ -5,9 +5,10 @@
 - `GET /v1/portfolio/backtest`
 
 ## Query Params
-- `symbols` (required unless `source=alpha|feature`; comma-separated, at least 2)
+- `symbols` (required unless `source=alpha|feature|strategy`; comma-separated, at least 2)
 - symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
-- `source` (optional): `manual` (default), `alpha`, or `feature`
+- `source` (optional): `manual` (default), `alpha`, `feature`, or `strategy`
+- `strategy_ids` (optional alias for `symbols` when `source=strategy`; comma-separated strategy ids from `strategy_returns`)
 - `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
 - `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
 - `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
@@ -138,9 +139,10 @@ Response:
 ## Portfolio Backtest
 
 ### Query Params
-- `symbols` (required unless `source=alpha|feature`; comma-separated, at least 2)
+- `symbols` (required unless `source=alpha|feature|strategy`; comma-separated, at least 2; at least 1 for `source=strategy`)
 - symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
-- `source` (optional): `manual` (default), `alpha`, or `feature`
+- `source` (optional): `manual` (default), `alpha`, `feature`, or `strategy`
+- `strategy_ids` (optional alias for `symbols` when `source=strategy`; comma-separated strategy ids from `strategy_returns`)
 - `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
 - `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
 - `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
@@ -208,6 +210,7 @@ Response:
 - Returns are computed from aligned `daily_returns` rows across all requested symbols.
 - In `source=alpha` mode, the symbol set is resolved from latest `alpha_signals` LONG rows before return alignment.
 - In `source=feature` mode, the symbol set is resolved from latest `feature_store` rows for the selected `feature_name` before return alignment.
+- In `source=strategy` mode, returns are pulled directly from `strategy_returns` by `strategy_id` (response `sourceMode: "strategy_returns"`).
 - Weights drift with relative performance between rebalance dates, then reset to target weights on rebalance dates.
 - `performance.sharpe` uses annualized mean return (not CAGR) and annualized volatility from portfolio daily returns.
 - `performance.sortino` is included and uses downside deviation relative to `risk_free_rate`.

@@ -35,6 +35,7 @@ Engine-specific implementation references:
 - [FRED Engine Guide](c:\MarketLens\doc\Engines\fred-engine-professional-guide.md)
 - [Factor Library Engine Guide](c:\MarketLens\doc\Engines\factor-library-engine-professional-guide.md)
 - [Feature Store Engine Guide](c:\MarketLens\doc\Engines\feature-store-engine-professional-guide.md)
+- [Alpha Research Lab Guide](c:\MarketLens\doc\Engines\alpha-research-lab-guide.md)
 - [Nasdaq Engine Guide](c:\MarketLens\doc\Engines\nasdaq-engine-professional-guide.md)
 - [Portfolio Engine Guide](c:\MarketLens\doc\Engines\portfolio-optimizer-engine-professional-guide.md)
 - [Risk Engine Guide](c:\MarketLens\doc\Engines\risk-engine-professional-guide.md)
@@ -84,7 +85,8 @@ Rust runtime env knobs:
 - `MARKETLENS_WRITE_CLICKHOUSE` (default `false`)
 - `CLICKHOUSE_ENDPOINT` (default `http://localhost:8123`)
 - `CLICKHOUSE_DATABASE` (default `marketlens`)
-- `CLICKHOUSE_TICKS_TABLE` (default `ticks`)
+- `CLICKHOUSE_TICKS_TABLE` (default `ticks`; set `auto` to route by exchange)
+- `CLICKHOUSE_TICKS_SPLIT_BY_EXCHANGE` (default `false`; when `true`, routes to `ticks_nse`, `ticks_nasdaq`, `ticks_other`)
 
 Feature/factor automation knobs:
 - `FEATURE_AUTOMATION_ENABLED` (default `false`)
@@ -134,6 +136,8 @@ Feature/factor automation knobs:
   - `/v1/portfolio/risk` (supports `source=feature`, `feature_name=`, `feature_n=`)
   - `/v1/backtest` (supports `source=alpha|feature`, `feature_name=` for feature mode)
   - `/v1/backtest/decay` (supports `source=alpha|feature`, `feature_name=` for feature mode)
+  - `/v1/research/alpha-lab/run` (POST; auto-generate/evaluate/rank/persist strategies)
+  - `/v1/research/alpha-lab/strategies` (GET; list persisted research strategies)
   - `/v1/screener` (supports `source=feature`, `feature_name=`, `exchange=`, `currency=`)
   - `/v1/screener/cross-asset`
 - Macro (FRED):

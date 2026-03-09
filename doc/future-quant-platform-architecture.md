@@ -42,7 +42,7 @@ Purpose:
 - standardize market data dimensions (`exchange`, `currency`, `symbol`)
 
 Current tables/components:
-- `ticks`
+- tick tables (`ticks` or split mode: `ticks_nse`, `ticks_nasdaq`, `ticks_other`)
 - `daily_prices`
 - `daily_returns`
 - `symbol_master`
@@ -119,7 +119,7 @@ Connectors (Finnhub / NSE / SEC / FRED)
                 v
 ClickHouseRecordStore
   - Save()      -> rest_data
-  - SaveTick()  -> ticks
+  - SaveTick()  -> tick tables (single or exchange-split)
   - Setup()     -> tables, MVs, indexes, projections
                 |
                 v
@@ -137,7 +137,7 @@ ClickHouse Query Serving
 - Raw:
   - `rest_data`
 - Market normalized:
-  - `ticks`, `daily_prices`, `daily_returns`, `symbol_master`
+  - tick tables + `daily_prices`, `daily_returns`, `symbol_master`
 - Features:
   - `factor_timeseries`, `asset_factors_daily`, `macro_features_daily`, `macro_signals_daily`
 - Factors/ranks:
@@ -166,7 +166,7 @@ Data Sources (NSE, Finnhub, SEC, FRED, etc.)
 L0 Raw Data (rest_data)
                 |
                 v
-L1 Normalized Market Data (ticks, daily_prices, daily_returns, symbol_master)
+L1 Normalized Market Data (tick tables, daily_prices, daily_returns, symbol_master)
                 |
                 v
 L2 Feature Engineering (factor_timeseries, macro_features, asset_factors)
@@ -335,7 +335,7 @@ Purpose:
 - transform raw payloads into standardized market records
 
 Current implementation:
-- `ticks`
+- tick tables (`ticks` single mode, or exchange-split tables)
 - `daily_prices`
 - `daily_returns`
 - `symbol_master`
@@ -416,7 +416,7 @@ Risk tasks:
                     |
                     v
          NORMALIZED MARKET DATA
-      ticks | daily_prices | daily_returns
+      tick tables | daily_prices | daily_returns
                     |
                     v
           FEATURE ENGINEERING

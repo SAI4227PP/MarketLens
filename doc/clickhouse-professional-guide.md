@@ -23,14 +23,15 @@ Connectors/Engines
 +-------------------------------+
 | ClickHouseRecordStore         |
 | - Save()      -> rest_data    |
-| - SaveTick()  -> ticks table  |
+| - SaveTick()  -> tick table(s)|
 | - Setup()     -> DDL + MVs    |
 +-------------------------------+
       |
       +---- direct HTTP INSERT (JSONEachRow)
       |
       +---- optional Kafka pipeline (env-driven)
-              ticks_kafka -> MV -> ticks
+              ticks_kafka -> MV -> ticks (single mode)
+              ticks_kafka -> MV -> ticks_nse/ticks_nasdaq/ticks_other (split mode)
 ```
 
 Query path:
@@ -53,12 +54,16 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
   - Creates tick table schema (`exchange`, `currency`, event fields).
 - `(*ClickHouseRecordStore).ensureTickTableOnce(ctx, table)`
   - Ensures a tick table once per process/table to avoid repeated DDL checks.
+  - Uses `sync.Map` + per-table mutex locking to prevent concurrent initialization races.
 
 ### 3.2 Ingestion
 - `(*ClickHouseRecordStore).Save(ctx, record)`
   - Persists normalized REST records with inferred `exchange/currency` when missing.
 - `(*ClickHouseRecordStore).SaveTick(ctx, table, tick)`
   - Normalizes symbol/exchange/source/currency and inserts ticks.
+  - Supports table routing mode:
+    - explicit table (`ticks`, `ticks_nse`, etc.)
+    - `auto` table: routes by exchange (`NSE/BSE -> ticks_nse`, US exchanges -> `ticks_nasdaq`, else `ticks_other`)
 - `(*ClickHouseRecordStore).setupKafkaTickPipelineFromEnv(ctx)`
   - Configures Kafka table + MV to ingest ticks asynchronously when env vars are present.
 - `(*ClickHouseRecordStore).exec(ctx, query, body)`
@@ -84,7 +89,9 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 
 ### 4.1 Raw/Operational
 - `rest_data`: full REST payload archive with dimensions.
-- `ticks`: normalized event stream (`symbol/exchange/currency/source/event_type/...`).
+- Tick stream tables:
+  - single-table mode: `ticks`
+  - split mode: `ticks_nse`, `ticks_nasdaq`, `ticks_other` (+ dynamic `ticks_<exchange>` for unknown exchanges)
 
 ### 4.2 Factor/Fundamental
 - `fundamentals_timeseries`
@@ -94,6 +101,9 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `factor_snapshot`
 - `factor_rank_snapshot`
 - `factor_rank_intraday` (precomputed intraday screener score)
+- `factor_rank_daily` (precomputed daily screener score)
+- `factor_rank_sector` (sector-relative screener score/ranks)
+- `feature_store` (feature repository; partitioned by `(toYYYYMM(date), exchange)`)
 
 ### 4.3 Market/Return/Macro
 - `daily_prices`
@@ -110,6 +120,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `earnings_analytics`
 - `latest_market_cap`
 - `symbol_master`
+- `strategy_returns` (daily strategy performance timeseries: return/drawdown/equity)
 
 ---
 
@@ -178,6 +189,7 @@ Note:
   - `AND currency = {currency:String}`
 - Partition/order keys must include exchange for symbol collision safety.
 - Never assume symbol uniqueness across markets.
+- `feature_store` specifically uses `PARTITION BY (toYYYYMM(date), exchange)` to improve multi-exchange pruning.
 ---
 
 ## 8. Performance Practices
@@ -196,6 +208,7 @@ Note:
   - `KAFKA_BROKERS`
   - `KAFKA_TOPIC_PREFIX` / `KAFKA_TICKS_TOPIC`
   - `CLICKHOUSE_TICKS_TABLE`
+  - `CLICKHOUSE_TICKS_SPLIT_BY_EXCHANGE`
   - `CLICKHOUSE_KAFKA_TICKS_TABLE`
   - `CLICKHOUSE_KAFKA_GROUP`
 - Monitor:
@@ -299,7 +312,10 @@ ADD PROJECTION fast_screen
   - `mv_factor_rank_intraday` materialized view
   - `factor_rank_daily` + `mv_factor_rank_daily`
   - `factor_rank_sector` + `mv_factor_rank_sector`
-  - precomputed composite score for screener score mode
+  - precomputed composite score for screener score mode with neutralization:
+    - `raw_score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
+    - `sector_neutral = raw_score - avg(raw_score) OVER (PARTITION BY exchange,currency,time_anchor,sector)`
+    - `score = sector_neutral - avg(sector_neutral) OVER (PARTITION BY exchange,currency,time_anchor,market_cap_decile)`
   - screener score-mode routing:
     - default -> latest intraday bucket
     - `strategy=daily` -> latest daily date

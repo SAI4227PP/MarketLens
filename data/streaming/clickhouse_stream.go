@@ -27,6 +27,9 @@ func (c *ClickHouseStream) Setup(ctx context.Context) error {
 	if err := c.store.Setup(ctx); err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.table) == "" || strings.EqualFold(strings.TrimSpace(c.table), "auto") {
+		return nil
+	}
 	return c.store.EnsureTickTable(ctx, c.table)
 }
 

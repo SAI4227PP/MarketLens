@@ -207,12 +207,25 @@ FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, p.cfg.ClickHouseDatabase)
 	return strings.Join(out, ","), nil
 }
 
-func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64, turnoverLambda float64, prevWeightsRaw string) (map[string]any, error) {
-	assets := normalizePortfolioAssets(rawSymbols)
-	if len(assets) < 2 {
-		return nil, errors.New("at least two symbols are required")
+func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, source, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64, turnoverLambda float64, prevWeightsRaw string) (map[string]any, error) {
+	useStrategyReturns := strings.EqualFold(strings.TrimSpace(source), "strategy")
+	sourceMode := "daily_returns"
+	var symbols []string
+	var rows []map[string]any
+	var err error
+	if useStrategyReturns {
+		symbols = normalizeStrategyIDs(rawSymbols)
+		if len(symbols) < 2 {
+			return nil, errors.New("at least two strategy_ids are required when source=strategy")
+		}
+		sourceMode = "strategy_returns"
+	} else {
+		assets := normalizePortfolioAssets(rawSymbols)
+		if len(assets) < 2 {
+			return nil, errors.New("at least two symbols are required")
+		}
+		symbols = assetLabels(assets)
 	}
-	symbols := assetLabels(assets)
 	if frontierPoints <= 0 {
 		frontierPoints = 20
 	}
@@ -228,26 +241,34 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	if maxWeight <= 0 || maxWeight > 1 {
 		maxWeight = 1.0
 	}
-	if maxWeight*float64(len(assets)) < 1.0 {
-		return nil, fmt.Errorf("max_weight %.4f is infeasible for %d symbols", maxWeight, len(assets))
+	if maxWeight*float64(len(symbols)) < 1.0 {
+		return nil, fmt.Errorf("max_weight %.4f is infeasible for %d symbols", maxWeight, len(symbols))
 	}
 	if turnoverLambda < 0 {
 		turnoverLambda = 0
 	}
-	prevWeights, hasPrev, err := parsePrevWeights(prevWeightsRaw, len(assets), maxWeight)
+	prevWeights, hasPrev, err := parsePrevWeights(prevWeightsRaw, len(symbols), maxWeight)
 	if err != nil {
 		return nil, err
 	}
 	if !hasPrev {
-		prevWeights = equalWeights(len(assets))
+		prevWeights = equalWeights(len(symbols))
 	}
 	fromDate, resolvedPeriod := resolvePortfolioPeriod(period)
-	rows, err := p.queryDailyReturns(ctx, assets, fromDate)
-	if err != nil {
-		return nil, err
+	if useStrategyReturns {
+		rows, err = p.queryStrategyReturns(ctx, symbols, fromDate)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		assets := normalizePortfolioAssets(rawSymbols)
+		rows, err = p.queryDailyReturns(ctx, assets, fromDate)
+		if err != nil {
+			return nil, err
+		}
 	}
-	matrix, dates := buildReturnMatrix(rows, symbols)
-	portfolioCurrency, err := detectPortfolioCurrency(rows, symbols)
+	matrix, dates := buildReturnMatrixBySymbol(rows, symbols)
+	portfolioCurrency, err := detectPortfolioCurrencyBySymbol(rows, symbols)
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +301,7 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 
 	return map[string]any{
 		"source":            "clickhouse",
+		"sourceMode":        sourceMode,
 		"period":            resolvedPeriod,
 		"fromDate":          fromDate.Format("2006-01-02"),
 		"symbols":           symbols,
@@ -329,24 +351,37 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	}, nil
 }
 
-func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, period, rebalance string, initialCapital, riskFreeRate float64) (map[string]any, error) {
-	assets := normalizePortfolioAssets(rawSymbols)
-	if len(assets) < 2 {
-		return nil, errors.New("at least two symbols are required")
+func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, source, rawWeights, period, rebalance string, initialCapital, riskFreeRate float64) (map[string]any, error) {
+	useStrategyReturns := strings.EqualFold(strings.TrimSpace(source), "strategy")
+	sourceMode := "daily_returns"
+	var symbols []string
+	var rows []map[string]any
+	var err error
+	if useStrategyReturns {
+		symbols = normalizeStrategyIDs(rawSymbols)
+		if len(symbols) < 1 {
+			return nil, errors.New("at least one strategy_id is required when source=strategy")
+		}
+		sourceMode = "strategy_returns"
+	} else {
+		assets := normalizePortfolioAssets(rawSymbols)
+		if len(assets) < 2 {
+			return nil, errors.New("at least two symbols are required")
+		}
+		symbols = assetLabels(assets)
 	}
-	symbols := assetLabels(assets)
 	if initialCapital <= 0 {
 		initialCapital = 100000
 	}
 	if riskFreeRate < -1 {
 		riskFreeRate = 0
 	}
-	targetWeights, hasWeights, err := parseBacktestWeights(rawWeights, len(assets))
+	targetWeights, hasWeights, err := parseBacktestWeights(rawWeights, len(symbols))
 	if err != nil {
 		return nil, err
 	}
 	if !hasWeights {
-		targetWeights = equalWeights(len(assets))
+		targetWeights = equalWeights(len(symbols))
 	}
 	rebal, err := resolveBacktestRebalance(rebalance)
 	if err != nil {
@@ -354,12 +389,20 @@ func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, 
 	}
 
 	fromDate, resolvedPeriod := resolvePortfolioPeriod(period)
-	rows, err := p.queryDailyReturns(ctx, assets, fromDate)
-	if err != nil {
-		return nil, err
+	if useStrategyReturns {
+		rows, err = p.queryStrategyReturns(ctx, symbols, fromDate)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		assets := normalizePortfolioAssets(rawSymbols)
+		rows, err = p.queryDailyReturns(ctx, assets, fromDate)
+		if err != nil {
+			return nil, err
+		}
 	}
-	matrix, dates := buildReturnMatrix(rows, symbols)
-	portfolioCurrency, err := detectPortfolioCurrency(rows, symbols)
+	matrix, dates := buildReturnMatrixBySymbol(rows, symbols)
+	portfolioCurrency, err := detectPortfolioCurrencyBySymbol(rows, symbols)
 	if err != nil {
 		return nil, err
 	}
@@ -440,6 +483,7 @@ func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, 
 
 	return map[string]any{
 		"source":          "clickhouse",
+		"sourceMode":      sourceMode,
 		"period":          resolvedPeriod,
 		"fromDate":        fromDate.Format("2006-01-02"),
 		"symbols":         symbols,
@@ -499,11 +543,38 @@ FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, assetExpr)
 	return p.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
 }
 
-func buildReturnMatrix(rows []map[string]any, symbols []string) ([][]float64, []string) {
+func (p *PortfolioEngine) queryStrategyReturns(ctx context.Context, strategyIDs []string, fromDate time.Time) ([]map[string]any, error) {
+	if len(strategyIDs) == 0 {
+		return nil, nil
+	}
+	parts := make([]string, 0, len(strategyIDs))
+	params := map[string]string{
+		"from_date": fromDate.Format("2006-01-02"),
+	}
+	for i, id := range strategyIDs {
+		k := fmt.Sprintf("sid%d", i)
+		parts = append(parts, fmt.Sprintf("lowerUTF8({%s:String})", k))
+		params[k] = strings.ToLower(strings.TrimSpace(id))
+	}
+	query := fmt.Sprintf(`SELECT
+toString(date) AS date,
+lowerUTF8(strategy_id) AS symbol,
+ret AS ret,
+'' AS currency
+FROM %s.strategy_returns
+PREWHERE lowerUTF8(strategy_id) IN (%s)
+WHERE date >= {from_date:Date}
+AND isFinite(ret)
+ORDER BY date ASC, strategy_id ASC
+FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, strings.Join(parts, ", "))
+	return p.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
+}
+
+func buildReturnMatrixBySymbol(rows []map[string]any, symbols []string) ([][]float64, []string) {
 	byDate := map[string]map[string]float64{}
 	for _, row := range rows {
 		d := asString(row["date"])
-		s := portfolioAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+		s := resolvePortfolioSymbolKey(row)
 		r, ok := asFloat64(row["ret"])
 		if d == "" || s == "" || !ok {
 			continue
@@ -541,14 +612,14 @@ func buildReturnMatrix(rows []map[string]any, symbols []string) ([][]float64, []
 	return mat, outDates
 }
 
-func detectPortfolioCurrency(rows []map[string]any, symbols []string) (string, error) {
+func detectPortfolioCurrencyBySymbol(rows []map[string]any, symbols []string) (string, error) {
 	allowed := map[string]struct{}{}
 	for _, s := range symbols {
 		allowed[s] = struct{}{}
 	}
 	currencies := map[string]struct{}{}
 	for _, row := range rows {
-		label := portfolioAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+		label := resolvePortfolioSymbolKey(row)
 		if _, ok := allowed[label]; !ok {
 			continue
 		}
@@ -568,6 +639,15 @@ func detectPortfolioCurrency(rows []map[string]any, symbols []string) (string, e
 		return c, nil
 	}
 	return "", nil
+}
+
+func resolvePortfolioSymbolKey(row map[string]any) string {
+	exchange := strings.TrimSpace(asString(row["exchange"]))
+	symbol := strings.TrimSpace(asString(row["symbol"]))
+	if exchange != "" {
+		return portfolioAssetLabel(exchange, symbol)
+	}
+	return strings.ToLower(symbol)
 }
 
 func meanVector(matrix [][]float64, annualization float64) []float64 {
@@ -1347,6 +1427,37 @@ func isSafePortfolioSymbol(s string) bool {
 		return false
 	}
 	return true
+}
+
+func normalizeStrategyIDs(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		id := strings.ToLower(strings.TrimSpace(p))
+		if id == "" || !isSafeStrategyID(id) {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func isSafeStrategyID(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return strings.TrimSpace(s) != ""
 }
 
 func isSafeFeatureName(s string) bool {

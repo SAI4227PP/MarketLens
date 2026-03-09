@@ -1013,6 +1013,16 @@ func resolveFactorExpression(req BacktestRequest) (expr string, label string, mo
 			return "(0.4 * ifNull(roe, 0)) + (0.3 * ifNull(earnings_momentum, 0)) + (-0.3 * ifNull(pe, 0))", "quality_value", "multi_factor", 0.4, 0.3, -0.3, nil
 		case "quality":
 			return "(0.7 * ifNull(roe, 0)) + (0.3 * ifNull(earnings_momentum, 0))", "quality", "multi_factor", 0.7, 0.3, 0.0, nil
+		case "weighted":
+			if req.ROEWeight == 0 && req.EMWeight == 0 && req.PEWeight == 0 {
+				return "", "", "", 0, 0, 0, errors.New("model=weighted requires at least one of roe_w/em_w/pe_w")
+			}
+			return fmt.Sprintf(
+				"(%s * ifNull(roe, 0)) + (%s * ifNull(earnings_momentum, 0)) + (%s * ifNull(pe, 0))",
+				strconv.FormatFloat(req.ROEWeight, 'f', -1, 64),
+				strconv.FormatFloat(req.EMWeight, 'f', -1, 64),
+				strconv.FormatFloat(req.PEWeight, 'f', -1, 64),
+			), "weighted", "multi_factor", req.ROEWeight, req.EMWeight, req.PEWeight, nil
 		default:
 			return "", "", "", 0, 0, 0, fmt.Errorf("unsupported model: %s", req.Model)
 		}

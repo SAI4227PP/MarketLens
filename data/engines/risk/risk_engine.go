@@ -49,38 +49,51 @@ func NewRiskEngineWithConfig(cfg RiskEngineConfig) *RiskEngine {
 	}
 }
 
-func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark, period string, confidence float64) (map[string]any, error) {
-	assets := normalizeRiskAssets(rawSymbols)
-	if len(assets) < 1 {
-		return nil, errors.New("at least one symbol is required")
+func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, source, rawWeights, benchmark, period string, confidence float64) (map[string]any, error) {
+	useStrategyReturns := strings.EqualFold(strings.TrimSpace(source), "strategy")
+	sourceMode := "daily_returns"
+	var symbols []string
+	var assetRows []map[string]any
+	var err error
+	if useStrategyReturns {
+		symbols = normalizeRiskStrategyIDs(rawSymbols)
+		if len(symbols) < 1 {
+			return nil, errors.New("at least one strategy_id is required when source=strategy")
+		}
+		sourceMode = "strategy_returns"
+	} else {
+		assets := normalizeRiskAssets(rawSymbols)
+		if len(assets) < 1 {
+			return nil, errors.New("at least one symbol is required")
+		}
+		symbols = riskAssetLabels(assets)
 	}
-	symbols := riskAssetLabels(assets)
-	weights, hasWeights, err := parseWeights(rawWeights, len(assets))
+	weights, hasWeights, err := parseWeights(rawWeights, len(symbols))
 	if err != nil {
 		return nil, err
 	}
 	if !hasWeights {
-		weights = equalWeights(len(assets))
+		weights = equalWeights(len(symbols))
 	}
 	if confidence <= 0 || confidence >= 1 {
 		confidence = 0.95
 	}
-	benchAsset, ok := parseRiskAsset(strings.TrimSpace(benchmark))
-	if strings.TrimSpace(benchmark) == "" {
-		benchAsset, ok = parseRiskAsset("NASDAQ:SPY")
-	}
-	if !ok {
-		return nil, errors.New("invalid benchmark")
-	}
-	bench := benchAsset.Label
 	fromDate, resolvedPeriod := resolvePeriod(period)
 
-	assetRows, err := r.queryReturns(ctx, assets, fromDate)
-	if err != nil {
-		return nil, err
+	if useStrategyReturns {
+		assetRows, err = r.queryStrategyReturns(ctx, symbols, fromDate)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		assets := normalizeRiskAssets(rawSymbols)
+		assetRows, err = r.queryReturns(ctx, assets, fromDate)
+		if err != nil {
+			return nil, err
+		}
 	}
-	portfolioSeries, dateLabels := buildPortfolioReturnSeries(assetRows, symbols, weights)
-	assetCurrency, err := detectRiskCurrency(assetRows, symbols)
+	portfolioSeries, dateLabels := buildPortfolioReturnSeriesBySymbol(assetRows, symbols, weights)
+	assetCurrency, err := detectRiskCurrencyBySymbol(assetRows, symbols)
 	if err != nil {
 		return nil, err
 	}
@@ -88,26 +101,81 @@ func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark
 		return nil, fmt.Errorf("insufficient portfolio return observations: %d", len(portfolioSeries))
 	}
 
-	benchRows, err := r.queryReturns(ctx, []riskAsset{benchAsset}, fromDate)
-	if err != nil {
-		return nil, err
-	}
 	benchByDate := map[string]float64{}
-	benchCurrency, err := detectRiskCurrency(benchRows, []string{bench})
-	if err != nil {
-		return nil, err
+	benchCurrency := ""
+	bench := strings.TrimSpace(benchmark)
+	if useStrategyReturns {
+		if bench != "" {
+			benchID := normalizeRiskStrategyIDs(bench)
+			if len(benchID) == 1 {
+				bench = benchID[0]
+				benchRows, bErr := r.queryStrategyReturns(ctx, []string{bench}, fromDate)
+				if bErr != nil {
+					return nil, bErr
+				}
+				for _, row := range benchRows {
+					d := asString(row["date"])
+					s := strings.ToLower(strings.TrimSpace(asString(row["symbol"])))
+					v, ok := asFloat64(row["ret"])
+					if !ok || d == "" || s != bench {
+						continue
+					}
+					benchByDate[d] = v
+				}
+			} else if bench != "" {
+				benchAsset, ok := parseRiskAsset(bench)
+				if !ok {
+					return nil, errors.New("invalid benchmark")
+				}
+				bench = benchAsset.Label
+				benchRows, bErr := r.queryReturns(ctx, []riskAsset{benchAsset}, fromDate)
+				if bErr != nil {
+					return nil, bErr
+				}
+				benchCurrency, err = detectRiskCurrencyBySymbol(benchRows, []string{bench})
+				if err != nil {
+					return nil, err
+				}
+				for _, row := range benchRows {
+					d := asString(row["date"])
+					s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+					v, ok := asFloat64(row["ret"])
+					if !ok || d == "" || s != bench {
+						continue
+					}
+					benchByDate[d] = v
+				}
+			}
+		}
+	} else {
+		benchAsset, ok := parseRiskAsset(bench)
+		if bench == "" {
+			benchAsset, ok = parseRiskAsset("NASDAQ:SPY")
+		}
+		if !ok {
+			return nil, errors.New("invalid benchmark")
+		}
+		bench = benchAsset.Label
+		benchRows, bErr := r.queryReturns(ctx, []riskAsset{benchAsset}, fromDate)
+		if bErr != nil {
+			return nil, bErr
+		}
+		benchCurrency, err = detectRiskCurrencyBySymbol(benchRows, []string{bench})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range benchRows {
+			d := asString(row["date"])
+			s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+			v, ok := asFloat64(row["ret"])
+			if !ok || d == "" || s != bench {
+				continue
+			}
+			benchByDate[d] = v
+		}
 	}
 	if assetCurrency != "" && benchCurrency != "" && !strings.EqualFold(assetCurrency, benchCurrency) {
 		return nil, fmt.Errorf("benchmark currency mismatch: portfolio=%s benchmark=%s", assetCurrency, benchCurrency)
-	}
-	for _, row := range benchRows {
-		d := asString(row["date"])
-		s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
-		v, ok := asFloat64(row["ret"])
-		if !ok || d == "" || s != bench {
-			continue
-		}
-		benchByDate[d] = v
 	}
 	portfolioAligned := make([]float64, 0, len(portfolioSeries))
 	benchmarkAligned := make([]float64, 0, len(portfolioSeries))
@@ -121,29 +189,53 @@ func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark
 		benchmarkAligned = append(benchmarkAligned, b)
 		alignedDates = append(alignedDates, d)
 	}
-	if len(portfolioAligned) < 20 {
-		return nil, fmt.Errorf("insufficient aligned observations: %d", len(portfolioAligned))
+	if len(benchByDate) == 0 {
+		portfolioAligned = append(portfolioAligned[:0], portfolioSeries...)
+		alignedDates = append(alignedDates[:0], dateLabels...)
 	}
-	beta := computeBeta(portfolioAligned, benchmarkAligned)
-	te := trackingError(portfolioAligned, benchmarkAligned)
-	ir := informationRatio(portfolioAligned, benchmarkAligned)
+	if len(portfolioAligned) < 20 {
+		return nil, fmt.Errorf("insufficient portfolio return observations: %d", len(portfolioAligned))
+	}
+	beta := 0.0
+	te := 0.0
+	ir := 0.0
+	if len(benchmarkAligned) >= 20 {
+		beta = computeBeta(portfolioAligned, benchmarkAligned)
+		te = trackingError(portfolioAligned, benchmarkAligned)
+		ir = informationRatio(portfolioAligned, benchmarkAligned)
+	}
 	maxDD := computeMaxDrawdown(portfolioAligned)
 	portfolioReturn := mean(portfolioAligned) * 252
 	skew := computeSkewness(portfolioAligned)
 	kurt := computeExcessKurtosis(portfolioAligned)
 
-	factorRows, err := r.queryLatestFactorSnapshot(ctx, assets)
-	if err != nil {
-		return nil, err
+	factorRows := []map[string]any{}
+	if !useStrategyReturns {
+		assets := normalizeRiskAssets(rawSymbols)
+		factorRows, err = r.queryLatestFactorSnapshot(ctx, assets)
+		if err != nil {
+			return nil, err
+		}
 	}
-	factorExposure, sectorExposure := computeExposures(factorRows, symbols, weights)
-	factorRisk := computeFactorRiskDecomposition(assetRows, factorRows, symbols, weights, portfolioAligned, benchmarkAligned, beta, alignedDates)
+	factorExposure := map[string]float64{}
+	sectorExposure := map[string]float64{}
+	factorRisk := map[string]any{
+		"totalRisk":         0.0,
+		"marketRisk":        0.0,
+		"factorRisk":        0.0,
+		"idiosyncraticRisk": 0.0,
+	}
+	if !useStrategyReturns {
+		factorExposure, sectorExposure = computeExposures(factorRows, symbols, weights)
+		factorRisk = computeFactorRiskDecomposition(assetRows, factorRows, symbols, weights, portfolioAligned, benchmarkAligned, beta, alignedDates)
+	}
 
 	var95, es95 := computeVaRExpectedShortfall(portfolioAligned, confidence)
 	volAnnual := annualizedVolatility(portfolioAligned, 252)
 
 	return map[string]any{
 		"source":      "clickhouse",
+		"sourceMode":  sourceMode,
 		"period":      resolvedPeriod,
 		"fromDate":    fromDate.Format("2006-01-02"),
 		"symbols":     symbols,
@@ -259,6 +351,33 @@ FORMAT JSONEachRow`, r.cfg.ClickHouseDatabase, symbolExpr)
 	return r.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
 }
 
+func (r *RiskEngine) queryStrategyReturns(ctx context.Context, strategyIDs []string, fromDate time.Time) ([]map[string]any, error) {
+	if len(strategyIDs) == 0 {
+		return nil, nil
+	}
+	parts := make([]string, 0, len(strategyIDs))
+	params := map[string]string{
+		"from_date": fromDate.Format("2006-01-02"),
+	}
+	for i, id := range strategyIDs {
+		k := fmt.Sprintf("sid%d", i)
+		parts = append(parts, fmt.Sprintf("lowerUTF8({%s:String})", k))
+		params[k] = strings.ToLower(strings.TrimSpace(id))
+	}
+	query := fmt.Sprintf(`SELECT
+toString(date) AS date,
+lowerUTF8(strategy_id) AS symbol,
+ret AS ret,
+'' AS currency
+FROM %s.strategy_returns
+PREWHERE lowerUTF8(strategy_id) IN (%s)
+WHERE date >= {from_date:Date}
+AND isFinite(ret)
+ORDER BY date ASC, strategy_id ASC
+FORMAT JSONEachRow`, r.cfg.ClickHouseDatabase, strings.Join(parts, ", "))
+	return r.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
+}
+
 func (r *RiskEngine) queryLatestFactorSnapshot(ctx context.Context, assets []riskAsset) ([]map[string]any, error) {
 	symbolExpr, symbolParams := buildRiskAssetTupleParams(assets)
 	params := map[string]string{}
@@ -285,11 +404,11 @@ FORMAT JSONEachRow`, r.cfg.ClickHouseDatabase, symbolExpr)
 	return r.queryClient.QueryJSONEachRow(ctx, query, params, 1024)
 }
 
-func buildPortfolioReturnSeries(rows []map[string]any, symbols []string, weights []float64) ([]float64, []string) {
+func buildPortfolioReturnSeriesBySymbol(rows []map[string]any, symbols []string, weights []float64) ([]float64, []string) {
 	byDate := map[string]map[string]float64{}
 	for _, row := range rows {
 		d := asString(row["date"])
-		s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+		s := resolveRiskSymbolKey(row)
 		v, ok := asFloat64(row["ret"])
 		if !ok || d == "" || s == "" {
 			continue
@@ -324,6 +443,15 @@ func buildPortfolioReturnSeries(rows []map[string]any, symbols []string, weights
 		}
 	}
 	return out, outDates
+}
+
+func resolveRiskSymbolKey(row map[string]any) string {
+	exchange := strings.TrimSpace(asString(row["exchange"]))
+	symbol := strings.TrimSpace(asString(row["symbol"]))
+	if exchange != "" {
+		return riskAssetLabel(exchange, symbol)
+	}
+	return strings.ToLower(symbol)
 }
 
 func computeBeta(portfolioReturns, benchmarkReturns []float64) float64 {
@@ -685,6 +813,27 @@ func normalizeRiskAssets(raw string) []riskAsset {
 	return out
 }
 
+func normalizeRiskStrategyIDs(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		id := strings.ToLower(strings.TrimSpace(p))
+		if id == "" || !isSafeStrategyID(id) {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func parseRiskAsset(raw string) (riskAsset, bool) {
 	token := strings.ToUpper(strings.TrimSpace(raw))
 	if token == "" {
@@ -726,6 +875,16 @@ func isSafeSymbol(s string) bool {
 		return false
 	}
 	return true
+}
+
+func isSafeStrategyID(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return strings.TrimSpace(s) != ""
 }
 
 func isSafeFeatureName(s string) bool {
@@ -1096,14 +1255,14 @@ func maxFloat(a, b float64) float64 {
 	return b
 }
 
-func detectRiskCurrency(rows []map[string]any, labels []string) (string, error) {
+func detectRiskCurrencyBySymbol(rows []map[string]any, labels []string) (string, error) {
 	allowed := map[string]struct{}{}
 	for _, l := range labels {
 		allowed[l] = struct{}{}
 	}
 	currencies := map[string]struct{}{}
 	for _, row := range rows {
-		label := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+		label := resolveRiskSymbolKey(row)
 		if _, ok := allowed[label]; !ok {
 			continue
 		}

@@ -115,6 +115,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/backtest", BacktestHandler)
 	// Factor decay analysis endpoint.
 	mux.HandleFunc("/v1/backtest/decay", BacktestDecayHandler)
+	// Alpha research lab endpoints.
+	mux.HandleFunc("/v1/research/alpha-lab/run", AlphaLabRunHandler)
+	mux.HandleFunc("/v1/research/alpha-lab/strategies", AlphaLabStrategiesHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

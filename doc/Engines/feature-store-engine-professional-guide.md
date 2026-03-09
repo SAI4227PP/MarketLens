@@ -22,7 +22,7 @@ Both are created by ClickHouse `Setup()`.
 
 `feature_store` physical design:
 - engine: `ReplacingMergeTree(ingested_at)`
-- partition: `toYYYYMM(date)`
+- partition: `(toYYYYMM(date), exchange)`
 - primary sort key: `(symbol, feature_name, date, exchange, currency)` (optimized for ML/backtest symbol-history reads)
 - acceleration:
   - skipping indexes on `feature_name`, `date`, `exchange`, `currency`, `symbol`, `feature_value`, `ts`
@@ -32,12 +32,12 @@ Both are created by ClickHouse `Setup()`.
     - `feature_symbol_history_projection`
 
 ## Existing Table Migration
-If `feature_store` already exists with old sort key, enable one-time migration at startup:
+If `feature_store` already exists with old sort key or old partition key, enable one-time migration at startup:
 
 - `FEATURE_STORE_MIGRATE_SYMBOL_FIRST=true`
 
 Behavior:
-- creates `feature_store_symbol_key_tmp` with symbol-first order key
+- creates `feature_store_symbol_key_tmp` with symbol-first order key and `(toYYYYMM(date), exchange)` partition key
 - backfills from current `feature_store`
 - atomically swaps tables via `RENAME TABLE`
 - keeps old table as backup: `feature_store_backup_<timestamp>`

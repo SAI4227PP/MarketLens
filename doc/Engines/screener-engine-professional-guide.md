@@ -89,8 +89,10 @@ Score mode:
 - when `sort_by=score`, query uses pre-ranked tables:
 - default: `factor_rank_intraday` at latest `bucket`
 - `strategy=daily`: `factor_rank_daily` at latest `date`
-- score is precomputed by MV using:
-- `score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
+- score is precomputed by MV from raw weighted score with neutralization:
+- `raw_score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
+- `sector_neutral = raw_score - avg(raw_score) OVER (PARTITION BY exchange,currency,time_anchor,sector)`
+- `score = sector_neutral - avg(sector_neutral) OVER (PARTITION BY exchange,currency,time_anchor,market_cap_decile)`
 - order: `score DESC, roe DESC, pe ASC, market_cap DESC`
 
 Sector strategy:

@@ -4,15 +4,17 @@
 - `GET /v1/portfolio/risk`
 
 ## Query Params
-- `symbols` (required unless `source=feature`; comma-separated, at least 1)
+- `symbols` (required unless `source=feature|strategy`; comma-separated, at least 1)
 - symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
-- `source` (optional): `manual` (default) or `feature`
+- `source` (optional): `manual` (default), `feature`, or `strategy`
+- `strategy_ids` (optional alias for `symbols` when `source=strategy`; comma-separated strategy ids from `strategy_returns`)
 - `feature_name` (required when `source=feature`): lowercase snake_case feature id from `feature_store`
 - `feature_n` (optional when `source=feature`, default `20`): top feature-ranked symbols to resolve
 - `exchange` (optional when `source=feature`): exchange filter for feature-universe resolution
 - `currency` (optional when `source=feature`): currency filter for feature-universe resolution
 - `weights` (optional; comma-separated, aligned to `symbols`; defaults to equal weight)
 - `benchmark` (optional; supports `EXCHANGE:SYMBOL`; default `NASDAQ:SPY`)
+  - when `source=strategy`, benchmark can be either `EXCHANGE:SYMBOL` or a single strategy id
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `confidence` (optional float in `(0,1)`; default `0.95`)
 
@@ -112,7 +114,8 @@ Response:
 ## Notes
 - No additional ClickHouse table is required for the risk engine in the default design.
   Risk is computed dynamically from existing data tables.
-- Uses `daily_returns` for return-series risk calculations.
+- Uses `daily_returns` for default return-series risk calculations.
+- In `source=strategy` mode, uses `strategy_returns` for portfolio return-series risk calculations (`sourceMode: "strategy_returns"`).
 - Return query universe is filtered by `(exchange, symbol)` tuples; currency is validated from returned rows.
 - Beta is estimated versus benchmark by covariance/variance.
 - Tracking error is annualized volatility of active returns (`portfolio - benchmark`).
@@ -130,6 +133,7 @@ Response:
 - VaR/ES are computed on benchmark-aligned portfolio returns for consistent risk windows.
 - Engine rejects mixed-currency universes to avoid cross-currency contamination.
 - In `source=feature` mode, symbols are auto-resolved from latest `feature_store` rows for `feature_name` (highest `feature_value` first).
+- In `source=strategy` mode, factor/sector exposure blocks are not populated because strategy ids do not map to `factor_snapshot` symbols.
 
 ## Data Sources
 - `daily_returns`: covariance, volatility, beta, VaR, expected shortfall
