@@ -9,6 +9,8 @@ Flow:
 ## Endpoints
 - `POST /v1/research/alpha-lab/run`
 - `GET /v1/research/alpha-lab/strategies`
+- `GET /v1/research/meta-strategy/select`
+- `GET /v1/research/meta-strategy/optimize`
 
 ## Run Endpoint
 Request:
@@ -17,6 +19,7 @@ POST /v1/research/alpha-lab/run?count=1000&top=50&period=1y&rebalance=monthly&pe
 ```
 
 Query params:
+- `mode` run mode (`default|genetic`, default `default`)
 - `count` strategies to generate/evaluate (default `500`, max `10000`)
 - `top` top symbols per rebalance in backtest (default `50`, max `1000`)
 - `period` backtest period (default `1y`)
@@ -35,6 +38,11 @@ Query params:
 - `graph_ratio` share of generated candidates reserved for graph/features (default `0.33`, max `0.95`)
 - `graph_ops` comma-separated graph operators (`add,sub,mul,div,log,sqrt`)
 - `graph_budget` hard cap for graph feature materialization per run (default `600`, capped by `count`)
+- `population` genetic population size per generation (default `200`, max `2000`, only `mode=genetic`)
+- `generations` number of evolution generations (default `20`, max `200`, only `mode=genetic`)
+- `elite_count` survivor count per generation (default `population/5`, min `2`, only `mode=genetic`)
+- `mutation_rate` per-gene mutation probability (default `0.2`, max `1.0`, only `mode=genetic`)
+- `mutation_scale` mutation noise scale (default `0.15`, max `1.0`, only `mode=genetic`)
 
 Response (sample):
 ```json
@@ -56,6 +64,17 @@ Response (sample):
 }
 ```
 
+Genetic mode request:
+```http
+POST /v1/research/alpha-lab/run?mode=genetic&population=150&generations=30&elite_count=30&mutation_rate=0.2&mutation_scale=0.1&top=50&period=1y&rebalance=monthly&persist_top_n=40&concurrency=8&exchange=NASDAQ&currency=USD
+```
+
+Genetic mode response includes:
+- `mode=genetic`
+- `generations`, `population`, `elite_count`
+- `mutation_rate`, `mutation_scale`
+- `best_by_generation` (generation-wise best strategy summary)
+
 ## Registry Endpoint
 Request:
 ```http
@@ -70,10 +89,13 @@ Query params:
 `ClickHouseRecordStore.Setup()` creates:
 - `alpha_strategies`
 - `strategy_returns`
+- `strategy_genomes`
+- `strategy_metrics`
 
 Fields:
 - `strategy_id`, `run_id`, `strategy_name`, `factor_formula`
 - `strategy_hash` (SHA-256 style deterministic hash of formula; used for dedupe/traceability)
+- `generation`, `parent_a`, `parent_b`, `mutation_rate` (genetic lineage metadata)
 - `model`, `effective_factor`, `candidate_factor`
 - `horizon`, `source_mode`, `period`, `rebalance`
 - `exchange`, `currency`
@@ -94,6 +116,18 @@ Registry endpoint rows include the same top-level strategy fields above plus `me
 - `ingested_at`
 
 This table is intended for downstream portfolio/risk timeseries consumption.
+
+`strategy_genomes` fields:
+- `strategy_hash`, `generation`
+- `roe_weight`, `momentum_weight`, `pe_weight`
+- `parent_a`, `parent_b`, `mutation_rate`
+- `created_at`
+
+`strategy_metrics` fields:
+- `strategy_hash`, `run_id`, `generation`
+- `sharpe`, `max_drawdown`, `win_rate`, `annual_return`, `volatility`
+- `turnover`, `capacity`, `alpha_decay`
+- `created_at`
 
 Runtime behavior:
 - for each persisted top strategy, alpha-lab stores one daily row in `strategy_returns`
@@ -147,3 +181,19 @@ When `walk_forward=true`, each strategy is evaluated over rolling train/test win
 - step: `wf_step_months`
 
 Scoring uses aggregated out-of-sample (test) metrics and applies a small instability penalty on test Sharpe standard deviation.
+
+## Meta Strategy Selection
+Endpoint:
+```http
+GET /v1/research/meta-strategy/select?run_id=alphalab_genetic_20260309_120000&select_n=10&candidate_pool=200&max_correlation=0.75&lookback_days=252&min_sharpe=0.5
+```
+
+Purpose:
+- select a tradable subset from many discovered strategies
+- constrain portfolio crowding by correlation thresholding
+- prefer high score + high Sharpe + low drawdown + better capacity/decay profile
+
+Ensemble optimizer:
+```http
+GET /v1/research/meta-strategy/optimize?run_id=alphalab_genetic_20260309_120000&select_n=10&objective=max_sharpe&max_weight=0.35&turnover_lambda=0.05&persist=true
+```

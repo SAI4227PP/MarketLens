@@ -227,6 +227,8 @@ Release Plan:
 ## 16. Change Log
 - 2026-03-08: Added concrete implementation baseline for search, screener, macro, and timeseries APIs.
 - 2026-03-08: Replaced baseline template with professional quant engineering standard.
+- 2026-03-09: Aligned baseline to current professional engine docs (AlphaLab graph pipeline, factor/feature governance, ClickHouse scaling controls, and risk/screener score-neutralization updates).
+- 2026-03-09: Added genetic lineage + research diagnostics storage (`strategy_genomes`, `strategy_metrics`) and meta-strategy selection endpoint.
 
 ## 17. Current Implementation Baseline (Go + ClickHouse)
 This section tracks production-relevant components currently implemented in this repository.
@@ -239,6 +241,28 @@ This section tracks production-relevant components currently implemented in this
 - Quant screener:
   - `GET /v1/screener`
   - `GET /v1/screener/cross-asset`
+- Alpha:
+  - `GET /v1/alpha/signals`
+- Backtest:
+  - `GET /v1/backtest`
+- Portfolio:
+  - `GET /v1/portfolio/optimize`
+  - `GET /v1/portfolio/backtest`
+  - `GET /v1/portfolio/risk`
+- Feature Store:
+  - `GET /v1/features?action=definitions|query`
+  - `POST /v1/features?action=definitions|compute`
+- Factor Library:
+  - `GET /v1/factors/definitions`
+  - `POST /v1/factors/definitions`
+  - `POST /v1/factors/compute`
+  - `POST /v1/factors/compute-all`
+- Alpha Research Lab:
+  - `POST /v1/research/alpha-lab/run`
+  - `GET /v1/research/alpha-lab/strategies`
+- Meta Strategy:
+  - `GET /v1/research/meta-strategy/select`
+  - `GET /v1/research/meta-strategy/optimize`
 - Macro (FRED):
   - `GET /v1/fred/economic`
   - `GET /v1/macro/indicators`
@@ -247,17 +271,27 @@ This section tracks production-relevant components currently implemented in this
   - `GET /v1/macro/hmm-regime`
   - `GET /v1/macro/crash-probability`
 
+Runtime execution note:
+- Full platform orchestration is served by the Go API process (`go run ./api`).
+- Rust `main.rs` is an analytics runtime path for Rust-native analysis modules and optional ClickHouse tick writes.
+
 ### 17.2 ClickHouse Data Model
 - Core factors:
   - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - aggregate tables: `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - derived tables/views: `daily_prices`, `factor_snapshot`, `asset_factors_daily`
+  - derived tables/views: `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
+  - pre-ranked screener tables/views: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
 - Macro:
   - `macro_data`, `macro_features_daily`, `macro_signals_daily`
 - Search:
   - `symbol_master`
+- Feature and factor governance:
+  - `feature_definitions`, `feature_store`
+  - `factor_definitions`, `factor_library_values`, `factor_rank_snapshot`
+- Research/registry:
+  - `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`, `strategy_allocations`
 
 ### 17.3 Query/Engine Standards in Current Implementation
 - Search engine:
@@ -267,23 +301,97 @@ This section tracks production-relevant components currently implemented in this
   - allowlisted sort fields and macro-regime validation
   - parameterized filters with pagination and score modes
   - pre-joined `factor_snapshot` to avoid heavy runtime joins
+  - score mode from pre-ranked tables with two-step neutralization:
+  - sector-neutralized raw score
+  - market-cap-bucket neutralization (decile bucket)
 - Time series engine:
   - allowlisted metrics only
   - interval-aware routing:
   - `price` from `daily_prices` (`1d/1w/1mo`) or factor aggregates (`1m/5m/1h`)
   - non-price metrics from `factor_timeseries`
   - `PREWHERE` symbol filtering for reduced I/O
+- Feature store engine:
+  - expression validation with allowlisted columns/functions
+  - feature compute from `factor_snapshot`/`factor_timeseries` with delete+recompute window
+  - partition strategy: `PARTITION BY (toYYYYMM(date), exchange)` for multi-exchange pruning
+  - rolling time-series operators supported in expressions:
+  - `mean_20d(x)` (20-row rolling mean by `exchange,currency,symbol`)
+  - `vol_30d(x)` (30-row rolling `stddevSamp` by `exchange,currency,symbol`)
+- Factor library engine:
+  - definition upsert semantics treat `factor_name` as unique
+  - deduplicated reads using `FINAL` to avoid stale duplicates during merges
+  - optional normalization and sector neutralization path into `factor_library_values`
+- Alpha research lab:
+  - mixed candidate generation:
+  - factor-path candidates (`single`, `weighted`, presets)
+  - graph-path candidates materialized to `feature_store`
+  - graph run controls:
+  - `graph_depth`, `graph_ratio`, `graph_ops`, `graph_budget`
+  - graph materialization budget cap enforced per run to control ClickHouse load
+  - top strategies persisted to `alpha_strategies`; return series persisted to `strategy_returns`
+  - strategy lineage persisted to `strategy_genomes`
+  - research diagnostics persisted to `strategy_metrics`
+- Meta strategy engine:
+  - ranks candidate strategies by score/risk/capacity/decay profile
+  - enforces pairwise correlation gate using `strategy_returns`
+  - outputs deployable low-correlation subset for portfolio layer
 
-### 17.4 Implementation Docs
+### 17.4 ClickHouse Scale and Safety Controls
+- Multi-market correctness:
+  - exchange/currency-aware predicates and schemas
+  - feature store partition includes exchange dimension
+- Research graph cost controls:
+  - cap feature materialization via `graph_budget`
+  - throttle materialization concurrency through run-level worker limits
+- Rolling-operator cost awareness:
+  - `mean_20d`/`vol_30d` compile to window functions; treat as higher-cost compute path
+- Tick-table initialization safety:
+  - one-time tick table ensure uses per-table synchronized readiness (race-safe under concurrency)
+
+### 17.5 Implementation Docs
 - Engine alignment: `doc/Engines/engine-stack-alignment.md`
 - Alpha: `doc/Engines/alpha-engine-professional-guide.md`
+- Alpha Research Lab: `doc/Engines/alpha-research-lab-guide.md`
 - Backtest: `doc/Engines/backtest-engine-professional-guide.md`
 - Correlation: `doc/Engines/correlation-engine-professional-guide.md`
+- Factor Library: `doc/Engines/factor-library-engine-professional-guide.md`
+- Feature Store: `doc/Engines/feature-store-engine-professional-guide.md`
 - FRED: `doc/Engines/fred-engine-professional-guide.md`
 - Nasdaq: `doc/Engines/nasdaq-engine-professional-guide.md`
+- Meta Strategy: `doc/Engines/meta-strategy-engine-professional-guide.md`
 - Portfolio: `doc/Engines/portfolio-optimizer-engine-professional-guide.md`
 - Risk: `doc/Engines/risk-engine-professional-guide.md`
 - Screener: `doc/Engines/screener-engine-professional-guide.md`
 - Search: `doc/Engines/search-engine-professional-guide.md`
 - SEC: `doc/Engines/sec-engine-professional-guide.md`
 - Time series: `doc/Engines/timeseries-engine-professional-guide.md`
+
+### 17.6 ClickHouse Baseline (Reference)
+Production storage currently includes:
+- Raw and operational:
+  - `rest_data`
+  - tick stream tables in single/split modes:
+  - `ticks`
+  - `ticks_nse`, `ticks_nasdaq`, `ticks_other` (plus dynamic `ticks_<exchange>` when enabled)
+- Fundamentals and factors:
+  - `fundamentals_timeseries`, `fundamental_factors`, `factor_timeseries`, `factor_deltas`
+  - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
+  - `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
+  - `factor_rank_snapshot`, `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
+  - `factor_definitions`, `factor_library_values`
+- Feature layer:
+  - `feature_definitions`, `feature_store`
+- Earnings:
+  - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`
+  - `earnings_analytics`, `latest_market_cap`
+- Macro:
+  - `macro_data`, `macro_features_daily`, `macro_signals_daily`
+- Search:
+  - `symbol_master`
+- Alpha and research registry:
+  - `alpha_signals`
+  - `alpha_strategies`
+  - `strategy_returns`
+  - `strategy_genomes`
+  - `strategy_metrics`
+  - `strategy_allocations`

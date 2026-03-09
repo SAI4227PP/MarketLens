@@ -506,6 +506,10 @@ run_id String CODEC(ZSTD(3)),
 strategy_name String CODEC(ZSTD(3)),
 strategy_hash String CODEC(ZSTD(3)),
 factor_formula String CODEC(ZSTD(3)),
+generation UInt16,
+parent_a String CODEC(ZSTD(3)),
+parent_b String CODEC(ZSTD(3)),
+mutation_rate Float32 CODEC(ZSTD(3)),
 model LowCardinality(String),
 effective_factor LowCardinality(String),
 candidate_factor LowCardinality(String),
@@ -545,6 +549,51 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
 ORDER BY (strategy_id, date, run_id)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.strategy_genomes (
+strategy_hash String CODEC(ZSTD(3)),
+generation UInt16,
+roe_weight Float64 CODEC(ZSTD(3)),
+momentum_weight Float64 CODEC(ZSTD(3)),
+pe_weight Float64 CODEC(ZSTD(3)),
+parent_a String CODEC(ZSTD(3)),
+parent_b String CODEC(ZSTD(3)),
+mutation_rate Float32 CODEC(ZSTD(3)),
+created_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (generation, strategy_hash)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.strategy_metrics (
+strategy_hash String CODEC(ZSTD(3)),
+run_id String CODEC(ZSTD(3)),
+generation UInt16,
+sharpe Float64 CODEC(ZSTD(3)),
+max_drawdown Float64 CODEC(ZSTD(3)),
+win_rate Float64 CODEC(ZSTD(3)),
+annual_return Float64 CODEC(ZSTD(3)),
+volatility Float64 CODEC(ZSTD(3)),
+turnover Float64 CODEC(ZSTD(3)),
+capacity Float64 CODEC(ZSTD(3)),
+alpha_decay Float64 CODEC(ZSTD(3)),
+created_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (strategy_hash, created_at)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.strategy_allocations (
+run_id String CODEC(ZSTD(3)),
+optimization_id String CODEC(ZSTD(3)),
+strategy_id String CODEC(ZSTD(3)),
+objective LowCardinality(String),
+weight Float64 CODEC(ZSTD(3)),
+expected_return Float64 CODEC(ZSTD(3)),
+volatility Float64 CODEC(ZSTD(3)),
+sharpe Float64 CODEC(ZSTD(3)),
+created_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(created_at)
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (run_id, optimization_id, strategy_id)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_definitions (
 factor_name String CODEC(ZSTD(3)),
@@ -1103,6 +1152,10 @@ FROM base`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS strategy_name String", c.database),
 		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS strategy_hash String", c.database),
 		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS factor_formula String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS generation UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS parent_a String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS parent_b String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS mutation_rate Float32", c.database),
 		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS model LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS effective_factor LowCardinality(String)", c.database),
 		fmt.Sprintf("ALTER TABLE %s.alpha_strategies ADD COLUMN IF NOT EXISTS candidate_factor LowCardinality(String)", c.database),
@@ -1134,6 +1187,36 @@ FROM base`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS drawdown Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS equity Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.strategy_returns ADD COLUMN IF NOT EXISTS ingested_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS strategy_hash String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS generation UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS roe_weight Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS momentum_weight Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS pe_weight Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS parent_a String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS parent_b String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS mutation_rate Float32", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_genomes ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS strategy_hash String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS run_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS generation UInt16", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS sharpe Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS max_drawdown Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS win_rate Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS annual_return Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS volatility Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS turnover Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS capacity Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS alpha_decay Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_metrics ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS run_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS optimization_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS strategy_id String", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS objective LowCardinality(String)", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS weight Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS expected_return Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS volatility Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS sharpe Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.strategy_allocations ADD COLUMN IF NOT EXISTS created_at DateTime", c.database),
 	}
 	if err := c.createRestTable(ctx); err != nil {
 		return err
@@ -1258,6 +1341,10 @@ ADD INDEX IF NOT EXISTS idx_alphalab_run run_id TYPE set(256) GRANULARITY 4`, c.
 		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
 ADD INDEX IF NOT EXISTS idx_alphalab_hash strategy_hash TYPE set(10000) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_generation generation TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
+ADD INDEX IF NOT EXISTS idx_alphalab_parent_a parent_a TYPE set(10000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
 ADD INDEX IF NOT EXISTS idx_alphalab_score research_score TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.alpha_strategies
 ADD INDEX IF NOT EXISTS idx_alphalab_created created_at TYPE minmax GRANULARITY 4`, c.database),
@@ -1275,10 +1362,13 @@ ADD PROJECTION IF NOT EXISTS alpha_lab_listing_projection
 SELECT
 run_id,
 strategy_id,
-strategy_name,
-strategy_hash,
-model,
-effective_factor,
+ strategy_name,
+ strategy_hash,
+ generation,
+ parent_a,
+ parent_b,
+ model,
+ effective_factor,
 candidate_factor,
 period,
 rebalance,
@@ -1313,6 +1403,30 @@ ADD PROJECTION IF NOT EXISTS strategy_returns_timeseries_projection
 SELECT strategy_id, run_id, date, ret, drawdown, equity
 ORDER BY (strategy_id, date, run_id)
 )`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_genomes
+ADD INDEX IF NOT EXISTS idx_strategy_genomes_hash strategy_hash TYPE set(10000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_genomes
+ADD INDEX IF NOT EXISTS idx_strategy_genomes_generation generation TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_genomes
+ADD INDEX IF NOT EXISTS idx_strategy_genomes_created created_at TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_metrics
+ADD INDEX IF NOT EXISTS idx_strategy_metrics_hash strategy_hash TYPE set(10000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_metrics
+ADD INDEX IF NOT EXISTS idx_strategy_metrics_run run_id TYPE set(256) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_metrics
+ADD INDEX IF NOT EXISTS idx_strategy_metrics_generation generation TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_metrics
+ADD INDEX IF NOT EXISTS idx_strategy_metrics_created created_at TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_allocations
+ADD INDEX IF NOT EXISTS idx_strategy_allocations_run run_id TYPE set(256) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_allocations
+ADD INDEX IF NOT EXISTS idx_strategy_allocations_opt optimization_id TYPE set(1024) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_allocations
+ADD INDEX IF NOT EXISTS idx_strategy_allocations_strategy strategy_id TYPE set(10000) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_allocations
+ADD INDEX IF NOT EXISTS idx_strategy_allocations_weight weight TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.strategy_allocations
+ADD INDEX IF NOT EXISTS idx_strategy_allocations_created created_at TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse

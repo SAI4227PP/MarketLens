@@ -22,6 +22,10 @@ type StrategyCandidate struct {
 	PEW          float64
 	Formula      string
 	StrategyHash string
+	Generation   int
+	ParentA      string
+	ParentB      string
+	MutationRate float64
 }
 
 func generateCandidates(count int, seed int64, factors []string, req RunRequest) []StrategyCandidate {
@@ -95,6 +99,18 @@ func generateCandidates(count int, seed int64, factors []string, req RunRequest)
 		candidates = append(candidates, graph...)
 	}
 	for len(candidates) < count {
+		roe, em, pe := randomWeightTriplet(r)
+		name := fmt.Sprintf("weighted_%04d", len(candidates)+1)
+		candidates = append(candidates, newWeightedCandidate(name, roe, em, pe, 0, "", "", 0))
+	}
+	return dedupeAndLimitCandidates(candidates, count)
+}
+
+func randomWeightTriplet(r *rand.Rand) (float64, float64, float64) {
+	if r == nil {
+		r = rand.New(rand.NewSource(time.Now().UTC().UnixNano()))
+	}
+	for {
 		roe := (r.Float64() * 2.0) - 1.0
 		em := (r.Float64() * 2.0) - 1.0
 		pe := (r.Float64() * 2.0) - 1.0
@@ -102,22 +118,24 @@ func generateCandidates(count int, seed int64, factors []string, req RunRequest)
 		if n < 1e-8 {
 			continue
 		}
-		roe /= n
-		em /= n
-		pe /= n
-		name := fmt.Sprintf("weighted_%04d", len(candidates)+1)
-		formula := fmt.Sprintf("(%0.6f*roe)+(%0.6f*earnings_momentum)+(%0.6f*pe)", roe, em, pe)
-		candidates = append(candidates, StrategyCandidate{
-			Name:    name,
-			Source:  "factor",
-			Model:   "weighted",
-			ROEW:    roe,
-			EMW:     em,
-			PEW:     pe,
-			Formula: formula,
-		})
+		return roe / n, em / n, pe / n
 	}
-	return dedupeAndLimitCandidates(candidates, count)
+}
+
+func newWeightedCandidate(name string, roe, em, pe float64, generation int, parentA, parentB string, mutationRate float64) StrategyCandidate {
+	return StrategyCandidate{
+		Name:         name,
+		Source:       "factor",
+		Model:        "weighted",
+		ROEW:         roe,
+		EMW:          em,
+		PEW:          pe,
+		Formula:      fmt.Sprintf("(%0.6f*roe)+(%0.6f*earnings_momentum)+(%0.6f*pe)", roe, em, pe),
+		Generation:   generation,
+		ParentA:      strings.TrimSpace(parentA),
+		ParentB:      strings.TrimSpace(parentB),
+		MutationRate: mutationRate,
+	}
 }
 
 type graphOps struct {

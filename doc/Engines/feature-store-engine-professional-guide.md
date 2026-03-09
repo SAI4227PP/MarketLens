@@ -2,7 +2,9 @@
 
 ## Endpoints
 - `GET /v1/features?action=definitions|query`
-- `POST /v1/features?action=definitions|compute`
+- `POST /v1/features?action=definitions|compute|compute-all`
+- `POST /v1/features/compute-all`
+- `GET /v1/features/automation/status`
 
 Defaults when `action` is omitted:
 - `GET` -> `query`
@@ -75,6 +77,11 @@ Batch compute all enabled features:
 POST /v1/features?action=compute&from_date=2025-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
 ```
 
+Equivalent explicit endpoint:
+```http
+POST /v1/features/compute-all?from_date=2025-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
+```
+
 ## Query API
 ```http
 GET /v1/features?action=query&features=quality_score,roe&symbols=AAPL,NVDA&from_date=2026-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
@@ -129,3 +136,14 @@ Feature/factor compute can run automatically in the API process via env config:
 
 When enabled, the worker runs `compute-all` internally for enabled feature/factor definitions on startup and every interval.
 With realtime mode enabled, feature compute is incremental (per feature) instead of full-window backfill on each tick.
+
+Automation status endpoint:
+```http
+GET /v1/features/automation/status
+```
+
+Response includes:
+- scheduler config snapshot (`enabled`, `interval_seconds`, exchange/currency filters)
+- run lifecycle (`running`, `last_status`, `last_trigger`, `last_started_at`, `last_finished_at`, `last_duration_ms`)
+- error fields (`last_error`, `last_feature_error`, `last_factor_error`)
+- counters (`runs_total`, `success_total`, `failed_total`, `skipped_total`)

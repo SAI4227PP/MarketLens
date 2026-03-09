@@ -112,8 +112,11 @@ func FeatureStoreHandler(w http.ResponseWriter, r *http.Request) {
 		case "compute":
 			FeatureComputeHandler(w, r)
 			return
+		case "compute-all":
+			FeatureComputeAllHandler(w, r)
+			return
 		default:
-			writeError(w, http.StatusBadRequest, "invalid action for POST: use definitions or compute")
+			writeError(w, http.StatusBadRequest, "invalid action for POST: use definitions, compute, or compute-all")
 			return
 		}
 	default:

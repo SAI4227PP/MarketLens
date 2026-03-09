@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,7 +20,13 @@ func (l *AlphaLab) saveTopStrategies(ctx context.Context, runID string, req RunR
 	if err != nil {
 		return err
 	}
-	return l.saveStrategyReturns(ctx, runID, strategyIDs, rows)
+	if err := l.saveStrategyReturns(ctx, runID, strategyIDs, rows); err != nil {
+		return err
+	}
+	if err := l.saveStrategyGenomes(ctx, rows); err != nil {
+		return err
+	}
+	return l.saveStrategyMetrics(ctx, runID, rows)
 }
 
 func (l *AlphaLab) insertTopStrategies(ctx context.Context, runID string, req RunRequest, rows []StrategyEvalResult) ([]string, error) {
@@ -39,6 +46,10 @@ func (l *AlphaLab) insertTopStrategies(ctx context.Context, runID string, req Ru
 			"strategy_name":   row.Candidate.Name,
 			"strategy_hash":   row.Candidate.StrategyHash,
 			"factor_formula":  row.Candidate.Formula,
+			"generation":      clampUInt16(row.Candidate.Generation),
+			"parent_a":        strings.TrimSpace(row.Candidate.ParentA),
+			"parent_b":        strings.TrimSpace(row.Candidate.ParentB),
+			"mutation_rate":   row.Candidate.MutationRate,
 			"model":           strings.TrimSpace(row.EffectiveModel),
 			"effective_factor": strings.TrimSpace(row.EffectiveFactor),
 			"candidate_factor": strings.TrimSpace(row.Candidate.Factor),
@@ -69,6 +80,10 @@ func (l *AlphaLab) insertTopStrategies(ctx context.Context, runID string, req Ru
 				"roe_w": row.Candidate.ROEW,
 				"em_w":  row.Candidate.EMW,
 				"pe_w":  row.Candidate.PEW,
+				"generation": row.Candidate.Generation,
+				"parent_a": row.Candidate.ParentA,
+				"parent_b": row.Candidate.ParentB,
+				"mutation_rate": row.Candidate.MutationRate,
 				"walk_forward": req.WalkForward,
 				"window_count": row.WindowCount,
 				"train_sharpe": row.TrainSharpe,
@@ -121,6 +136,88 @@ func (l *AlphaLab) saveStrategyReturns(ctx context.Context, runID string, strate
 			body.Write(b)
 			body.WriteByte('\n')
 		}
+	}
+	if body.Len() == 0 {
+		return nil
+	}
+	return l.query.Execute(ctx, insertQ, nil, body.Bytes())
+}
+
+func (l *AlphaLab) saveStrategyGenomes(ctx context.Context, rows []StrategyEvalResult) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	insertQ := fmt.Sprintf("INSERT INTO %s.strategy_genomes FORMAT JSONEachRow", l.cfg.ClickHouseDatabase)
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	var body bytes.Buffer
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		h := strings.TrimSpace(row.Candidate.StrategyHash)
+		if h == "" {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		obj := map[string]any{
+			"strategy_hash":   h,
+			"generation":      clampUInt16(row.Candidate.Generation),
+			"roe_weight":      row.Candidate.ROEW,
+			"momentum_weight": row.Candidate.EMW,
+			"pe_weight":       row.Candidate.PEW,
+			"parent_a":        strings.TrimSpace(row.Candidate.ParentA),
+			"parent_b":        strings.TrimSpace(row.Candidate.ParentB),
+			"mutation_rate":   row.Candidate.MutationRate,
+			"created_at":      now,
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			return err
+		}
+		body.Write(b)
+		body.WriteByte('\n')
+	}
+	if body.Len() == 0 {
+		return nil
+	}
+	return l.query.Execute(ctx, insertQ, nil, body.Bytes())
+}
+
+func (l *AlphaLab) saveStrategyMetrics(ctx context.Context, runID string, rows []StrategyEvalResult) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	insertQ := fmt.Sprintf("INSERT INTO %s.strategy_metrics FORMAT JSONEachRow", l.cfg.ClickHouseDatabase)
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	var body bytes.Buffer
+	for _, row := range rows {
+		h := strings.TrimSpace(row.Candidate.StrategyHash)
+		if h == "" {
+			continue
+		}
+		turnover := estimateTurnover(row.ReturnSeries)
+		alphaDecay := estimateAlphaDecay(row.ReturnSeries)
+		obj := map[string]any{
+			"strategy_hash": h,
+			"run_id":        runID,
+			"generation":    clampUInt16(row.Candidate.Generation),
+			"sharpe":        row.Sharpe,
+			"max_drawdown":  row.MaxDrawdown,
+			"win_rate":      row.WinRate,
+			"annual_return": row.AnnualReturn,
+			"volatility":    row.Volatility,
+			"turnover":      turnover,
+			"capacity":      estimateCapacity(row),
+			"alpha_decay":   alphaDecay,
+			"created_at":    now,
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			return err
+		}
+		body.Write(b)
+		body.WriteByte('\n')
 	}
 	if body.Len() == 0 {
 		return nil
@@ -192,6 +289,10 @@ run_id,
 strategy_name,
 strategy_hash,
 factor_formula,
+generation,
+parent_a,
+parent_b,
+mutation_rate,
 model,
 effective_factor,
 candidate_factor,
@@ -263,4 +364,53 @@ func candidateSourceMode(c StrategyCandidate) string {
 		return "feature_store"
 	}
 	return "factor_snapshot"
+}
+
+func estimateTurnover(returns []StrategyReturnPoint) float64 {
+	if len(returns) == 0 {
+		return 0
+	}
+	absSum := 0.0
+	for _, p := range returns {
+		absSum += math.Abs(p.Return)
+	}
+	return absSum / float64(len(returns))
+}
+
+func estimateAlphaDecay(returns []StrategyReturnPoint) float64 {
+	n := len(returns)
+	if n < 4 {
+		return 0
+	}
+	mid := n / 2
+	first := returns[:mid]
+	second := returns[mid:]
+	firstMean := 0.0
+	secondMean := 0.0
+	for _, p := range first {
+		firstMean += p.Return
+	}
+	for _, p := range second {
+		secondMean += p.Return
+	}
+	firstMean /= float64(len(first))
+	secondMean /= float64(len(second))
+	decay := firstMean - secondMean
+	if decay < 0 {
+		return 0
+	}
+	return decay
+}
+
+func estimateCapacity(row StrategyEvalResult) float64 {
+	vol := row.Volatility
+	if vol <= 1e-8 {
+		return 0
+	}
+	// Heuristic placeholder until a market-impact model is added.
+	raw := (row.AnnualReturn / vol) * (1 - math.Min(math.Abs(row.MaxDrawdown), 1))
+	if raw < 0 {
+		return 0
+	}
+	return raw
 }

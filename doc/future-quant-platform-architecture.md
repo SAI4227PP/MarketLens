@@ -81,11 +81,17 @@ Status:
 Purpose:
 - generate actionable long/short/hold signals from factor/rank regimes
 
-Current state:
-- no dedicated signal engine/table yet
+Current tables/components:
+- `alpha_signals`
+- Alpha engine (`/v1/alpha/signals`) with optional persistence
+- rank-table driven signal sourcing:
+  - `factor_rank_intraday`
+  - `factor_rank_daily`
+  - `factor_rank_sector`
+- feature-source mode from `feature_store`
 
 Status:
-- `Missing`
+- `Implemented`
 
 ### L5: Portfolio Construction
 Purpose:
@@ -124,9 +130,20 @@ ClickHouseRecordStore
                 |
                 v
 ClickHouse Query Serving
+  - Alpha Engine
+    - rank-source: factor_rank_intraday/daily/sector
+    - feature-source: feature_store
+    - optional persistence: alpha_signals
+  - Alpha Research Lab
+    - candidate generation (factor + graph)
+    - graph materialization to feature_store
+    - evaluation via backtest engine
+    - persistence: alpha_strategies + strategy_returns + strategy_genomes + strategy_metrics + strategy_allocations
   - Screener Engine
     - fundamentals: factor_snapshot + rank tables
     - cross-asset: asset_factors_daily
+  - Backtest Engine
+    - source: factor/alpha/feature
   - Portfolio Engine
     - daily_returns -> optimize/backtest
   - Risk Engine
@@ -142,6 +159,8 @@ ClickHouse Query Serving
   - `factor_timeseries`, `asset_factors_daily`, `macro_features_daily`, `macro_signals_daily`
 - Factors/ranks:
   - `factor_snapshot`, `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
+- Alpha/research:
+  - `alpha_signals`, `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`, `strategy_allocations`
 - Portfolio/Risk consumption:
   - `daily_returns` (portfolio + risk)
   - `factor_snapshot` (risk exposure/decomposition)
@@ -175,7 +194,7 @@ L2 Feature Engineering (factor_timeseries, macro_features, asset_factors)
 L3 Factor Layer (factor_rank_intraday/daily/sector)
                 |
                 v
-L4 Alpha Signals (future: alpha_signals)
+L4 Alpha Signals (alpha_signals + alpha engine)
                 |
                 v
 L5 Portfolio Engine (optimize/backtest)
@@ -186,12 +205,12 @@ L6 Risk Engine (beta, VaR, ES, tracking error, exposures)
 
 ---
 
-## 6. Immediate Next Step: Alpha Signal Layer
+## 6. Immediate Next Step: Alpha Signal Layer Enhancements
 
-### 6.1 Proposed table
+### 6.1 Current table
 `alpha_signals`
 
-Suggested schema:
+Current core schema:
 - `signal_ts DateTime`
 - `trade_date Date`
 - `exchange LowCardinality(String)`
@@ -206,18 +225,18 @@ Suggested schema:
 - `metadata_json JSON`
 - `ingested_at DateTime`
 
-Engine suggestion:
+Current engine layout:
 - `ReplacingMergeTree(ingested_at)`
 - `PARTITION BY toYYYYMM(trade_date)`
 - `ORDER BY (strategy, trade_date, exchange, signal, confidence, symbol)`
 
-### 6.2 Proposed signal engine responsibilities
+### 6.2 Current signal engine responsibilities
 - read from `factor_rank_intraday` / `factor_rank_daily` / `factor_rank_sector`
 - apply strategy rules and thresholds
 - write deterministic signal snapshots to `alpha_signals`
 - expose API endpoint for latest and historical signals
 
-### 6.3 First strategy templates
+### 6.3 Near-term enhancement templates
 - `momentum_top_bottom`
   - long top N by momentum score/rank
   - short bottom N
@@ -268,11 +287,11 @@ Current maturity:
 - `L1` Normalized Data: `Ready`
 - `L2` Features: `Ready`
 - `L3` Factors: `Ready`
-- `L4` Alpha Signals: `Planned`
+- `L4` Alpha Signals: `Ready`
 - `L5` Portfolio: `Ready`
 - `L6` Risk: `Ready`
 
-MarketLens is already a complete quant platform foundation. Adding L4 turns it into a full research-to-portfolio pipeline.
+MarketLens is now a full research-to-portfolio pipeline with all layers implemented.
 
 ---
 
@@ -289,8 +308,8 @@ The platform works today, but the next scale step needs a formal architecture up
 - explicit layer contracts enforce dimension safety (`exchange`, `currency`, `symbol`) end-to-end
 
 3. Research velocity
-- without a dedicated alpha layer, strategy logic stays mixed inside screening/analytics code
-- adding L4 lets research iterate independently from storage, portfolio, and risk components
+- with a dedicated alpha layer, strategy logic can evolve independently from storage, portfolio, and risk components
+- Alpha Research Lab extends this with automated candidate generation and evaluation
 
 4. Operational reliability and governance
 - institutional workflows need replayability, auditability, and deterministic signal snapshots
@@ -367,7 +386,7 @@ Current implementation:
 
 This is the start of alpha research and candidate selection.
 
-### 11.6 L4: Alpha signals (next missing layer)
+### 11.6 L4: Alpha signals
 Purpose:
 - generate trade intent from factor ranks
 
@@ -376,7 +395,7 @@ Target examples:
 - short bottom decile value
 - momentum breakout
 
-Proposed storage:
+Current storage:
 - `alpha_signals`
 
 Example:
@@ -427,12 +446,13 @@ Risk tasks:
    factor_rank_intraday / daily / sector
                     |
                     v
-               ALPHA MODELS
-             signal generation
+                ALPHA MODELS
+         signal generation + persistence
+              (alpha_signals)
                     |
                     v
-           PORTFOLIO CONSTRUCTION
-              optimize weights
+            PORTFOLIO CONSTRUCTION
+               optimize weights
                     |
                     v
                  RISK ENGINE
@@ -472,3 +492,141 @@ MarketLens now contains the dedicated alpha signal layer and the core institutio
 - alpha signals
 - portfolio
 - risk
+
+---
+
+## 12. Genetic Alpha Engine (Next Major Extension)
+
+The next scale step is a self-evolving strategy discovery system that sits on top of the current Alpha Research Lab and Backtest Engine.
+
+Core idea:
+- each strategy is represented as a genome (parameter vector + factor expression)
+- a population of genomes is evaluated each generation
+- top performers survive and produce offspring via crossover + mutation
+- the process repeats until convergence or generation budget is reached
+
+### 12.1 Placement in architecture
+```text
+Market Data
+    |
+    v
+Factor Engine
+    |
+    v
+Feature Store
+    |
+    v
+Alpha Research Graph
+    |
+    v
+Genetic Alpha Engine
+    |
+    v
+Alpha Engine
+    |
+    v
+Backtest Engine
+    |
+    v
+Strategy Registry / Portfolio Engine
+```
+
+### 12.2 Genome model
+
+Example conceptual genome:
+- `ROEWeight float64`
+- `MomentumWeight float64`
+- `PEWeight float64`
+- optional hyperparameters: holding horizon, rebalance frequency, universe mask, risk penalty
+
+Scoring expression example:
+```text
+score = (ROEWeight * roe) + (MomentumWeight * earnings_momentum) + (PEWeight * pe)
+```
+
+### 12.3 Evolution cycle
+
+Per generation:
+1. generate or carry-forward population
+2. compile genome to executable factor formula
+3. evaluate via backtest engine
+4. compute fitness (for example: Sharpe with drawdown penalty)
+5. select elite genomes
+6. create children through crossover
+7. apply mutation noise
+8. persist results and lineage
+
+Minimal pseudo flow:
+```text
+for generation in 1..N:
+    evaluate(population)
+    elites = select_top_k(population)
+    children = crossover(elites)
+    population = mutate(children + elites)
+```
+
+### 12.4 Fitness and selection policy
+
+Recommended fitness:
+- primary: risk-adjusted return (`sharpe`)
+- penalties: max drawdown, turnover, instability across windows
+- optional robustness: train/validation split by market regime
+
+Selection defaults:
+- population size: `100`
+- elite survivors: top `20`
+- offspring: `80` via crossover + mutation
+- early stop: no improvement after fixed generations
+
+### 12.5 Storage integration (ClickHouse)
+
+`alpha_strategies` already stores core strategy artifacts. Add lineage columns for genetic research:
+- `generation UInt16`
+- `parent_a String`
+- `parent_b String`
+- `mutation_rate Float32`
+- `fitness Float64`
+
+Dedicated genetic lineage table:
+- `strategy_genomes(strategy_hash, generation, roe_weight, momentum_weight, pe_weight, parent_a, parent_b, mutation_rate, created_at)`
+
+Dedicated research metrics table:
+- `strategy_metrics(strategy_hash, run_id, generation, sharpe, max_drawdown, win_rate, annual_return, volatility, turnover, capacity, alpha_decay, created_at)`
+
+This enables:
+- replay of discovery history
+- ancestry analysis
+- regime-specific family performance comparisons
+
+### 12.6 Runtime integration with existing components
+
+Genetic alpha workflow:
+1. Genetic engine creates candidate genomes.
+2. Alpha engine materializes formulas/signals.
+3. Backtest engine evaluates candidates.
+4. Strategy registry persists winning strategies.
+5. Meta strategy engine selects a low-correlation deployable subset.
+6. Portfolio engine consumes promoted strategies.
+
+All required platform building blocks already exist in MarketLens; this extension mostly adds orchestration, search policy, and lineage metadata.
+
+### 12.7 Throughput assumptions (planning)
+
+Example planning numbers:
+- `1000` strategies per batch
+- `8` workers
+- `~150ms` average backtest per strategy (depends on horizon/universe)
+
+These imply a practical high-throughput search loop suitable for daily automated discovery runs, subject to current backtest cost profile.
+
+### 12.8 Guardrails before production
+
+Required controls:
+- out-of-sample validation and walk-forward checks
+- overfitting controls (complexity penalties, turnover constraints)
+- duplicate strategy hashing and deduplication
+- promotion gates before live portfolio usage
+
+### 12.9 Outcome
+
+With this layer, MarketLens moves from "manual strategy authoring + evaluation" to "automated strategy discovery + evaluation + registry-driven promotion", which is the core capability of a modern quant research platform.

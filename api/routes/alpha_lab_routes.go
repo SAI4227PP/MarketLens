@@ -43,7 +43,7 @@ func withAlphaLab(
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 600*time.Second)
 	defer cancel()
 	payload, callErr := fn(ctx, lab)
 	if callErr != nil {
@@ -59,6 +59,7 @@ func AlphaLabRunHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	req := alphalab.RunRequest{
 		Count:       intQueryOrDefault(r, "count", 500),
+		Mode:        strings.TrimSpace(r.URL.Query().Get("mode")),
 		Top:         intQueryOrDefault(r, "top", 50),
 		TopK:        intQueryOrDefault(r, "top_k", 20),
 		Period:      strings.TrimSpace(r.URL.Query().Get("period")),
@@ -78,6 +79,11 @@ func AlphaLabRunHandler(w http.ResponseWriter, r *http.Request) {
 		GraphRatio:    floatQueryOrDefault(r, "graph_ratio", 0.33),
 		GraphOps:      strings.TrimSpace(r.URL.Query().Get("graph_ops")),
 		GraphBudget:   intQueryOrDefault(r, "graph_budget", 600),
+		Generations:   intQueryOrDefault(r, "generations", 20),
+		Population:    intQueryOrDefault(r, "population", 200),
+		EliteCount:    intQueryOrDefault(r, "elite_count", 40),
+		MutationRate:  floatQueryOrDefault(r, "mutation_rate", 0.2),
+		MutationScale: floatQueryOrDefault(r, "mutation_scale", 0.15),
 	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("seed")); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {

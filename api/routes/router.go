@@ -94,6 +94,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/factors/compute-all", FactorComputeAllHandler)
 	// Feature store endpoints.
 	mux.HandleFunc("/v1/features", FeatureStoreHandler)
+	mux.HandleFunc("/v1/features/compute-all", FeatureComputeAllHandler)
 
 	// Asset symbol search endpoint.
 	mux.HandleFunc("/v1/search", SearchHandler)
@@ -118,6 +119,12 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Alpha research lab endpoints.
 	mux.HandleFunc("/v1/research/alpha-lab/run", AlphaLabRunHandler)
 	mux.HandleFunc("/v1/research/alpha-lab/strategies", AlphaLabStrategiesHandler)
+	// Meta strategy selection endpoint.
+	mux.HandleFunc("/v1/research/meta-strategy/select", MetaStrategySelectHandler)
+	// Meta strategy ensemble optimizer endpoint.
+	mux.HandleFunc("/v1/research/meta-strategy/optimize", MetaStrategyOptimizeHandler)
+	// Feature/factor automation status endpoint.
+	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

@@ -120,7 +120,11 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `earnings_analytics`
 - `latest_market_cap`
 - `symbol_master`
+- `alpha_strategies` (strategy registry metadata and scores)
 - `strategy_returns` (daily strategy performance timeseries: return/drawdown/equity)
+- `strategy_genomes` (genetic lineage store: weights, parents, generation, mutation rate)
+- `strategy_metrics` (research diagnostics history: sharpe/drawdown/win_rate/turnover/capacity/alpha_decay)
+- `strategy_allocations` (meta-strategy optimizer output: per-run strategy weights and portfolio-level stats)
 
 ---
 

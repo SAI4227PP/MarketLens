@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"marketlens/api/automationstate"
 	factorlibengine "marketlens/data/engines/factorlib"
 	featurestoreengine "marketlens/data/engines/featurestore"
 	"marketlens/data/storage"
@@ -83,6 +84,18 @@ func loadAutomationConfig() automationConfig {
 }
 
 func startFeatureFactorAutomation(ctx context.Context, cfg automationConfig) {
+	automationstate.Init(automationstate.ConfigSnapshot{
+		Enabled:            cfg.Enabled,
+		RunOnStart:         cfg.RunOnStart,
+		IntervalSeconds:    int64(cfg.Interval.Seconds()),
+		RealtimeFeatures:   cfg.RealtimeFeatures,
+		FeatureOverlapDays: cfg.FeatureOverlapDays,
+		Exchange:           cfg.Exchange,
+		Currency:           cfg.Currency,
+		ComputeFeatures:    cfg.ComputeFeatures,
+		ComputeFactors:     cfg.ComputeFactors,
+		EnsureSchemaOnBoot: cfg.EnsureSchemaOnBoot,
+	})
 	if !cfg.Enabled {
 		log.Print("feature automation disabled")
 		return
@@ -129,9 +142,12 @@ func (a *featureFactorAutomation) start(ctx context.Context) {
 	runOnce := func(trigger string) {
 		if !atomic.CompareAndSwapInt32(&running, 0, 1) {
 			log.Printf("feature automation skipped (%s): previous run still active", trigger)
+			automationstate.MarkSkip(trigger, "previous run still active")
 			return
 		}
 		defer atomic.StoreInt32(&running, 0)
+		started := time.Now().UTC()
+		automationstate.MarkStart(trigger)
 
 		now := time.Now().UTC()
 		from := now.AddDate(0, 0, -a.cfg.LookbackDays).Format("2006-01-02")
@@ -142,6 +158,8 @@ func (a *featureFactorAutomation) start(ctx context.Context) {
 		jobCtx, cancel := context.WithTimeout(ctx, a.cfg.Interval)
 		defer cancel()
 
+		featureErrMsg := ""
+		factorErrMsg := ""
 		if a.cfg.ComputeFeatures {
 			out, err := featureEngine.ComputeFeature(jobCtx, featurestoreengine.FeatureComputeRequest{
 				FromDate: from,
@@ -153,6 +171,7 @@ func (a *featureFactorAutomation) start(ctx context.Context) {
 			})
 			if err != nil {
 				log.Printf("feature automation features failed (%s): %v", trigger, err)
+				featureErrMsg = err.Error()
 			} else {
 				log.Printf("feature automation features done (%s): %v", trigger, out)
 			}
@@ -166,10 +185,12 @@ func (a *featureFactorAutomation) start(ctx context.Context) {
 			})
 			if err != nil {
 				log.Printf("feature automation factors failed (%s): %v", trigger, err)
+				factorErrMsg = err.Error()
 			} else {
 				log.Printf("feature automation factors done (%s): %v", trigger, out)
 			}
 		}
+		automationstate.MarkFinish(trigger, started, featureErrMsg, factorErrMsg)
 	}
 
 	if a.cfg.RunOnStart {

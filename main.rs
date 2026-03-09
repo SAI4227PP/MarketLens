@@ -59,6 +59,7 @@ fn main() {
             feature_window, write_clickhouse
         ),
     );
+    log_runtime_coverage(write_clickhouse);
 
     let ticks = bootstrap_ticks(benchmark_return);
     for tick in ticks {
@@ -200,4 +201,30 @@ fn env_f64(key: &str, default: f64) -> f64 {
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .unwrap_or(default)
+}
+
+fn log_runtime_coverage(write_clickhouse: bool) {
+    log(
+        LogLevel::Info,
+        "main",
+        "rust runtime engines: volatility,momentum,liquidity,market_structure,correlation,regime,latency_monitor",
+    );
+    if write_clickhouse {
+        log(
+            LogLevel::Info,
+            "main",
+            "rust runtime sink: clickhouse tick insert enabled",
+        );
+    } else {
+        log(
+            LogLevel::Info,
+            "main",
+            "rust runtime sink: clickhouse tick insert disabled",
+        );
+    }
+    log(
+        LogLevel::Info,
+        "main",
+        "full platform engines (alpha/backtest/screener/portfolio/risk/feature/factor/research) run via Go API process: `go run ./api`",
+    );
 }
