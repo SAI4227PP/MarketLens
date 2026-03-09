@@ -85,11 +85,15 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 	if err != nil {
 		return nil, err
 	}
+	exchange := parseBacktestExchange(req.Benchmark)
+	currency := parseBacktestCurrency(exchange)
 
 	params := map[string]string{
 		"from_date": fromDate,
 		"to_date":   toDate,
 		"top":       strconv.FormatInt(int64(top), 10),
+		"exchange":  exchange,
+		"currency":  currency,
 	}
 
 	rows, err := b.queryPrecomputedRows(ctx, factorLabel, factorMode, req.Normalize, req.Neutralize, weighting, forwardPeriods, params)
@@ -124,6 +128,8 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 	FROM %s.factor_snapshot
 	PREWHERE date >= {from_date:Date}
 	WHERE date <= {to_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 ), tagged AS (
 	SELECT
 		%s AS rebal_date,
@@ -218,9 +224,12 @@ FORMAT JSONEachRow`, factorExpr, forwardPeriods, b.cfg.ClickHouseDatabase, rebal
 
 	totalReturn, annualReturn, sharpe, sortino, volatility, maxDrawdown, calmar, winRate := computeStats(series, periodsPerYear)
 	benchmark := strings.ToUpper(strings.TrimSpace(req.Benchmark))
+	if idx := strings.Index(benchmark, ":"); idx > 0 && idx < len(benchmark)-1 {
+		benchmark = strings.TrimSpace(benchmark[idx+1:])
+	}
 	informationRatio := 0.0
 	if benchmark != "" && isSafeSymbol(benchmark) {
-		benchmarkRows, bErr := b.queryBenchmarkRows(ctx, benchmark, rebalanceExpr, forwardPeriods, fromDate, toDate)
+		benchmarkRows, bErr := b.queryBenchmarkRows(ctx, benchmark, exchange, currency, rebalanceExpr, forwardPeriods, fromDate, toDate)
 		if bErr == nil && len(benchmarkRows) > 0 {
 			benchByDate := make(map[string]float64, len(benchmarkRows))
 			for _, row := range benchmarkRows {
@@ -256,6 +265,8 @@ FORMAT JSONEachRow`, factorExpr, forwardPeriods, b.cfg.ClickHouseDatabase, rebal
 		"forwardPeriods": forwardPeriods,
 		"normalizedFactors": req.Normalize,
 		"period":      resolvedPeriod,
+		"exchange":    exchange,
+		"currency":    currency,
 		"startDate":   fromDate,
 		"endDate":     toDate,
 		"count":       len(returns),
@@ -302,6 +313,8 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 	if err != nil {
 		return nil, err
 	}
+	exchange := parseBacktestExchange(req.Benchmark)
+	currency := parseBacktestCurrency(exchange)
 	horizons := []int{1, 5, 21, 63}
 	out := make([]map[string]any, 0, len(horizons))
 	for _, fp := range horizons {
@@ -309,6 +322,8 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 			"from_date": fromDate,
 			"to_date":   toDate,
 			"top":       strconv.FormatInt(int64(top), 10),
+			"exchange":  exchange,
+			"currency":  currency,
 		}
 		scoreExpr := "raw_factor"
 		if req.Normalize {
@@ -338,6 +353,8 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 	FROM %s.factor_snapshot
 	PREWHERE date >= {from_date:Date}
 	WHERE date <= {to_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 ), scored AS (
 	SELECT
 		date,
@@ -368,7 +385,6 @@ SELECT
 	%s AS portfolio_return
 FROM ranked
 WHERE factor_rank <= {top:UInt32}
-FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, weightExpr)
 FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, neutralCfg.RankPartition, weightExpr)
 		rows, qErr := b.clickhouseQueryJSONEachRow(ctx, query, params, 1)
 		if qErr != nil {
@@ -393,6 +409,8 @@ FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, neutra
 		"weighting":   weighting,
 		"neutralizedBy": neutralCfg.Fields,
 		"period":      resolvedPeriod,
+		"exchange":    exchange,
+		"currency":    currency,
 		"startDate":   fromDate,
 		"endDate":     toDate,
 		"normalizedFactors": req.Normalize,
@@ -400,13 +418,15 @@ FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, neutra
 	}, nil
 }
 
-func (b *BacktestEngine) queryBenchmarkRows(ctx context.Context, benchmark, rebalanceExpr string, forwardPeriods int, fromDate, toDate string) ([]map[string]any, error) {
+func (b *BacktestEngine) queryBenchmarkRows(ctx context.Context, benchmark, exchange, currency, rebalanceExpr string, forwardPeriods int, fromDate, toDate string) ([]map[string]any, error) {
 	query := fmt.Sprintf(`WITH base AS (
 	SELECT
 		d AS date,
 		(leadInFrame(close_price, %d) OVER (ORDER BY d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) / nullIf(close_price, 0)) - 1 AS next_return
 	FROM %s.daily_prices
 	PREWHERE symbol = {benchmark:String}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 	AND d >= {from_date:Date}
 	WHERE d <= {to_date:Date}
 )
@@ -420,6 +440,8 @@ ORDER BY %s ASC
 FORMAT JSONEachRow`, forwardPeriods, b.cfg.ClickHouseDatabase, rebalanceExpr, rebalanceExpr, rebalanceExpr)
 	params := map[string]string{
 		"benchmark": benchmark,
+		"exchange":  exchange,
+		"currency":  currency,
 		"from_date": fromDate,
 		"to_date":   toDate,
 	}
@@ -451,6 +473,8 @@ func (b *BacktestEngine) queryPrecomputedRows(
 		"from_date":   baseParams["from_date"],
 		"to_date":     baseParams["to_date"],
 		"top":         baseParams["top"],
+		"exchange":    baseParams["exchange"],
+		"currency":    baseParams["currency"],
 		"factor_name": factorLabel,
 	}
 	query := fmt.Sprintf(`SELECT
@@ -458,6 +482,8 @@ toString(date) AS date,
 %s AS portfolio_return
 FROM %s.factor_rank_snapshot
 PREWHERE factor_name = {factor_name:String}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 AND date >= {from_date:Date}
 WHERE date <= {to_date:Date}
 AND factor_rank <= {top:UInt32}
@@ -800,6 +826,26 @@ func isSafeSymbol(s string) bool {
 		return false
 	}
 	return true
+}
+
+func parseBacktestExchange(rawBenchmark string) string {
+	token := strings.ToUpper(strings.TrimSpace(rawBenchmark))
+	if idx := strings.Index(token, ":"); idx > 0 && idx < len(token)-1 {
+		exchange := strings.TrimSpace(token[:idx])
+		if isSafeSymbol(exchange) {
+			return exchange
+		}
+	}
+	return "NASDAQ"
+}
+
+func parseBacktestCurrency(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE":
+		return "INR"
+	default:
+		return "USD"
+	}
 }
 
 func asString(v any) string {

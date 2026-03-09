@@ -53,6 +53,7 @@ const defaultFundamentalFactorsTable = "fundamental_factors"
 const defaultFactorTimeseriesTable = "factor_timeseries"
 const defaultFactorDeltasTable = "factor_deltas"
 const secCurrency = "USD"
+const secExchange = "NASDAQ"
 
 type SECFinancialEngine struct {
 	cfg          SECFinancialEngineConfig
@@ -1891,6 +1892,7 @@ func (s *SECFinancialEngine) persist(ctx context.Context, category, endpoint, sy
 		for k, v := range m {
 			copied[k] = v
 		}
+		copied["exchange"] = secExchange
 		copied["currency"] = secCurrency
 		payloadWithCurrency = copied
 	}

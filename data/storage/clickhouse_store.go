@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,10 +18,13 @@ type ClickHouseRecordStore struct {
 	database  string
 	restTable string
 	client    *http.Client
+	tickMu    sync.Mutex
+	tickReady map[string]struct{}
 }
 
 type ClickHouseTick struct {
 	Symbol     string  `json:"symbol"`
+	Exchange   string  `json:"exchange"`
 	Source     string  `json:"source"`
 	Currency   string  `json:"currency"`
 	EventType  string  `json:"event_type"`
@@ -49,6 +53,7 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 		database:  database,
 		restTable: restTable,
 		client:    &http.Client{Timeout: 15 * time.Second},
+		tickReady: make(map[string]struct{}),
 	}
 }
 
@@ -56,6 +61,8 @@ func (c *ClickHouseRecordStore) Setup(ctx context.Context) error {
 	queries := []string{
 		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamentals_timeseries (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 concept LowCardinality(String),
 value Float64 CODEC(ZSTD(3)),
@@ -69,9 +76,11 @@ unit LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(end_date)
-ORDER BY (symbol, concept, end_date)
+ORDER BY (exchange, symbol, concept, end_date)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.fundamental_factors (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 as_of_date Date CODEC(Delta(2), ZSTD(3)),
 shares_outstanding Float64 CODEC(ZSTD(3)),
@@ -99,9 +108,11 @@ asset_turnover Float64 CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(as_of_date)
-ORDER BY (symbol, as_of_date)
+ORDER BY (exchange, symbol, as_of_date)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_timeseries (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 ts DateTime CODEC(Delta(4), ZSTD(3)),
 as_of_date Date CODEC(Delta(2), ZSTD(3)),
@@ -128,10 +139,12 @@ update_source LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toDate(ts)
-ORDER BY (symbol, ts)
+ORDER BY (exchange, symbol, ts)
 TTL ts + INTERVAL 180 DAY
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_deltas (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 ts DateTime CODEC(Delta(4), ZSTD(3)),
 as_of_date Date CODEC(Delta(2), ZSTD(3)),
@@ -142,9 +155,11 @@ update_source LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = MergeTree
 PARTITION BY toDate(ts)
-ORDER BY (symbol, ts, field)
+ORDER BY (exchange, symbol, ts, field)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_agg_1m (
+exchange LowCardinality(String),
+currency LowCardinality(String),
 symbol String,
 bucket DateTime,
 pe_avg_state AggregateFunction(avg, Float64),
@@ -156,9 +171,11 @@ price_std_state AggregateFunction(stddevSamp, Float64),
 samples_state AggregateFunction(count, UInt64)
 ) ENGINE = AggregatingMergeTree
 PARTITION BY toDate(bucket)
-ORDER BY (symbol, bucket)
+ORDER BY (exchange, symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_agg_5m (
+exchange LowCardinality(String),
+currency LowCardinality(String),
 symbol String,
 bucket DateTime,
 pe_avg_state AggregateFunction(avg, Float64),
@@ -170,9 +187,11 @@ price_std_state AggregateFunction(stddevSamp, Float64),
 samples_state AggregateFunction(count, UInt64)
 ) ENGINE = AggregatingMergeTree
 PARTITION BY toDate(bucket)
-ORDER BY (symbol, bucket)
+ORDER BY (exchange, symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_agg_1h (
+exchange LowCardinality(String),
+currency LowCardinality(String),
 symbol String,
 bucket DateTime,
 pe_avg_state AggregateFunction(avg, Float64),
@@ -184,27 +203,33 @@ price_std_state AggregateFunction(stddevSamp, Float64),
 samples_state AggregateFunction(count, UInt64)
 ) ENGINE = AggregatingMergeTree
 PARTITION BY toDate(bucket)
-ORDER BY (symbol, bucket)
+ORDER BY (exchange, symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.daily_prices (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 d Date CODEC(Delta(2), ZSTD(3)),
 close_price Float64 CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(d)
-ORDER BY (symbol, d)
+ORDER BY (exchange, symbol, d)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.daily_returns (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 d Date CODEC(Delta(2), ZSTD(3)),
 r Float64 CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(d)
-ORDER BY (symbol, d)
+ORDER BY (exchange, symbol, d)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_earnings_calendar (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 name String CODEC(ZSTD(3)),
@@ -221,9 +246,11 @@ source LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY (symbol, date, fiscal_quarter_ending)
+ORDER BY (exchange, symbol, date, fiscal_quarter_ending)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_stock_earnings (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 period String CODEC(ZSTD(3)),
 report_date Nullable(Date) CODEC(Delta(2), ZSTD(3)),
@@ -238,9 +265,11 @@ source LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(ingested_at)
-ORDER BY (symbol, period)
+ORDER BY (exchange, symbol, period)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.nasdaq_earnings_estimate (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 period String CODEC(ZSTD(3)),
 eps_actual Nullable(Float64) CODEC(ZSTD(3)),
@@ -258,9 +287,11 @@ source LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYear(ingested_at)
-ORDER BY (symbol, period, estimate_source)
+ORDER BY (exchange, symbol, period, estimate_source)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.earnings_analytics (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 volatility Float64 CODEC(ZSTD(3)),
 mean_surprise Float64 CODEC(ZSTD(3)),
@@ -273,16 +304,20 @@ earnings_edge Float64 CODEC(ZSTD(3)),
 earnings_drift Float64 CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY symbol
+ORDER BY (exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.latest_market_cap (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 market_cap String CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY symbol
+ORDER BY (exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_data (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 series LowCardinality(String),
 value Float64 CODEC(ZSTD(3)),
@@ -291,9 +326,11 @@ source LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY (series, date)
+ORDER BY (exchange, series, date)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_features_daily (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 gdp_growth Nullable(Float64) CODEC(ZSTD(3)),
 inflation_yoy Nullable(Float64) CODEC(ZSTD(3)),
@@ -302,9 +339,11 @@ yield_spread Nullable(Float64) CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY date
+ORDER BY (exchange, date)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_signals_daily (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 yield_spread Nullable(Float64) CODEC(ZSTD(3)),
 inflation_yoy_percent Nullable(Float64) CODEC(ZSTD(3)),
@@ -314,9 +353,11 @@ macro_momentum Nullable(Float64) CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY date
+ORDER BY (exchange, date)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.asset_factors_daily (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 pe Float64 CODEC(ZSTD(3)),
@@ -329,9 +370,11 @@ macro_regime LowCardinality(String),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY (date, symbol)
+ORDER BY (date, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_snapshot (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 pe Float64 CODEC(ZSTD(3)),
@@ -349,9 +392,11 @@ earnings_momentum Nullable(Float64) CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY (date, symbol)
+ORDER BY (date, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_rank_snapshot (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 date Date CODEC(Delta(2), ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 factor_name LowCardinality(String),
@@ -364,24 +409,51 @@ forward_return_21d Nullable(Float64) CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(date)
-ORDER BY (factor_name, date, factor_rank, symbol)
+ORDER BY (factor_name, date, exchange, factor_rank, symbol)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_rank_intraday (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+bucket DateTime CODEC(Delta(4), ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+price Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+sector LowCardinality(String),
+industry LowCardinality(String),
+country LowCardinality(String),
+debt_to_equity Float64 CODEC(ZSTD(3)),
+profit_margin Float64 CODEC(ZSTD(3)),
+revenue_growth Float64 CODEC(ZSTD(3)),
+earnings_momentum Nullable(Float64) CODEC(ZSTD(3)),
+score Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toDate(bucket)
+ORDER BY (exchange, currency, bucket, symbol)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
 symbol String CODEC(ZSTD(3)),
 name String CODEC(ZSTD(3)),
 type LowCardinality(String),
 exchange LowCardinality(String),
+currency LowCardinality(String),
 country LowCardinality(String),
 sector LowCardinality(String),
 industry LowCardinality(String),
 market_cap Float64 CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY (symbol, market_cap)
+ORDER BY (exchange, symbol, market_cap)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1m
 TO %s.factor_agg_1m AS
 SELECT
+exchange,
+currency,
 symbol,
 toStartOfMinute(ts) AS bucket,
 avgState(pe) AS pe_avg_state,
@@ -392,10 +464,12 @@ avgState(price) AS price_avg_state,
 stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
-GROUP BY symbol, bucket`, c.database, c.database, c.database),
+GROUP BY exchange, currency, symbol, bucket`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_5m
 TO %s.factor_agg_5m AS
 SELECT
+exchange,
+currency,
 symbol,
 toStartOfInterval(ts, INTERVAL 5 minute) AS bucket,
 avgState(pe) AS pe_avg_state,
@@ -406,10 +480,12 @@ avgState(price) AS price_avg_state,
 stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
-GROUP BY symbol, bucket`, c.database, c.database, c.database),
+GROUP BY exchange, currency, symbol, bucket`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_agg_1h
 TO %s.factor_agg_1h AS
 SELECT
+exchange,
+currency,
 symbol,
 toStartOfHour(ts) AS bucket,
 avgState(pe) AS pe_avg_state,
@@ -420,31 +496,37 @@ avgState(price) AS price_avg_state,
 stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
-GROUP BY symbol, bucket`, c.database, c.database, c.database),
+GROUP BY exchange, currency, symbol, bucket`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_daily_prices
 TO %s.daily_prices AS
 SELECT
+exchange,
+currency,
 symbol,
 toDate(ts) AS d,
 argMax(price, ts) AS close_price,
 now() AS ingested_at
 FROM %s.factor_timeseries
 WHERE price > 0
-GROUP BY symbol, d`, c.database, c.database, c.database),
+GROUP BY exchange, currency, symbol, d`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_daily_returns
 TO %s.daily_returns AS
 SELECT
+curr.exchange AS exchange,
+curr.currency AS currency,
 curr.symbol AS symbol,
 curr.d AS d,
 (curr.close_price / prev.close_price) - 1 AS r,
 now() AS ingested_at
 FROM %s.daily_prices AS curr
 ASOF LEFT JOIN %s.daily_prices AS prev
-ON curr.symbol = prev.symbol AND prev.d < curr.d
+ON curr.exchange = prev.exchange AND curr.symbol = prev.symbol AND prev.d < curr.d
 WHERE prev.close_price > 0`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_earnings_analytics
 TO %s.earnings_analytics AS
 SELECT
+exchange,
+currency,
 symbol,
 stddevSamp(surprise_percent) AS volatility,
 avg(surprise) AS mean_surprise,
@@ -463,24 +545,28 @@ if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS ea
 ) AS earnings_drift,
 now() AS ingested_at
 FROM %s.nasdaq_stock_earnings
-GROUP BY symbol`, c.database, c.database, c.database),
+GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_latest_market_cap
 TO %s.latest_market_cap AS
 SELECT
+exchange,
+currency,
 symbol,
 argMax(market_cap, date) AS market_cap,
 now() AS ingested_at
 FROM %s.nasdaq_earnings_calendar
 WHERE market_cap != ''
-GROUP BY symbol`, c.database, c.database, c.database),
+GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_features_daily
 TO %s.macro_features_daily AS
 WITH dates AS (
-	SELECT DISTINCT date
+	SELECT DISTINCT exchange, currency, date
 	FROM %s.macro_data
 ),
 pivot AS (
 	SELECT
+		exchange,
+		currency,
 		date,
 		maxIf(toNullable(value), series = 'GDP') AS gdp,
 		maxIf(toNullable(value), series = 'CPIAUCSL') AS cpi,
@@ -489,9 +575,11 @@ pivot AS (
 		maxIf(toNullable(value), series = 'DGS2') AS dgs2,
 		maxIf(toNullable(value), series = 'T10Y2Y') AS t10y2y
 	FROM %s.macro_data
-	GROUP BY date
+	GROUP BY exchange, currency, date
 )
 SELECT
+	d.exchange AS exchange,
+	d.currency AS currency,
 	d.date AS date,
 	if(not isNull(p.gdp) AND not isNull(py.gdp) AND py.gdp != 0, ((p.gdp / py.gdp) - 1.0) * 100.0, NULL) AS gdp_growth,
 	if(not isNull(p.cpi) AND not isNull(py.cpi) AND py.cpi != 0, ((p.cpi / py.cpi) - 1.0) * 100.0, NULL) AS inflation_yoy,
@@ -499,16 +587,18 @@ SELECT
 	if(not isNull(p.t10y2y), p.t10y2y, if(not isNull(p.dgs10) AND not isNull(p.dgs2), p.dgs10 - p.dgs2, NULL)) AS yield_spread,
 	now() AS ingested_at
 FROM dates d
-LEFT JOIN pivot p ON p.date = d.date
-LEFT JOIN pivot py ON py.date = addYears(d.date, -1)`, c.database, c.database, c.database, c.database),
+LEFT JOIN pivot p ON p.exchange = d.exchange AND p.currency = d.currency AND p.date = d.date
+LEFT JOIN pivot py ON py.exchange = d.exchange AND py.currency = d.currency AND py.date = addYears(d.date, -1)`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_signals_daily
 TO %s.macro_signals_daily AS
 WITH dates AS (
-	SELECT DISTINCT date
+	SELECT DISTINCT exchange, currency, date
 	FROM %s.macro_data
 ),
 pivot AS (
 	SELECT
+		exchange,
+		currency,
 		date,
 		maxIf(toNullable(value), series = 'DGS10') AS dgs10,
 		maxIf(toNullable(value), series = 'DGS2') AS dgs2,
@@ -516,9 +606,11 @@ pivot AS (
 		maxIf(toNullable(value), series = 'FEDFUNDS') AS fedfunds,
 		maxIf(toNullable(value), series = 'CPIAUCSL') AS cpi
 	FROM %s.macro_data
-	GROUP BY date
+	GROUP BY exchange, currency, date
 )
 SELECT
+	d.exchange AS exchange,
+	d.currency AS currency,
 	d.date AS date,
 	if(not isNull(p.t10y2y), p.t10y2y, if(not isNull(p.dgs10) AND not isNull(p.dgs2), p.dgs10 - p.dgs2, NULL)) AS yield_spread,
 	if(not isNull(p.cpi) AND not isNull(py.cpi) AND py.cpi != 0, ((p.cpi / py.cpi) - 1.0) * 100.0, NULL) AS inflation_yoy_percent,
@@ -531,11 +623,13 @@ SELECT
 		NULL) AS macro_momentum,
 	now() AS ingested_at
 FROM dates d
-LEFT JOIN pivot p ON p.date = d.date
-LEFT JOIN pivot py ON py.date = addYears(d.date, -1)`, c.database, c.database, c.database, c.database),
+LEFT JOIN pivot p ON p.exchange = d.exchange AND p.currency = d.currency AND p.date = d.date
+LEFT JOIN pivot py ON py.exchange = d.exchange AND py.currency = d.currency AND py.date = addYears(d.date, -1)`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_asset_factors_daily
 TO %s.asset_factors_daily AS
 SELECT
+	ff.exchange AS exchange,
+	ff.currency AS currency,
 	ff.symbol AS symbol,
 	ff.as_of_date AS date,
 	ff.pe AS pe,
@@ -565,15 +659,18 @@ SELECT
 FROM %s.fundamental_factors ff
 LEFT JOIN (
 	SELECT
+		exchange,
 		symbol,
 		argMax(earnings_momentum, ingested_at) AS earnings_momentum
 	FROM %s.earnings_analytics
-	GROUP BY symbol
-) ea ON ff.symbol = ea.symbol
-LEFT JOIN %s.macro_features_daily mf ON ff.as_of_date = mf.date`, c.database, c.database, c.database, c.database, c.database),
+	GROUP BY exchange, symbol
+) ea ON ff.exchange = ea.exchange AND ff.symbol = ea.symbol
+LEFT JOIN %s.macro_features_daily mf ON ff.exchange = mf.exchange AND ff.as_of_date = mf.date`, c.database, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_snapshot
 TO %s.factor_snapshot AS
 SELECT
+ff.exchange AS exchange,
+	ff.currency AS currency,
 	ff.symbol AS symbol,
 	ff.as_of_date AS date,
 	ff.pe AS pe,
@@ -592,11 +689,41 @@ SELECT
 FROM %s.fundamental_factors ff
 LEFT JOIN (
 	SELECT
+		exchange,
 		symbol,
 		argMax(earnings_momentum, ingested_at) AS earnings_momentum
 	FROM %s.earnings_analytics
-	GROUP BY symbol
-) ea ON ff.symbol = ea.symbol`, c.database, c.database, c.database, c.database),
+	GROUP BY exchange, symbol
+) ea ON ff.exchange = ea.exchange AND ff.symbol = ea.symbol`, c.database, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_rank_intraday
+TO %s.factor_rank_intraday AS
+SELECT
+exchange,
+currency,
+toStartOfFiveMinute(ingested_at) AS bucket,
+date,
+symbol,
+pe,
+pb,
+roe,
+price,
+market_cap,
+sector,
+industry,
+country,
+debt_to_equity,
+profit_margin,
+revenue_growth,
+earnings_momentum,
+(
+	0.3 * roe +
+	0.2 * profit_margin +
+	0.2 * revenue_growth +
+	0.2 * ifNull(earnings_momentum, 0) -
+	0.1 * pe
+) AS score,
+now() AS ingested_at
+FROM %s.factor_snapshot`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
@@ -683,6 +810,18 @@ ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`
 ADD INDEX IF NOT EXISTS idx_date date TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
 ADD INDEX IF NOT EXISTS idx_rank factor_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_bucket bucket TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_score score TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_market_cap market_cap TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_pe pe TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_roe roe TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
 ADD PROJECTION IF NOT EXISTS backtest_projection
 (
@@ -721,11 +860,14 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 		record.Fetched = time.Now().UTC()
 	}
 
+	exchange, currency, symbol := normalizeRecordDimensions(record)
 	row := map[string]any{
 		"provider":     record.Provider,
 		"category":     record.Category,
 		"endpoint":     record.Endpoint,
-		"symbol":       record.Symbol,
+		"exchange":     exchange,
+		"currency":     currency,
+		"symbol":       symbol,
 		"payload":      string(record.Payload),
 		"payload_hash": hashPayload(record.Payload),
 		"fetched_at":   record.Fetched.UTC().Format(time.RFC3339Nano),
@@ -743,7 +885,17 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	if table == "" {
 		table = "ticks"
 	}
-	if err := c.EnsureTickTable(ctx, table); err != nil {
+	tick.Symbol = strings.ToUpper(strings.TrimSpace(tick.Symbol))
+	tick.Exchange = strings.ToUpper(strings.TrimSpace(tick.Exchange))
+	tick.Source = strings.ToLower(strings.TrimSpace(tick.Source))
+	tick.Currency = strings.ToUpper(strings.TrimSpace(tick.Currency))
+	if tick.Exchange == "" {
+		tick.Exchange = defaultExchangeFromSource(tick.Source)
+	}
+	if tick.Currency == "" {
+		tick.Currency = defaultCurrencyFromSource(tick.Source)
+	}
+	if err := c.ensureTickTableOnce(ctx, table); err != nil {
 		return err
 	}
 	b, err := json.Marshal(tick)
@@ -754,11 +906,97 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	return c.exec(ctx, query, append(b, '\n'))
 }
 
+func defaultExchangeFromSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "NSE"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "NASDAQ"
+	default:
+		return ""
+	}
+}
+
+func defaultCurrencyFromSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "INR"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "USD"
+	default:
+		return ""
+	}
+}
+
+func defaultCurrencyFromExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE":
+		return "INR"
+	case "NASDAQ", "NYSE", "ARCA", "AMEX":
+		return "USD"
+	default:
+		return ""
+	}
+}
+
+func normalizeRecordDimensions(record MarketDataRecord) (string, string, string) {
+	rawSymbol := strings.TrimSpace(record.Symbol)
+	exchange := ""
+	symbol := strings.ToUpper(rawSymbol)
+	if idx := strings.Index(rawSymbol, ":"); idx > 0 && idx < len(rawSymbol)-1 {
+		exchange = strings.ToUpper(strings.TrimSpace(rawSymbol[:idx]))
+		symbol = strings.ToUpper(strings.TrimSpace(rawSymbol[idx+1:]))
+	}
+	currency := ""
+	if len(record.Payload) > 0 {
+		var payload map[string]any
+		if err := json.Unmarshal(record.Payload, &payload); err == nil {
+			if exchange == "" {
+				if v, ok := payload["exchange"].(string); ok {
+					exchange = strings.ToUpper(strings.TrimSpace(v))
+				}
+			}
+			if v, ok := payload["currency"].(string); ok {
+				currency = strings.ToUpper(strings.TrimSpace(v))
+			}
+		}
+	}
+	if exchange == "" {
+		exchange = defaultExchangeFromSource(record.Provider)
+	}
+	if currency == "" {
+		currency = defaultCurrencyFromExchange(exchange)
+	}
+	if currency == "" {
+		currency = defaultCurrencyFromSource(record.Provider)
+	}
+	return exchange, currency, symbol
+}
+
+func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table string) error {
+	c.tickMu.Lock()
+	if _, ok := c.tickReady[table]; ok {
+		c.tickMu.Unlock()
+		return nil
+	}
+	c.tickMu.Unlock()
+
+	if err := c.EnsureTickTable(ctx, table); err != nil {
+		return err
+	}
+
+	c.tickMu.Lock()
+	c.tickReady[table] = struct{}{}
+	c.tickMu.Unlock()
+	return nil
+}
+
 func (c *ClickHouseRecordStore) EnsureTickTable(ctx context.Context, table string) error {
 	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
 symbol String,
-source String,
-currency String,
+exchange LowCardinality(String),
+source LowCardinality(String),
+currency LowCardinality(String),
 event_type String,
 event_time Int64,
 ingest_time Int64,
@@ -770,12 +1008,12 @@ ask Float64,
 quality String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
-ORDER BY (symbol, event_time, sequence)
+ORDER BY (exchange, symbol, event_time, sequence)
 SETTINGS index_granularity = 8192`, c.database, table)
 	if err := c.exec(ctx, query, nil); err != nil {
 		return err
 	}
-	alter := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency String AFTER source", c.database, table)
+	alter := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency LowCardinality(String) AFTER source", c.database, table)
 	return c.exec(ctx, alter, nil)
 }
 
@@ -823,29 +1061,24 @@ func (c *ClickHouseRecordStore) createRestTable(ctx context.Context) error {
 provider String CODEC(ZSTD(3)),
 category String CODEC(ZSTD(3)),
 endpoint String CODEC(ZSTD(3)),
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 payload JSON,
 payload_hash String CODEC(ZSTD(3)),
 fetched_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(fetched_at)
-ORDER BY (provider, category, endpoint, symbol)
+ORDER BY (provider, category, endpoint, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database, c.restTable)
-	if err := c.exec(ctx, jsonDDL, nil); err == nil {
-		return nil
+	if err := c.exec(ctx, jsonDDL, nil); err != nil {
+		return err
 	}
-	// Backward-compatible fallback for older ClickHouse versions.
-	fallbackDDL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
-provider String CODEC(ZSTD(3)),
-category String CODEC(ZSTD(3)),
-endpoint String CODEC(ZSTD(3)),
-symbol String CODEC(ZSTD(3)),
-payload String CODEC(ZSTD(3)),
-payload_hash String CODEC(ZSTD(3)),
-fetched_at String CODEC(ZSTD(3))
-) ENGINE = ReplacingMergeTree(fetched_at)
-ORDER BY (provider, category, endpoint, symbol)
-SETTINGS index_granularity = 8192`, c.database, c.restTable)
-	return c.exec(ctx, fallbackDDL, nil)
+	alterExchange := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS exchange LowCardinality(String) AFTER endpoint", c.database, c.restTable)
+	if err := c.exec(ctx, alterExchange, nil); err != nil {
+		return err
+	}
+	alterCurrency := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency LowCardinality(String) AFTER exchange", c.database, c.restTable)
+	return c.exec(ctx, alterCurrency, nil)
 }
 
 func gzipCompressBytes(data []byte) ([]byte, error) {
@@ -893,6 +1126,7 @@ func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Contex
 
 	createKafkaTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
 symbol String,
+exchange String,
 source String,
 currency String,
 event_type String,
@@ -915,6 +1149,10 @@ SETTINGS
 	if err := c.exec(ctx, createKafkaTable, nil); err != nil {
 		return err
 	}
+	alterKafkaExchange := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS exchange String AFTER symbol", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaExchange, nil); err != nil {
+		return err
+	}
 	alterKafka := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency String AFTER source", c.database, kafkaTable)
 	if err := c.exec(ctx, alterKafka, nil); err != nil {
 		return err
@@ -924,6 +1162,7 @@ SETTINGS
 TO %s.%s AS
 SELECT
 symbol,
+exchange,
 source,
 currency,
 event_type,

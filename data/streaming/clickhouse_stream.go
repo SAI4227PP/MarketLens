@@ -4,6 +4,7 @@ import (
 	"context"
 	"marketlens/data/connectors"
 	"marketlens/data/storage"
+	"strings"
 )
 
 type ClickHouseStream struct {
@@ -33,8 +34,13 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 	if c.store == nil {
 		return nil
 	}
+	exchange := strings.ToUpper(strings.TrimSpace(evt.Exchange))
+	if exchange == "" {
+		exchange = defaultExchangeForSource(evt.Source)
+	}
 	return c.store.SaveTick(ctx, c.table, storage.ClickHouseTick{
 		Symbol:     evt.Symbol,
+		Exchange:   exchange,
 		Source:     evt.Source,
 		Currency:   evt.Currency,
 		EventType:  evt.EventType,
@@ -47,6 +53,17 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 		Ask:        evt.Ask,
 		Quality:    evt.Quality,
 	})
+}
+
+func defaultExchangeForSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "NSE"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "NASDAQ"
+	default:
+		return ""
+	}
 }
 
 func (c *ClickHouseStream) Close() error {

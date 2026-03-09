@@ -429,6 +429,7 @@ func (f *FinnhubConnector) toMarketEvent(tr finnhubTrade) (MarketEvent, bool) {
 	return MarketEvent{
 		Symbol:     strings.ToUpper(strings.TrimSpace(tr.Symbol)),
 		Source:     f.Name(),
+		Exchange:   strings.ToUpper(strings.TrimSpace(tr.Exchange)),
 		Currency:   finnhubCurrency,
 		EventType:  "t",
 		EventTime:  eventTs,

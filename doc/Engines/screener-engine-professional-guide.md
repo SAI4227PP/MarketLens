@@ -31,6 +31,7 @@ Screener Engine
         v
 ClickHouse
   - factor_snapshot
+  - factor_rank_intraday (latest bucket for score mode)
   - asset_factors_daily
   - projection + skipping index acceleration
         |
@@ -72,7 +73,8 @@ Default ordering:
 - `roe DESC, pe ASC, market_cap DESC`
 
 Score mode:
-- when `sort_by=score`, query computes:
+- when `sort_by=score`, query reads from `factor_rank_intraday` (latest `bucket`)
+- score is precomputed by MV using:
 - `score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
 - order: `score DESC, roe DESC, pe ASC, market_cap DESC`
 
@@ -303,12 +305,14 @@ GET /v1/screener?limit=2&offset=2
 ### 5.1 Fundamental factors acceleration
 Applied in `ClickHouseRecordStore.Setup()`:
 - `factor_snapshot` table + `mv_factor_snapshot` materialized view (pre-joined fundamentals + earnings momentum)
+- `factor_rank_intraday` table + `mv_factor_rank_intraday` materialized view (precomputed score in 5-minute buckets)
 - data skipping indexes:
 - `idx_pe` on `pe`
 - `idx_roe` on `roe`
 - `idx_pb` on `pb`
 - `idx_market_cap` on `market_cap`
 - `idx_momentum` on `earnings_momentum` (`factor_snapshot`)
+- `idx_bucket`, `idx_score`, `idx_market_cap`, `idx_pe`, `idx_roe`, `idx_pb` (`factor_rank_intraday`)
 
 - projections:
 - `factor_screen`
@@ -363,6 +367,7 @@ GET /v1/screener/cross-asset?macro_regime=expansion
 - ensure ClickHouse setup/migrations run before serving screener endpoints
 - projections/indexes are added in optional DDL block for compatibility
 - best performance is achieved after sufficient data is loaded and merges stabilize
+- `sort_by=score` is served from the latest intraday rank bucket; freshness depends on materialized-view ingestion cadence
 
 ## 10. Next Recommended Enhancements
 - add endpoint for saved screener presets

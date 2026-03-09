@@ -48,7 +48,10 @@ func NewCorrelationEngineWithConfig(cfg CorrelationEngineConfig) *CorrelationEng
 }
 
 func (c *CorrelationEngine) Correlation(ctx context.Context, rawSymbols, metric, period string) (map[string]any, error) {
-	symbols := normalizeSymbols(rawSymbols)
+	symbols, exchange, currency, err := parseCorrelationUniverse(rawSymbols)
+	if err != nil {
+		return nil, err
+	}
 	if len(symbols) < 2 {
 		return nil, errors.New("at least two symbols are required")
 	}
@@ -59,6 +62,8 @@ func (c *CorrelationEngine) Correlation(ctx context.Context, rawSymbols, metric,
 	symbolExpr, symbolParams := buildSymbolParams(symbols)
 	params := map[string]string{
 		"from_date": fromDate.Format("2006-01-02"),
+		"exchange":  exchange,
+		"currency":  currency,
 	}
 	for k, v := range symbolParams {
 		params[k] = v
@@ -78,12 +83,16 @@ ANY INNER JOIN (
 	FROM %s.daily_returns
 	PREWHERE symbol IN (%s)
 	WHERE d >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 ) r1 ON r1.symbol = s1.symbol
 ANY INNER JOIN (
 	SELECT symbol, d, r
 	FROM %s.daily_returns
 	PREWHERE symbol IN (%s)
 	WHERE d >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 ) r2 ON r2.symbol = s2.symbol AND r1.d = r2.d
 WHERE s1.symbol <= s2.symbol
 AND isFinite(r1.r)
@@ -134,6 +143,8 @@ FORMAT JSONEachRow`, symbolExpr, symbolExpr, c.cfg.ClickHouseDatabase, symbolExp
 		"metric": "price",
 		"correlationBasis": "returns",
 		"period": resolvedPeriod,
+		"exchange": exchange,
+		"currency": currency,
 		"symbols": symbols,
 		"count":  len(symbols),
 		"pairs":  pairs,
@@ -253,7 +264,10 @@ func buildSymbolParams(symbols []string) (string, map[string]string) {
 }
 
 func (c *CorrelationEngine) RollingCorrelation(ctx context.Context, rawSymbols, metric, period string, window int) (map[string]any, error) {
-	symbols := normalizeSymbols(rawSymbols)
+	symbols, exchange, currency, err := parseCorrelationUniverse(rawSymbols)
+	if err != nil {
+		return nil, err
+	}
 	if len(symbols) < 2 {
 		return nil, errors.New("at least two symbols are required")
 	}
@@ -270,6 +284,8 @@ func (c *CorrelationEngine) RollingCorrelation(ctx context.Context, rawSymbols, 
 	symbolExpr, symbolParams := buildSymbolParams(symbols)
 	params := map[string]string{
 		"from_date": fromDate.Format("2006-01-02"),
+		"exchange":  exchange,
+		"currency":  currency,
 	}
 	for k, v := range symbolParams {
 		params[k] = v
@@ -293,12 +309,16 @@ func (c *CorrelationEngine) RollingCorrelation(ctx context.Context, rawSymbols, 
 		FROM %s.daily_returns
 		PREWHERE symbol IN (%s)
 		WHERE d >= {from_date:Date}
+		AND exchange = {exchange:String}
+		AND currency = {currency:String}
 	) r1 ON r1.symbol = s1.symbol
 	ANY INNER JOIN (
 		SELECT symbol, d, r
 		FROM %s.daily_returns
 		PREWHERE symbol IN (%s)
 		WHERE d >= {from_date:Date}
+		AND exchange = {exchange:String}
+		AND currency = {currency:String}
 	) r2 ON r2.symbol = s2.symbol AND r1.d = r2.d
 	WHERE s1.symbol < s2.symbol
 	AND isFinite(r1.r)
@@ -355,6 +375,8 @@ FORMAT JSONEachRow`, symbolExpr, symbolExpr, c.cfg.ClickHouseDatabase, symbolExp
 			"metric":           "price",
 			"correlationBasis": "returns",
 			"period":           resolvedPeriod,
+			"exchange":         exchange,
+			"currency":         currency,
 			"window":           window,
 			"symbols":          symbols,
 			"count":            2,
@@ -376,6 +398,8 @@ FORMAT JSONEachRow`, symbolExpr, symbolExpr, c.cfg.ClickHouseDatabase, symbolExp
 		"metric":           "price",
 		"correlationBasis": "returns",
 		"period":           resolvedPeriod,
+		"exchange":         exchange,
+		"currency":         currency,
 		"window":           window,
 		"symbols":          symbols,
 		"seriesCount":      len(series),
@@ -387,7 +411,10 @@ func (c *CorrelationEngine) RollingCorrelationMulti(ctx context.Context, rawSymb
 	if len(windows) == 0 {
 		return nil, errors.New("windows is required")
 	}
-	symbols := normalizeSymbols(rawSymbols)
+	symbols, exchange, currency, err := parseCorrelationUniverse(rawSymbols)
+	if err != nil {
+		return nil, err
+	}
 	if len(symbols) < 2 {
 		return nil, errors.New("at least two symbols are required")
 	}
@@ -416,6 +443,8 @@ func (c *CorrelationEngine) RollingCorrelationMulti(ctx context.Context, rawSymb
 		"correlationBasis": "returns",
 		"period":           resolvedPeriod,
 		"fromDate":         fromDate.Format("2006-01-02"),
+		"exchange":         exchange,
+		"currency":         currency,
 		"symbols":          symbols,
 		"windows":          windows,
 		"results":          out,
@@ -448,6 +477,8 @@ ANY INNER JOIN (
 	FROM %s.daily_prices
 	PREWHERE symbol IN (%s)
 	WHERE d >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 ) r1 ON r1.symbol = s1.symbol
 ANY INNER JOIN (
 	SELECT
@@ -457,6 +488,8 @@ ANY INNER JOIN (
 	FROM %s.daily_prices
 	PREWHERE symbol IN (%s)
 	WHERE d >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 ) r2 ON r2.symbol = s2.symbol AND r1.d = r2.d
 WHERE s1.symbol <= s2.symbol
 AND isFinite(r1.r)
@@ -488,6 +521,8 @@ func (c *CorrelationEngine) rollingRowsFallback(ctx context.Context, symbolExpr 
 		FROM %s.daily_prices
 		PREWHERE symbol IN (%s)
 		WHERE d >= {from_date:Date}
+		AND exchange = {exchange:String}
+		AND currency = {currency:String}
 	) r1 ON r1.symbol = s1.symbol
 	ANY INNER JOIN (
 		SELECT
@@ -497,6 +532,8 @@ func (c *CorrelationEngine) rollingRowsFallback(ctx context.Context, symbolExpr 
 		FROM %s.daily_prices
 		PREWHERE symbol IN (%s)
 		WHERE d >= {from_date:Date}
+		AND exchange = {exchange:String}
+		AND currency = {currency:String}
 	) r2 ON r2.symbol = s2.symbol AND r1.d = r2.d
 	WHERE s1.symbol < s2.symbol
 	AND isFinite(r1.r)
@@ -547,5 +584,50 @@ func asFloat64(v any) (float64, bool) {
 	default:
 		f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprintf("%v", v)), 64)
 		return f, err == nil
+	}
+}
+
+func parseCorrelationUniverse(raw string) ([]string, string, string, error) {
+	parts := strings.Split(raw, ",")
+	symbols := make([]string, 0, len(parts))
+	seen := map[string]struct{}{}
+	exchange := "NASDAQ"
+	currency := "USD"
+	for _, part := range parts {
+		token := strings.ToUpper(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+		currentExchange := exchange
+		currentSymbol := token
+		if idx := strings.Index(token, ":"); idx > 0 && idx < len(token)-1 {
+			currentExchange = strings.TrimSpace(token[:idx])
+			currentSymbol = strings.TrimSpace(token[idx+1:])
+		}
+		if !isSafeSymbol(currentExchange) || !isSafeSymbol(currentSymbol) {
+			continue
+		}
+		if exchange == "NASDAQ" && len(symbols) == 0 {
+			exchange = currentExchange
+			currency = defaultCurrencyForExchange(currentExchange)
+		}
+		if !strings.EqualFold(currentExchange, exchange) {
+			return nil, "", "", errors.New("mixed exchanges are not supported in one correlation request")
+		}
+		if _, ok := seen[currentSymbol]; ok {
+			continue
+		}
+		seen[currentSymbol] = struct{}{}
+		symbols = append(symbols, currentSymbol)
+	}
+	return symbols, exchange, currency, nil
+}
+
+func defaultCurrencyForExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE":
+		return "INR"
+	default:
+		return "USD"
 	}
 }

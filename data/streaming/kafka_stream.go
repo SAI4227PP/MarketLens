@@ -176,6 +176,7 @@ func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketE
 
 	record := map[string]any{
 		"symbol":       evt.Symbol,
+		"exchange":     evt.Exchange,
 		"source":       evt.Source,
 		"currency":     evt.Currency,
 		"event_type":   evt.EventType,
@@ -228,6 +229,7 @@ func schemaForChannel(channel string) string {
 	  "namespace":"marketlens.avro",
 	  "fields":[
 	    {"name":"symbol","type":"string"},
+	    {"name":"exchange","type":"string"},
 	    {"name":"source","type":"string"},
 	    {"name":"currency","type":"string"},
 	    {"name":"event_type","type":"string"},
@@ -257,6 +259,10 @@ func normalizeKafkaEvent(evt connectors.MarketEvent) connectors.MarketEvent {
 	if evt.EventType == "" {
 		evt.EventType = "s"
 	}
+	evt.Exchange = strings.ToUpper(strings.TrimSpace(evt.Exchange))
+	if evt.Exchange == "" {
+		evt.Exchange = defaultExchangeForSource(evt.Source)
+	}
 	evt.Currency = strings.ToUpper(strings.TrimSpace(evt.Currency))
 	if evt.Currency == "" {
 		evt.Currency = defaultCurrencyForSource(evt.Source)
@@ -275,11 +281,25 @@ func defaultCurrencyForSource(source string) string {
 	}
 }
 
+func defaultExchangeForSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "NSE"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "NASDAQ"
+	default:
+		return ""
+	}
+}
+
 func exchangeForKafkaEvent(evt connectors.MarketEvent) string {
+	if ex := strings.ToUpper(strings.TrimSpace(evt.Exchange)); ex != "" {
+		return ex
+	}
 	switch strings.ToLower(strings.TrimSpace(evt.Source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq":
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
 		return "NASDAQ"
 	default:
 		return "UNKNOWN"

@@ -48,6 +48,7 @@ type NasdaqEarningsEngine struct {
 }
 
 const nasdaqCurrency = "USD"
+const nasdaqExchange = "NASDAQ"
 
 func NewNasdaqEarningsEngineWithConfig(cfg NasdaqEarningsEngineConfig) *NasdaqEarningsEngine {
 	if cfg.BaseURL == "" {
@@ -1610,6 +1611,7 @@ func (n *NasdaqEarningsEngine) persist(ctx context.Context, category, endpoint, 
 		for k, v := range m {
 			copied[k] = v
 		}
+		copied["exchange"] = nasdaqExchange
 		copied["currency"] = nasdaqCurrency
 		payloadWithCurrency = copied
 	}

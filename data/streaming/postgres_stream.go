@@ -29,6 +29,7 @@ func (p *PostgresStream) Setup(ctx context.Context) error {
 CREATE TABLE IF NOT EXISTS market_ticks (
     id BIGSERIAL PRIMARY KEY,
     symbol TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     currency TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS market_ticks (
 
 CREATE TABLE IF NOT EXISTS latest_prices (
     symbol TEXT PRIMARY KEY,
+    exchange TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     currency TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
@@ -59,13 +61,15 @@ CREATE TABLE IF NOT EXISTS latest_prices (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_market_ticks_symbol_event_time ON market_ticks(symbol, event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_market_ticks_exchange_symbol_event_time ON market_ticks(exchange, symbol, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_source_event_type_time ON market_ticks(source, event_type, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_created_at ON market_ticks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_latest_prices_source ON latest_prices(source);
 CREATE INDEX IF NOT EXISTS idx_latest_prices_updated_at ON latest_prices(updated_at DESC);
 ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
 ALTER TABLE latest_prices ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE latest_prices ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
 `
 	_, err := p.pool.Exec(ctx, ddl)
 	return err
@@ -77,6 +81,10 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	}
 	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	source := strings.ToLower(strings.TrimSpace(evt.Source))
+	exchange := strings.ToUpper(strings.TrimSpace(evt.Exchange))
+	if exchange == "" {
+		exchange = defaultExchangeForSource(source)
+	}
 	currency := strings.ToUpper(strings.TrimSpace(evt.Currency))
 	if currency == "" {
 		currency = defaultCurrencyForSource(source)
@@ -87,9 +95,9 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	}
 
 	if _, err := p.pool.Exec(ctx, `
-INSERT INTO market_ticks (symbol, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-`, symbol, source, currency, eventType, evt.EventTime, evt.IngestTime, evt.Sequence, evt.Price, evt.Size, evt.Bid, evt.Ask, evt.Quality); err != nil {
+INSERT INTO market_ticks (symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+`, symbol, exchange, source, currency, eventType, evt.EventTime, evt.IngestTime, evt.Sequence, evt.Price, evt.Size, evt.Bid, evt.Ask, evt.Quality); err != nil {
 		return fmt.Errorf("postgres tick insert failed: %w", err)
 	}
 
@@ -99,10 +107,11 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	}
 
 	_, err := p.pool.Exec(ctx, `
-INSERT INTO latest_prices (symbol, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+INSERT INTO latest_prices (symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
 ON CONFLICT (symbol)
 DO UPDATE SET
+    exchange = EXCLUDED.exchange,
     source = EXCLUDED.source,
     currency = EXCLUDED.currency,
     event_type = EXCLUDED.event_type,
@@ -116,7 +125,7 @@ DO UPDATE SET
     quality = EXCLUDED.quality,
     updated_at = NOW()
 WHERE latest_prices.event_time <= EXCLUDED.event_time
-`, symbol, source, currency, eventType, evt.EventTime, evt.IngestTime, evt.Sequence, evt.Price, evt.Size, evt.Bid, evt.Ask, evt.Quality)
+`, symbol, exchange, source, currency, eventType, evt.EventTime, evt.IngestTime, evt.Sequence, evt.Price, evt.Size, evt.Bid, evt.Ask, evt.Quality)
 	if err != nil {
 		return fmt.Errorf("postgres latest price upsert failed: %w", err)
 	}
@@ -129,6 +138,17 @@ func defaultCurrencyForSource(source string) string {
 		return "INR"
 	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
 		return "USD"
+	default:
+		return ""
+	}
+}
+
+func defaultExchangeForSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "NSE"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "NASDAQ"
 	default:
 		return ""
 	}

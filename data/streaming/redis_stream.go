@@ -40,6 +40,7 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 
 	values := map[string]any{
 		"symbol":      evt.Symbol,
+		"exchange":    defaultExchangeForSource(evt),
 		"source":      evt.Source,
 		"currency":    strings.ToUpper(strings.TrimSpace(evt.Currency)),
 		"event_type":  evt.EventType,
@@ -72,6 +73,20 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		return err
 	}
 	return r.client.HSet(ctx, r.Key, symbol, packed).Err()
+}
+
+func defaultExchangeForSource(evt connectors.MarketEvent) string {
+	if ex := strings.ToUpper(strings.TrimSpace(evt.Exchange)); ex != "" {
+		return ex
+	}
+	switch strings.ToLower(strings.TrimSpace(evt.Source)) {
+	case "nse":
+		return "NSE"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "NASDAQ"
+	default:
+		return ""
+	}
 }
 
 func (r *RedisStream) Close() error {

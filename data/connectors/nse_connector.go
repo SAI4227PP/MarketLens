@@ -485,6 +485,7 @@ func (n *NSEConnector) toMarketEvent(symbol string, price float64) (MarketEvent,
 	return MarketEvent{
 		Symbol:     strings.ToUpper(symbol),
 		Source:     n.Name(),
+		Exchange:   nseExchange,
 		Currency:   nseCurrency,
 		EventType:  "q",
 		EventTime:  nowMs,

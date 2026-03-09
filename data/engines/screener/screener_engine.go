@@ -26,6 +26,8 @@ type ScreenerFilter struct {
 	Sector      string
 	Industry    string
 	Country     string
+	Exchange    string
+	Currency    string
 	DebtToEquityLT   *float64
 	ProfitMarginGT   *float64
 	RevenueGrowthGT  *float64
@@ -108,6 +110,14 @@ func (s *ScreenerEngine) ScreenFundamentals(ctx context.Context, f ScreenerFilte
 		conditions = append(conditions, "upper(fs.country) = upper({country:String})")
 		params["country"] = strings.TrimSpace(f.Country)
 	}
+	if strings.TrimSpace(f.Exchange) != "" {
+		conditions = append(conditions, "upper(fs.exchange) = upper({exchange:String})")
+		params["exchange"] = strings.TrimSpace(f.Exchange)
+	}
+	if strings.TrimSpace(f.Currency) != "" {
+		conditions = append(conditions, "upper(fs.currency) = upper({currency:String})")
+		params["currency"] = strings.TrimSpace(f.Currency)
+	}
 	if f.DebtToEquityLT != nil {
 		conditions = append(conditions, "fs.debt_to_equity < {debt_to_equity_lt:Float64}")
 		params["debt_to_equity_lt"] = floatString(*f.DebtToEquityLT)
@@ -134,20 +144,63 @@ func (s *ScreenerEngine) ScreenFundamentals(ctx context.Context, f ScreenerFilte
 	scoreMode := strings.EqualFold(strings.TrimSpace(f.SortBy), "score")
 	if scoreMode {
 		selectScore = `,
-(
-	0.3 * roe +
-	0.2 * profit_margin +
-	0.2 * revenue_growth +
-	0.2 * ifNull(earnings_momentum, 0) -
-	0.1 * pe
-) AS score`
+fr.score AS score`
 		scoreOrder = "score DESC, roe DESC, pe ASC, market_cap DESC"
 	}
 	if scoreMode {
 		sortExpr = scoreOrder
+		scoreConditions := make([]string, 0, len(conditions))
+		for _, cond := range conditions {
+			scoreConditions = append(scoreConditions, strings.ReplaceAll(cond, "fs.", "fr."))
+		}
+		scoreWhereClause := "1 = 1"
+		if len(scoreConditions) > 0 {
+			scoreWhereClause += " AND " + strings.Join(scoreConditions, " AND ")
+		}
+		query := fmt.Sprintf(`SELECT
+fr.symbol AS symbol,
+fr.exchange AS exchange,
+fr.currency AS currency,
+toString(fr.date) AS date,
+fr.pe AS pe,
+fr.pb AS pb,
+fr.roe AS roe,
+fr.price AS price,
+fr.market_cap AS market_cap,
+fr.sector AS sector,
+fr.industry AS industry,
+fr.country AS country,
+fr.debt_to_equity AS debt_to_equity,
+fr.profit_margin AS profit_margin,
+fr.revenue_growth AS revenue_growth,
+fr.earnings_momentum AS earnings_momentum%s
+FROM %s.factor_rank_intraday
+AS fr
+WHERE fr.bucket = (SELECT max(bucket) FROM %s.factor_rank_intraday)
+AND %s
+ORDER BY %s
+LIMIT {limit:UInt32}
+OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, selectScore, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, scoreWhereClause, sortExpr)
+		rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"source": "clickhouse",
+			"count":  len(rows),
+			"strategy": f.Strategy,
+			"sortBy": f.SortBy,
+			"sortOrder": f.SortOrder,
+			"limit":  f.Limit,
+			"offset": f.Offset,
+			"rows":   rows,
+		}, nil
 	}
 	query := fmt.Sprintf(`SELECT
 fs.symbol AS symbol,
+fs.exchange AS exchange,
+fs.currency AS currency,
 toString(fs.date) AS date,
 fs.pe AS pe,
 fs.pb AS pb,
@@ -230,6 +283,14 @@ func (s *ScreenerEngine) ScreenCrossAsset(ctx context.Context, f CrossAssetFilte
 		conditions = append(conditions, "date = {date:Date}")
 		params["date"] = strings.TrimSpace(f.Date)
 	}
+	if strings.TrimSpace(f.Exchange) != "" {
+		conditions = append(conditions, "upper(exchange) = upper({exchange:String})")
+		params["exchange"] = strings.TrimSpace(f.Exchange)
+	}
+	if strings.TrimSpace(f.Currency) != "" {
+		conditions = append(conditions, "upper(currency) = upper({currency:String})")
+		params["currency"] = strings.TrimSpace(f.Currency)
+	}
 	whereClause := "1 = 1"
 	if len(conditions) > 0 {
 		whereClause += " AND " + strings.Join(conditions, " AND ")
@@ -252,6 +313,8 @@ func (s *ScreenerEngine) ScreenCrossAsset(ctx context.Context, f CrossAssetFilte
 	}
 	query := fmt.Sprintf(`SELECT
 symbol,
+exchange,
+currency,
 toString(date) AS date,
 pe,
 pb,

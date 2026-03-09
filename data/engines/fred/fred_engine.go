@@ -46,6 +46,7 @@ type FREDEngine struct {
 }
 
 const fredCurrency = "USD"
+const fredExchange = "NASDAQ"
 
 type fredObservationResponse struct {
 	RealtimeStart string `json:"realtime_start"`
@@ -558,6 +559,7 @@ func (f *FREDEngine) persist(ctx context.Context, category, endpoint, symbol str
 		for k, v := range m {
 			copied[k] = v
 		}
+		copied["exchange"] = fredExchange
 		copied["currency"] = fredCurrency
 		payloadWithCurrency = copied
 	}

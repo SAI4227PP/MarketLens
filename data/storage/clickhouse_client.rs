@@ -16,6 +16,7 @@ pub struct AnalyticsRow {
 #[derive(Debug, Clone)]
 pub struct ClickhouseTick {
     pub symbol: String,
+    pub exchange: String,
     pub source: String,
     pub event_type: String,
     pub event_time: i64,
@@ -157,6 +158,7 @@ impl ClickhouseClient {
         let query = format!(
             "CREATE TABLE IF NOT EXISTS {}.{} (
 symbol String,
+exchange String,
 source String,
 event_type String,
 event_time Int64,
@@ -169,7 +171,7 @@ ask Float64,
 quality String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
-ORDER BY (symbol, event_time, sequence)
+ORDER BY (exchange, symbol, event_time, sequence)
 SETTINGS index_granularity = 8192",
             self.database, target
         );
@@ -180,12 +182,13 @@ SETTINGS index_granularity = 8192",
         let target = normalize_identifier_or_default(table.unwrap_or(&self.table), &self.table);
         self.ensure_tick_table(Some(target))?;
         let query = format!(
-            "INSERT INTO {}.{} (symbol, source, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality) FORMAT Values",
+            "INSERT INTO {}.{} (symbol, exchange, source, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality) FORMAT Values",
             self.database, target
         );
         let body = format!(
-            "('{}', '{}', '{}', {}, {}, {}, {}, {}, {}, {}, '{}')",
+            "('{}', '{}', '{}', '{}', {}, {}, {}, {}, {}, {}, {}, '{}')",
             escape(&tick.symbol),
+            escape(&tick.exchange),
             escape(&tick.source),
             escape(&tick.event_type),
             tick.event_time,
@@ -244,6 +247,7 @@ SETTINGS index_granularity = 8192",
         let event_time = row.ts_ms as i64;
         let tick = ClickhouseTick {
             symbol: row.symbol.clone(),
+            exchange: "NASDAQ".to_string(),
             source: "analytics".to_string(),
             event_type: row.metric.clone(),
             event_time,

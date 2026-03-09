@@ -63,8 +63,9 @@ func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int) (
 symbol,
 name,
 type,
-exchange,
-country,
+	exchange,
+	currency,
+	country,
 sector,
 industry,
 market_cap

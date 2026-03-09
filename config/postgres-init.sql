@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS market_data (
 CREATE TABLE IF NOT EXISTS market_ticks (
     id BIGSERIAL PRIMARY KEY,
     symbol TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     currency TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS market_ticks (
 
 CREATE TABLE IF NOT EXISTS latest_prices (
     symbol TEXT PRIMARY KEY,
+    exchange TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     currency TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
@@ -64,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_market_data_symbol ON market_data(symbol);
 CREATE INDEX IF NOT EXISTS idx_market_data_fetched_at ON market_data(fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_market_data_payload_hash ON market_data(payload_hash);
 
-CREATE INDEX IF NOT EXISTS idx_market_ticks_symbol_event_time ON market_ticks(symbol, event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_market_ticks_exchange_symbol_event_time ON market_ticks(exchange, symbol, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_source_event_type_time ON market_ticks(source, event_type, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_created_at ON market_ticks(created_at DESC);
 
@@ -72,6 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_latest_prices_source ON latest_prices(source);
 CREATE INDEX IF NOT EXISTS idx_latest_prices_updated_at ON latest_prices(updated_at DESC);
 ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
 ALTER TABLE latest_prices ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE latest_prices ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
 
 -- Engine/analytics tables (Postgres mirrors of ClickHouse datasets).
 CREATE TABLE IF NOT EXISTS fundamentals_timeseries (
@@ -345,6 +349,44 @@ CREATE TABLE IF NOT EXISTS daily_returns (
     UNIQUE(symbol, d)
 );
 
+-- USD currency tagging for all US engine analytics tables.
+ALTER TABLE fundamentals_timeseries ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE fundamentals_timeseries ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE fundamental_factors ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE fundamental_factors ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE factor_timeseries ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE factor_timeseries ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE factor_deltas ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE factor_deltas ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE factor_snapshot ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE factor_snapshot ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE factor_rank_snapshot ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE factor_rank_snapshot ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE symbol_master ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE symbol_master ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE nasdaq_earnings_calendar ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE nasdaq_stock_earnings ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE nasdaq_stock_earnings ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE earnings_analytics ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE earnings_analytics ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE latest_market_cap ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE latest_market_cap ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE macro_data ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE macro_data ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE macro_features_daily ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE macro_features_daily ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE macro_signals_daily ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE macro_signals_daily ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE asset_factors_daily ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE asset_factors_daily ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE daily_prices ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE daily_prices ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+ALTER TABLE daily_returns ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE daily_returns ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+
 \connect coingecko_market
 
 CREATE TABLE IF NOT EXISTS market_data (
@@ -383,6 +425,7 @@ CREATE TABLE IF NOT EXISTS market_data (
 CREATE TABLE IF NOT EXISTS market_ticks (
     id BIGSERIAL PRIMARY KEY,
     symbol TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     currency TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
@@ -399,6 +442,7 @@ CREATE TABLE IF NOT EXISTS market_ticks (
 
 CREATE TABLE IF NOT EXISTS latest_prices (
     symbol TEXT PRIMARY KEY,
+    exchange TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL,
     currency TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
@@ -418,7 +462,7 @@ CREATE INDEX IF NOT EXISTS idx_market_data_symbol ON market_data(symbol);
 CREATE INDEX IF NOT EXISTS idx_market_data_fetched_at ON market_data(fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_market_data_payload_hash ON market_data(payload_hash);
 
-CREATE INDEX IF NOT EXISTS idx_market_ticks_symbol_event_time ON market_ticks(symbol, event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_market_ticks_exchange_symbol_event_time ON market_ticks(exchange, symbol, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_source_event_type_time ON market_ticks(source, event_type, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_created_at ON market_ticks(created_at DESC);
 
@@ -426,3 +470,5 @@ CREATE INDEX IF NOT EXISTS idx_latest_prices_source ON latest_prices(source);
 CREATE INDEX IF NOT EXISTS idx_latest_prices_updated_at ON latest_prices(updated_at DESC);
 ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
 ALTER TABLE latest_prices ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE latest_prices ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';

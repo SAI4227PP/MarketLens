@@ -24,6 +24,12 @@ type RiskEngine struct {
 	queryClient *storage.ClickHouseQueryClient
 }
 
+type riskAsset struct {
+	Exchange string
+	Symbol   string
+	Label    string
+}
+
 func NewRiskEngineWithConfig(cfg RiskEngineConfig) *RiskEngine {
 	cfg.ClickHouseEndpoint, cfg.ClickHouseDatabase, cfg.RequestTimeout = storage.ResolveClickHouseDefaults(
 		cfg.ClickHouseEndpoint,
@@ -44,46 +50,59 @@ func NewRiskEngineWithConfig(cfg RiskEngineConfig) *RiskEngine {
 }
 
 func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark, period string, confidence float64) (map[string]any, error) {
-	symbols := normalizeSymbols(rawSymbols)
-	if len(symbols) < 1 {
+	assets := normalizeRiskAssets(rawSymbols)
+	if len(assets) < 1 {
 		return nil, errors.New("at least one symbol is required")
 	}
-	weights, hasWeights, err := parseWeights(rawWeights, len(symbols))
+	symbols := riskAssetLabels(assets)
+	weights, hasWeights, err := parseWeights(rawWeights, len(assets))
 	if err != nil {
 		return nil, err
 	}
 	if !hasWeights {
-		weights = equalWeights(len(symbols))
+		weights = equalWeights(len(assets))
 	}
 	if confidence <= 0 || confidence >= 1 {
 		confidence = 0.95
 	}
-	bench := strings.ToUpper(strings.TrimSpace(benchmark))
-	if bench == "" {
-		bench = "SPY"
+	benchAsset, ok := parseRiskAsset(strings.TrimSpace(benchmark))
+	if strings.TrimSpace(benchmark) == "" {
+		benchAsset, ok = parseRiskAsset("NASDAQ:SPY")
 	}
-	if !isSafeSymbol(bench) {
+	if !ok {
 		return nil, errors.New("invalid benchmark")
 	}
+	bench := benchAsset.Label
 	fromDate, resolvedPeriod := resolvePeriod(period)
 
-	assetRows, err := r.queryReturns(ctx, symbols, fromDate)
+	assetRows, err := r.queryReturns(ctx, assets, fromDate)
 	if err != nil {
 		return nil, err
 	}
 	portfolioSeries, dateLabels := buildPortfolioReturnSeries(assetRows, symbols, weights)
+	assetCurrency, err := detectRiskCurrency(assetRows, symbols)
+	if err != nil {
+		return nil, err
+	}
 	if len(portfolioSeries) < 20 {
 		return nil, fmt.Errorf("insufficient portfolio return observations: %d", len(portfolioSeries))
 	}
 
-	benchRows, err := r.queryReturns(ctx, []string{bench}, fromDate)
+	benchRows, err := r.queryReturns(ctx, []riskAsset{benchAsset}, fromDate)
 	if err != nil {
 		return nil, err
 	}
 	benchByDate := map[string]float64{}
+	benchCurrency, err := detectRiskCurrency(benchRows, []string{bench})
+	if err != nil {
+		return nil, err
+	}
+	if assetCurrency != "" && benchCurrency != "" && !strings.EqualFold(assetCurrency, benchCurrency) {
+		return nil, fmt.Errorf("benchmark currency mismatch: portfolio=%s benchmark=%s", assetCurrency, benchCurrency)
+	}
 	for _, row := range benchRows {
 		d := asString(row["date"])
-		s := asString(row["symbol"])
+		s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
 		v, ok := asFloat64(row["ret"])
 		if !ok || d == "" || s != bench {
 			continue
@@ -113,7 +132,7 @@ func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark
 	skew := computeSkewness(portfolioAligned)
 	kurt := computeExcessKurtosis(portfolioAligned)
 
-	factorRows, err := r.queryLatestFactorSnapshot(ctx, symbols)
+	factorRows, err := r.queryLatestFactorSnapshot(ctx, assets)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +149,7 @@ func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark
 		"symbols":     symbols,
 		"weights":     vectorBySymbol(symbols, weights),
 		"benchmark":   bench,
+		"currency":    firstNonEmpty(assetCurrency, benchCurrency),
 		"count":       len(portfolioAligned),
 		"beta":        beta,
 		"trackingError": te,
@@ -150,8 +170,8 @@ func (r *RiskEngine) Risk(ctx context.Context, rawSymbols, rawWeights, benchmark
 	}, nil
 }
 
-func (r *RiskEngine) queryReturns(ctx context.Context, symbols []string, fromDate time.Time) ([]map[string]any, error) {
-	symbolExpr, symbolParams := buildSymbolParams(symbols)
+func (r *RiskEngine) queryReturns(ctx context.Context, assets []riskAsset, fromDate time.Time) ([]map[string]any, error) {
+	symbolExpr, symbolParams := buildRiskAssetTupleParams(assets)
 	params := map[string]string{
 		"from_date": fromDate.Format("2006-01-02"),
 	}
@@ -160,25 +180,29 @@ func (r *RiskEngine) queryReturns(ctx context.Context, symbols []string, fromDat
 	}
 	query := fmt.Sprintf(`SELECT
 toString(d) AS date,
+exchange,
 symbol,
+currency,
 r AS ret
 FROM %s.daily_returns
-PREWHERE symbol IN (%s)
+PREWHERE (exchange, symbol, currency) IN (%s)
 WHERE d >= {from_date:Date}
 AND isFinite(r)
-ORDER BY d ASC, symbol ASC
+ORDER BY d ASC, exchange ASC, symbol ASC
 FORMAT JSONEachRow`, r.cfg.ClickHouseDatabase, symbolExpr)
 	return r.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
 }
 
-func (r *RiskEngine) queryLatestFactorSnapshot(ctx context.Context, symbols []string) ([]map[string]any, error) {
-	symbolExpr, symbolParams := buildSymbolParams(symbols)
+func (r *RiskEngine) queryLatestFactorSnapshot(ctx context.Context, assets []riskAsset) ([]map[string]any, error) {
+	symbolExpr, symbolParams := buildRiskAssetTupleParams(assets)
 	params := map[string]string{}
 	for k, v := range symbolParams {
 		params[k] = v
 	}
 	query := fmt.Sprintf(`SELECT
+exchange,
 symbol,
+argMax(currency, date) AS currency,
 argMax(roe, date) AS roe,
 argMax(pe, date) AS pe,
 argMax(pb, date) AS pb,
@@ -189,8 +213,8 @@ argMax(revenue_growth, date) AS revenue_growth,
 argMax(earnings_momentum, date) AS earnings_momentum,
 argMax(sector, date) AS sector
 FROM %s.factor_snapshot
-PREWHERE symbol IN (%s)
-GROUP BY symbol
+PREWHERE (exchange, symbol, currency) IN (%s)
+GROUP BY exchange, symbol
 FORMAT JSONEachRow`, r.cfg.ClickHouseDatabase, symbolExpr)
 	return r.queryClient.QueryJSONEachRow(ctx, query, params, 1024)
 }
@@ -199,7 +223,7 @@ func buildPortfolioReturnSeries(rows []map[string]any, symbols []string, weights
 	byDate := map[string]map[string]float64{}
 	for _, row := range rows {
 		d := asString(row["date"])
-		s := asString(row["symbol"])
+		s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
 		v, ok := asFloat64(row["ret"])
 		if !ok || d == "" || s == "" {
 			continue
@@ -278,7 +302,7 @@ func computeExposures(rows []map[string]any, symbols []string, weights []float64
 	}
 	bySymbol := map[string]snapshot{}
 	for _, row := range rows {
-		sym := strings.ToUpper(asString(row["symbol"]))
+		sym := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
 		if sym == "" {
 			continue
 		}
@@ -560,34 +584,83 @@ func resolvePeriod(raw string) (time.Time, string) {
 	}
 }
 
-func buildSymbolParams(symbols []string) (string, map[string]string) {
-	predicates := make([]string, 0, len(symbols))
-	params := make(map[string]string, len(symbols))
-	for i, sym := range symbols {
-		k := fmt.Sprintf("sym%d", i)
-		predicates = append(predicates, fmt.Sprintf("{%s:String}", k))
-		params[k] = sym
+func buildRiskAssetTupleParams(assets []riskAsset) (string, map[string]string) {
+	predicates := make([]string, 0, len(assets))
+	params := make(map[string]string, len(assets)*3)
+	for i, a := range assets {
+		ek := fmt.Sprintf("ex%d", i)
+		sk := fmt.Sprintf("sym%d", i)
+		ck := fmt.Sprintf("cur%d", i)
+		predicates = append(predicates, fmt.Sprintf("({%s:String}, {%s:String}, {%s:String})", ek, sk, ck))
+		params[ek] = a.Exchange
+		params[sk] = a.Symbol
+		params[ck] = defaultRiskCurrencyForExchange(a.Exchange)
 	}
 	return strings.Join(predicates, ", "), params
 }
 
-func normalizeSymbols(raw string) []string {
+func defaultRiskCurrencyForExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE":
+		return "INR"
+	case "NASDAQ", "NYSE", "ARCA", "AMEX":
+		return "USD"
+	default:
+		return "USD"
+	}
+}
+
+func normalizeRiskAssets(raw string) []riskAsset {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
 	parts := strings.Split(raw, ",")
 	seen := map[string]struct{}{}
-	out := make([]string, 0, len(parts))
+	out := make([]riskAsset, 0, len(parts))
 	for _, p := range parts {
-		s := strings.ToUpper(strings.TrimSpace(p))
-		if s == "" || !isSafeSymbol(s) {
+		a, ok := parseRiskAsset(p)
+		if !ok {
 			continue
 		}
+		s := a.Label
 		if _, ok := seen[s]; ok {
 			continue
 		}
 		seen[s] = struct{}{}
-		out = append(out, s)
+		out = append(out, a)
+	}
+	return out
+}
+
+func parseRiskAsset(raw string) (riskAsset, bool) {
+	token := strings.ToUpper(strings.TrimSpace(raw))
+	if token == "" {
+		return riskAsset{}, false
+	}
+	exchange := "NASDAQ"
+	symbol := token
+	if idx := strings.Index(token, ":"); idx > 0 && idx < len(token)-1 {
+		exchange = strings.TrimSpace(token[:idx])
+		symbol = strings.TrimSpace(token[idx+1:])
+	}
+	if !isSafeSymbol(exchange) || !isSafeSymbol(symbol) {
+		return riskAsset{}, false
+	}
+	return riskAsset{
+		Exchange: exchange,
+		Symbol:   symbol,
+		Label:    riskAssetLabel(exchange, symbol),
+	}, true
+}
+
+func riskAssetLabel(exchange, symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(exchange)) + ":" + strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+func riskAssetLabels(assets []riskAsset) []string {
+	out := make([]string, 0, len(assets))
+	for _, a := range assets {
+		out = append(out, a.Label)
 	}
 	return out
 }
@@ -663,7 +736,7 @@ func computeFactorRiskDecomposition(
 	assetByDate := map[string]map[string]float64{}
 	for _, row := range assetRows {
 		d := asString(row["date"])
-		s := asString(row["symbol"])
+		s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
 		v, ok := asFloat64(row["ret"])
 		if d == "" || s == "" || !ok {
 			continue
@@ -724,7 +797,7 @@ func computeFactorRiskDecomposition(
 	}
 	exposureBySymbol := map[string]map[string]float64{}
 	for _, row := range factorRows {
-		s := strings.ToUpper(asString(row["symbol"]))
+		s := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
 		if s == "" {
 			continue
 		}
@@ -955,4 +1028,42 @@ func maxFloat(a, b float64) float64 {
 		return a
 	}
 	return b
+}
+
+func detectRiskCurrency(rows []map[string]any, labels []string) (string, error) {
+	allowed := map[string]struct{}{}
+	for _, l := range labels {
+		allowed[l] = struct{}{}
+	}
+	currencies := map[string]struct{}{}
+	for _, row := range rows {
+		label := riskAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+		if _, ok := allowed[label]; !ok {
+			continue
+		}
+		c := strings.ToUpper(strings.TrimSpace(asString(row["currency"])))
+		if c == "" {
+			continue
+		}
+		currencies[c] = struct{}{}
+	}
+	if len(currencies) == 0 {
+		return "", nil
+	}
+	if len(currencies) > 1 {
+		return "", errors.New("mixed currencies detected in risk universe; use a single currency universe")
+	}
+	for c := range currencies {
+		return c, nil
+	}
+	return "", nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

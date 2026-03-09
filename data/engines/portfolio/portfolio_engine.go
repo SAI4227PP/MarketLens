@@ -25,6 +25,12 @@ type PortfolioEngine struct {
 	queryClient *storage.ClickHouseQueryClient
 }
 
+type portfolioAsset struct {
+	Exchange string
+	Symbol   string
+	Label    string
+}
+
 func NewPortfolioEngineWithConfig(cfg PortfolioEngineConfig) *PortfolioEngine {
 	cfg.ClickHouseEndpoint, cfg.ClickHouseDatabase, cfg.RequestTimeout = storage.ResolveClickHouseDefaults(
 		cfg.ClickHouseEndpoint,
@@ -46,10 +52,11 @@ func NewPortfolioEngineWithConfig(cfg PortfolioEngineConfig) *PortfolioEngine {
 }
 
 func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64, turnoverLambda float64, prevWeightsRaw string) (map[string]any, error) {
-	symbols := normalizePortfolioSymbols(rawSymbols)
-	if len(symbols) < 2 {
+	assets := normalizePortfolioAssets(rawSymbols)
+	if len(assets) < 2 {
 		return nil, errors.New("at least two symbols are required")
 	}
+	symbols := assetLabels(assets)
 	if frontierPoints <= 0 {
 		frontierPoints = 20
 	}
@@ -65,25 +72,29 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 	if maxWeight <= 0 || maxWeight > 1 {
 		maxWeight = 1.0
 	}
-	if maxWeight*float64(len(symbols)) < 1.0 {
-		return nil, fmt.Errorf("max_weight %.4f is infeasible for %d symbols", maxWeight, len(symbols))
+	if maxWeight*float64(len(assets)) < 1.0 {
+		return nil, fmt.Errorf("max_weight %.4f is infeasible for %d symbols", maxWeight, len(assets))
 	}
 	if turnoverLambda < 0 {
 		turnoverLambda = 0
 	}
-	prevWeights, hasPrev, err := parsePrevWeights(prevWeightsRaw, len(symbols), maxWeight)
+	prevWeights, hasPrev, err := parsePrevWeights(prevWeightsRaw, len(assets), maxWeight)
 	if err != nil {
 		return nil, err
 	}
 	if !hasPrev {
-		prevWeights = equalWeights(len(symbols))
+		prevWeights = equalWeights(len(assets))
 	}
 	fromDate, resolvedPeriod := resolvePortfolioPeriod(period)
-	rows, err := p.queryDailyReturns(ctx, symbols, fromDate)
+	rows, err := p.queryDailyReturns(ctx, assets, fromDate)
 	if err != nil {
 		return nil, err
 	}
 	matrix, dates := buildReturnMatrix(rows, symbols)
+	portfolioCurrency, err := detectPortfolioCurrency(rows, symbols)
+	if err != nil {
+		return nil, err
+	}
 	if len(matrix) < 20 {
 		return nil, fmt.Errorf("insufficient aligned return rows: %d", len(matrix))
 	}
@@ -117,6 +128,7 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 		"fromDate":          fromDate.Format("2006-01-02"),
 		"symbols":           symbols,
 		"count":             len(symbols),
+		"currency":          portfolioCurrency,
 		"observations":      len(matrix),
 		"dateRange":         map[string]any{"start": dates[0], "end": dates[len(dates)-1]},
 		"riskFreeRate":      riskFreeRate,
@@ -162,22 +174,23 @@ func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period strin
 }
 
 func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, period, rebalance string, initialCapital, riskFreeRate float64) (map[string]any, error) {
-	symbols := normalizePortfolioSymbols(rawSymbols)
-	if len(symbols) < 2 {
+	assets := normalizePortfolioAssets(rawSymbols)
+	if len(assets) < 2 {
 		return nil, errors.New("at least two symbols are required")
 	}
+	symbols := assetLabels(assets)
 	if initialCapital <= 0 {
 		initialCapital = 100000
 	}
 	if riskFreeRate < -1 {
 		riskFreeRate = 0
 	}
-	targetWeights, hasWeights, err := parseBacktestWeights(rawWeights, len(symbols))
+	targetWeights, hasWeights, err := parseBacktestWeights(rawWeights, len(assets))
 	if err != nil {
 		return nil, err
 	}
 	if !hasWeights {
-		targetWeights = equalWeights(len(symbols))
+		targetWeights = equalWeights(len(assets))
 	}
 	rebal, err := resolveBacktestRebalance(rebalance)
 	if err != nil {
@@ -185,11 +198,15 @@ func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, 
 	}
 
 	fromDate, resolvedPeriod := resolvePortfolioPeriod(period)
-	rows, err := p.queryDailyReturns(ctx, symbols, fromDate)
+	rows, err := p.queryDailyReturns(ctx, assets, fromDate)
 	if err != nil {
 		return nil, err
 	}
 	matrix, dates := buildReturnMatrix(rows, symbols)
+	portfolioCurrency, err := detectPortfolioCurrency(rows, symbols)
+	if err != nil {
+		return nil, err
+	}
 	if len(matrix) < 20 {
 		return nil, fmt.Errorf("insufficient aligned return rows: %d", len(matrix))
 	}
@@ -271,6 +288,7 @@ func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, 
 		"fromDate":        fromDate.Format("2006-01-02"),
 		"symbols":         symbols,
 		"count":           len(symbols),
+		"currency":        portfolioCurrency,
 		"observations":    len(rets),
 		"dateRange":       map[string]any{"start": dates[0], "end": dates[len(dates)-1]},
 		"rebalance":       rebal,
@@ -302,24 +320,26 @@ func (p *PortfolioEngine) Backtest(ctx context.Context, rawSymbols, rawWeights, 
 	}, nil
 }
 
-func (p *PortfolioEngine) queryDailyReturns(ctx context.Context, symbols []string, fromDate time.Time) ([]map[string]any, error) {
-	symbolExpr, symbolParams := buildPortfolioSymbolParams(symbols)
+func (p *PortfolioEngine) queryDailyReturns(ctx context.Context, assets []portfolioAsset, fromDate time.Time) ([]map[string]any, error) {
+	assetExpr, assetParams := buildPortfolioAssetTupleParams(assets)
 	params := map[string]string{
 		"from_date": fromDate.Format("2006-01-02"),
 	}
-	for k, v := range symbolParams {
+	for k, v := range assetParams {
 		params[k] = v
 	}
 	query := fmt.Sprintf(`SELECT
 toString(d) AS date,
+exchange,
 symbol,
+currency,
 r AS ret
 FROM %s.daily_returns
-PREWHERE symbol IN (%s)
+PREWHERE (exchange, symbol, currency) IN (%s)
 WHERE d >= {from_date:Date}
 AND isFinite(r)
-ORDER BY d ASC, symbol ASC
-FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, symbolExpr)
+ORDER BY d ASC, exchange ASC, symbol ASC
+FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, assetExpr)
 	return p.queryClient.QueryJSONEachRow(ctx, query, params, 120000)
 }
 
@@ -327,7 +347,7 @@ func buildReturnMatrix(rows []map[string]any, symbols []string) ([][]float64, []
 	byDate := map[string]map[string]float64{}
 	for _, row := range rows {
 		d := asString(row["date"])
-		s := asString(row["symbol"])
+		s := portfolioAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
 		r, ok := asFloat64(row["ret"])
 		if d == "" || s == "" || !ok {
 			continue
@@ -363,6 +383,35 @@ func buildReturnMatrix(rows []map[string]any, symbols []string) ([][]float64, []
 		}
 	}
 	return mat, outDates
+}
+
+func detectPortfolioCurrency(rows []map[string]any, symbols []string) (string, error) {
+	allowed := map[string]struct{}{}
+	for _, s := range symbols {
+		allowed[s] = struct{}{}
+	}
+	currencies := map[string]struct{}{}
+	for _, row := range rows {
+		label := portfolioAssetLabel(asString(row["exchange"]), asString(row["symbol"]))
+		if _, ok := allowed[label]; !ok {
+			continue
+		}
+		c := strings.ToUpper(strings.TrimSpace(asString(row["currency"])))
+		if c == "" {
+			continue
+		}
+		currencies[c] = struct{}{}
+	}
+	if len(currencies) == 0 {
+		return "", nil
+	}
+	if len(currencies) > 1 {
+		return "", errors.New("mixed currencies detected in portfolio universe; use a single currency universe")
+	}
+	for c := range currencies {
+		return c, nil
+	}
+	return "", nil
 }
 
 func meanVector(matrix [][]float64, annualization float64) []float64 {
@@ -1076,23 +1125,60 @@ func computeMaxDrawdownFromReturns(returns []float64) float64 {
 	return maxDD
 }
 
-func normalizePortfolioSymbols(raw string) []string {
+func normalizePortfolioAssets(raw string) []portfolioAsset {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
 	parts := strings.Split(raw, ",")
 	seen := map[string]struct{}{}
-	out := make([]string, 0, len(parts))
+	out := make([]portfolioAsset, 0, len(parts))
 	for _, p := range parts {
-		s := strings.ToUpper(strings.TrimSpace(p))
-		if s == "" || !isSafePortfolioSymbol(s) {
+		asset, ok := parsePortfolioAsset(p)
+		if !ok {
+			continue
+		}
+		s := asset.Label
+		if s == "" || !isSafePortfolioSymbol(asset.Symbol) || !isSafePortfolioSymbol(asset.Exchange) {
 			continue
 		}
 		if _, ok := seen[s]; ok {
 			continue
 		}
 		seen[s] = struct{}{}
-		out = append(out, s)
+		out = append(out, asset)
+	}
+	return out
+}
+
+func parsePortfolioAsset(raw string) (portfolioAsset, bool) {
+	token := strings.ToUpper(strings.TrimSpace(raw))
+	if token == "" {
+		return portfolioAsset{}, false
+	}
+	exchange := "NASDAQ"
+	symbol := token
+	if idx := strings.Index(token, ":"); idx > 0 && idx < len(token)-1 {
+		exchange = strings.TrimSpace(token[:idx])
+		symbol = strings.TrimSpace(token[idx+1:])
+	}
+	if exchange == "" || symbol == "" || !isSafePortfolioSymbol(exchange) || !isSafePortfolioSymbol(symbol) {
+		return portfolioAsset{}, false
+	}
+	return portfolioAsset{
+		Exchange: exchange,
+		Symbol:   symbol,
+		Label:    portfolioAssetLabel(exchange, symbol),
+	}, true
+}
+
+func portfolioAssetLabel(exchange, symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(exchange)) + ":" + strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+func assetLabels(assets []portfolioAsset) []string {
+	out := make([]string, 0, len(assets))
+	for _, a := range assets {
+		out = append(out, a.Label)
 	}
 	return out
 }
@@ -1134,15 +1220,30 @@ func resolvePortfolioPeriod(raw string) (time.Time, string) {
 	}
 }
 
-func buildPortfolioSymbolParams(symbols []string) (string, map[string]string) {
-	predicates := make([]string, 0, len(symbols))
-	params := make(map[string]string, len(symbols))
-	for i, sym := range symbols {
-		k := fmt.Sprintf("sym%d", i)
-		predicates = append(predicates, fmt.Sprintf("{%s:String}", k))
-		params[k] = sym
+func buildPortfolioAssetTupleParams(assets []portfolioAsset) (string, map[string]string) {
+	predicates := make([]string, 0, len(assets))
+	params := make(map[string]string, len(assets)*3)
+	for i, a := range assets {
+		ek := fmt.Sprintf("ex%d", i)
+		sk := fmt.Sprintf("sym%d", i)
+		ck := fmt.Sprintf("cur%d", i)
+		predicates = append(predicates, fmt.Sprintf("({%s:String}, {%s:String}, {%s:String})", ek, sk, ck))
+		params[ek] = a.Exchange
+		params[sk] = a.Symbol
+		params[ck] = defaultPortfolioCurrencyForExchange(a.Exchange)
 	}
 	return strings.Join(predicates, ", "), params
+}
+
+func defaultPortfolioCurrencyForExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE":
+		return "INR"
+	case "NASDAQ", "NYSE", "ARCA", "AMEX":
+		return "USD"
+	default:
+		return "USD"
+	}
 }
 
 func asString(v any) string {

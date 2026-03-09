@@ -49,7 +49,7 @@ func NewTimeSeriesEngineWithConfig(cfg TimeSeriesEngineConfig) *TimeSeriesEngine
 }
 
 func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period, interval string, limit int, forwardFill bool) (map[string]any, error) {
-	symbols := normalizeSymbols(rawSymbols)
+	symbols, exchange, currency, err := parseTimeSeriesUniverse(rawSymbols)
 	if len(symbols) == 0 {
 		return nil, errors.New("symbol or symbols is required")
 	}
@@ -69,7 +69,7 @@ func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period
 		limit = 50000
 	}
 
-	grouped, err := t.fetchMetricGrouped(ctx, symbols, m, fromDate, resolvedInterval, limit, forwardFill)
+	grouped, err := t.fetchMetricGrouped(ctx, symbols, exchange, currency, m, fromDate, resolvedInterval, limit, forwardFill)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +84,8 @@ func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period
 			"source":   "clickhouse",
 			"symbol":   sym,
 			"metric":   m,
+			"exchange": exchange,
+			"currency": currency,
 			"period":   resolvedPeriod,
 			"interval": resolvedInterval,
 			"forwardFill": forwardFill,
@@ -107,6 +109,8 @@ func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period
 		"source":      "clickhouse",
 		"symbols":     symbols,
 		"metric":      m,
+		"exchange":    exchange,
+		"currency":    currency,
 		"period":      resolvedPeriod,
 		"interval":    resolvedInterval,
 		"forwardFill": forwardFill,
@@ -117,7 +121,7 @@ func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period
 }
 
 func (t *TimeSeriesEngine) FetchMulti(ctx context.Context, rawSymbols, rawMetrics, period, interval string, limit int, forwardFill bool) (map[string]any, error) {
-	symbols := normalizeSymbols(rawSymbols)
+	symbols, exchange, currency, err := parseTimeSeriesUniverse(rawSymbols)
 	if len(symbols) == 0 {
 		return nil, errors.New("symbol or symbols is required")
 	}
@@ -150,7 +154,7 @@ func (t *TimeSeriesEngine) FetchMulti(ctx context.Context, rawSymbols, rawMetric
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-		grouped, fetchErr := t.fetchMetricGrouped(queryCtx, symbols, metric, fromDate, resolvedInterval, limit, forwardFill)
+			grouped, fetchErr := t.fetchMetricGrouped(queryCtx, symbols, exchange, currency, metric, fromDate, resolvedInterval, limit, forwardFill)
 		if fetchErr != nil {
 			select {
 			case errs <- fetchErr:
@@ -189,6 +193,8 @@ func (t *TimeSeriesEngine) FetchMulti(ctx context.Context, rawSymbols, rawMetric
 			"source":      "clickhouse",
 			"symbol":      sym,
 			"metrics":     metrics,
+			"exchange":    exchange,
+			"currency":    currency,
 			"period":      resolvedPeriod,
 			"interval":    resolvedInterval,
 			"forwardFill": forwardFill,
@@ -223,6 +229,8 @@ func (t *TimeSeriesEngine) FetchMulti(ctx context.Context, rawSymbols, rawMetric
 		"source":      "clickhouse",
 		"symbols":     symbols,
 		"metrics":     metrics,
+		"exchange":    exchange,
+		"currency":    currency,
 		"period":      resolvedPeriod,
 		"interval":    resolvedInterval,
 		"forwardFill": forwardFill,
@@ -232,13 +240,13 @@ func (t *TimeSeriesEngine) FetchMulti(ctx context.Context, rawSymbols, rawMetric
 	}, nil
 }
 
-func (t *TimeSeriesEngine) fetchMetricGrouped(ctx context.Context, symbols []string, metric string, fromDate time.Time, interval string, limit int, forwardFill bool) (map[string][]map[string]any, error) {
+func (t *TimeSeriesEngine) fetchMetricGrouped(ctx context.Context, symbols []string, exchange, currency string, metric string, fromDate time.Time, interval string, limit int, forwardFill bool) (map[string][]map[string]any, error) {
 	var (
 		rows []map[string]any
 		err  error
 	)
 	if metric == "price" {
-		rows, err = t.fetchPriceSeries(ctx, symbols, fromDate, interval, limit, forwardFill)
+		rows, err = t.fetchPriceSeries(ctx, symbols, exchange, currency, fromDate, interval, limit, forwardFill)
 	} else {
 		column, ok := metricColumn(metric)
 		if !ok {
@@ -247,7 +255,7 @@ func (t *TimeSeriesEngine) fetchMetricGrouped(ctx context.Context, symbols []str
 		if interval == "1m" || interval == "5m" || interval == "1h" {
 			return nil, fmt.Errorf("interval %s is supported only for metric=price", interval)
 		}
-		rows, err = t.fetchFactorSeries(ctx, symbols, column, fromDate, interval, limit, forwardFill)
+		rows, err = t.fetchFactorSeries(ctx, symbols, exchange, currency, column, fromDate, interval, limit, forwardFill)
 	}
 	if err != nil {
 		return nil, err
@@ -266,12 +274,14 @@ func (t *TimeSeriesEngine) fetchMetricGrouped(ctx context.Context, symbols []str
 	return grouped, nil
 }
 
-func (t *TimeSeriesEngine) fetchPriceSeries(ctx context.Context, symbols []string, fromDate time.Time, interval string, limit int, forwardFill bool) ([]map[string]any, error) {
+func (t *TimeSeriesEngine) fetchPriceSeries(ctx context.Context, symbols []string, exchange, currency string, fromDate time.Time, interval string, limit int, forwardFill bool) ([]map[string]any, error) {
 	symbolInClause, symbolParams := buildSymbolParams(symbols)
 	params := map[string]string{
 		"from_date": fromDate.Format("2006-01-02"),
 		"from_ts":   fromDate.Format("2006-01-02 15:04:05"),
 		"limit":     strconv.FormatInt(int64(limit), 10),
+		"exchange":  exchange,
+		"currency":  currency,
 	}
 	for k, v := range symbolParams {
 		params[k] = v
@@ -299,6 +309,8 @@ joined AS (
 	FROM grid g
 	LEFT JOIN %s.daily_prices p
 		ON p.symbol = g.symbol AND p.d = g.d
+		AND p.exchange = {exchange:String}
+		AND p.currency = {currency:String}
 )
 SELECT
 	symbol,
@@ -326,6 +338,8 @@ avgMerge(price_avg_state) AS value
 FROM %s.factor_agg_1m
 PREWHERE symbol IN (%s)
 WHERE bucket >= {from_ts:DateTime}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 GROUP BY symbol, bucket
 ORDER BY symbol ASC, bucket ASC
 LIMIT {limit:UInt32} BY symbol
@@ -338,6 +352,8 @@ avgMerge(price_avg_state) AS value
 FROM %s.factor_agg_5m
 PREWHERE symbol IN (%s)
 WHERE bucket >= {from_ts:DateTime}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 GROUP BY symbol, bucket
 ORDER BY symbol ASC, bucket ASC
 LIMIT {limit:UInt32} BY symbol
@@ -350,6 +366,8 @@ avgMerge(price_avg_state) AS value
 FROM %s.factor_agg_1h
 PREWHERE symbol IN (%s)
 WHERE bucket >= {from_ts:DateTime}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 GROUP BY symbol, bucket
 ORDER BY symbol ASC, bucket ASC
 LIMIT {limit:UInt32} BY symbol
@@ -362,6 +380,8 @@ argMax(close_price, d) AS value
 FROM %s.daily_prices
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 GROUP BY symbol, toStartOfWeek(d)
 ORDER BY symbol ASC, toStartOfWeek(d) ASC
 LIMIT {limit:UInt32} BY symbol
@@ -374,6 +394,8 @@ argMax(close_price, d) AS value
 FROM %s.daily_prices
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 GROUP BY symbol, toStartOfMonth(d)
 ORDER BY symbol ASC, toStartOfMonth(d) ASC
 LIMIT {limit:UInt32} BY symbol
@@ -386,6 +408,8 @@ close_price AS value
 FROM %s.daily_prices
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 ORDER BY symbol ASC, d ASC
 LIMIT {limit:UInt32} BY symbol
 FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
@@ -393,11 +417,13 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 	return t.clickhouseQueryJSONEachRow(ctx, query, params, expectedRowsForSymbols(limit, len(symbols)))
 }
 
-func (t *TimeSeriesEngine) fetchFactorSeries(ctx context.Context, symbols []string, column string, fromDate time.Time, interval string, limit int, forwardFill bool) ([]map[string]any, error) {
+func (t *TimeSeriesEngine) fetchFactorSeries(ctx context.Context, symbols []string, exchange, currency string, column string, fromDate time.Time, interval string, limit int, forwardFill bool) ([]map[string]any, error) {
 	symbolInClause, symbolParams := buildSymbolParams(symbols)
 	params := map[string]string{
 		"from_date": fromDate.Format("2006-01-02"),
 		"limit":     strconv.FormatInt(int64(limit), 10),
+		"exchange":  exchange,
+		"currency":  currency,
 	}
 	for k, v := range symbolParams {
 		params[k] = v
@@ -425,6 +451,8 @@ base AS (
 	FROM %s.factor_timeseries
 	PREWHERE symbol IN (%s)
 	WHERE as_of_date >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 	GROUP BY symbol, as_of_date
 ),
 joined AS (
@@ -467,6 +495,8 @@ FROM (
 	FROM %s.factor_timeseries
 	PREWHERE symbol IN (%s)
 	WHERE as_of_date >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 	GROUP BY symbol, as_of_date
 )
 GROUP BY symbol, toStartOfWeek(as_of_date)
@@ -486,6 +516,8 @@ FROM (
 	FROM %s.factor_timeseries
 	PREWHERE symbol IN (%s)
 	WHERE as_of_date >= {from_date:Date}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
 	GROUP BY symbol, as_of_date
 )
 GROUP BY symbol, toStartOfMonth(as_of_date)
@@ -500,6 +532,8 @@ argMax(%s, ts) AS value
 FROM %s.factor_timeseries
 PREWHERE symbol IN (%s)
 WHERE as_of_date >= {from_date:Date}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
 GROUP BY symbol, as_of_date
 ORDER BY symbol ASC, as_of_date ASC
 LIMIT {limit:UInt32} BY symbol
@@ -569,6 +603,51 @@ func normalizeSymbols(raw string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+func parseTimeSeriesUniverse(raw string) ([]string, string, string, error) {
+	parts := strings.Split(raw, ",")
+	symbols := make([]string, 0, len(parts))
+	seen := map[string]struct{}{}
+	exchange := "NASDAQ"
+	currency := "USD"
+	for _, part := range parts {
+		token := strings.ToUpper(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+		currentExchange := exchange
+		currentSymbol := token
+		if idx := strings.Index(token, ":"); idx > 0 && idx < len(token)-1 {
+			currentExchange = strings.TrimSpace(token[:idx])
+			currentSymbol = strings.TrimSpace(token[idx+1:])
+		}
+		if !isSafeSymbol(currentExchange) || !isSafeSymbol(currentSymbol) {
+			continue
+		}
+		if exchange == "NASDAQ" && len(symbols) == 0 {
+			exchange = currentExchange
+			currency = defaultCurrencyForTimeSeriesExchange(currentExchange)
+		}
+		if !strings.EqualFold(currentExchange, exchange) {
+			return nil, "", "", errors.New("mixed exchanges are not supported in one timeseries request")
+		}
+		if _, ok := seen[currentSymbol]; ok {
+			continue
+		}
+		seen[currentSymbol] = struct{}{}
+		symbols = append(symbols, currentSymbol)
+	}
+	return symbols, exchange, currency, nil
+}
+
+func defaultCurrencyForTimeSeriesExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE":
+		return "INR"
+	default:
+		return "USD"
+	}
 }
 
 func isSafeSymbol(s string) bool {
