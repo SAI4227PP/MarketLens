@@ -5,8 +5,9 @@
 
 ## Query Params
 - `symbols` (required; comma-separated, at least 1)
+- symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
 - `weights` (optional; comma-separated, aligned to `symbols`; defaults to equal weight)
-- `benchmark` (optional; default `SPY`)
+- `benchmark` (optional; supports `EXCHANGE:SYMBOL`; default `NASDAQ:SPY`)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `confidence` (optional float in `(0,1)`; default `0.95`)
 
@@ -22,13 +23,14 @@ Response:
   "source": "clickhouse",
   "period": "1y",
   "fromDate": "2025-03-09",
-  "symbols": ["AAPL", "NVDA", "MSFT"],
+  "symbols": ["NASDAQ:AAPL", "NASDAQ:NVDA", "NASDAQ:MSFT"],
   "weights": {
     "AAPL": 0.4,
     "NVDA": 0.35,
     "MSFT": 0.25
   },
-  "benchmark": "SPY",
+  "benchmark": "NASDAQ:SPY",
+  "currency": "USD",
   "count": 245,
   "beta": 1.21,
   "trackingError": 0.11,
@@ -101,10 +103,12 @@ Response:
 - No additional ClickHouse table is required for the risk engine in the default design.
   Risk is computed dynamically from existing data tables.
 - Uses `daily_returns` for return-series risk calculations.
+- Return query universe is filtered by `(exchange, symbol)` tuples; currency is validated from returned rows.
 - Beta is estimated versus benchmark by covariance/variance.
 - Tracking error is annualized volatility of active returns (`portfolio - benchmark`).
 - Information ratio is annualized active return divided by tracking error.
 - `expectedReturn` is annualized mean portfolio return from aligned return observations.
+- Response `symbols` and `benchmark` are exchange-qualified (`EXCHANGE:SYMBOL`).
 - `maxDrawdown` is computed from the aligned portfolio equity curve.
 - Factor and sector exposures use latest values from `factor_snapshot`.
 - Factor risk decomposition estimates annualized `marketRisk`, `factorRisk`, and `idiosyncraticRisk`.
@@ -114,6 +118,7 @@ Response:
 - `skewness` and `excessKurtosis` provide tail-shape diagnostics for portfolio returns.
 - VaR/ES return `0` when fewer than 10 return observations are available (small-sample guard).
 - VaR/ES are computed on benchmark-aligned portfolio returns for consistent risk windows.
+- Engine rejects mixed-currency universes to avoid cross-currency contamination.
 
 ## Data Sources
 - `daily_returns`: covariance, volatility, beta, VaR, expected shortfall

@@ -18,12 +18,14 @@ CREATE TABLE IF NOT EXISTS market_data (
     provider TEXT NOT NULL,
     category TEXT NOT NULL,
     endpoint TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL DEFAULT '',
     payload JSONB NOT NULL,
     payload_hash TEXT NOT NULL DEFAULT '',
     fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(provider, category, endpoint, symbol)
+    UNIQUE(provider, category, endpoint, exchange, symbol)
 );
 
 CREATE TABLE IF NOT EXISTS market_ticks (
@@ -65,6 +67,10 @@ CREATE INDEX IF NOT EXISTS idx_market_data_category ON market_data(category);
 CREATE INDEX IF NOT EXISTS idx_market_data_symbol ON market_data(symbol);
 CREATE INDEX IF NOT EXISTS idx_market_data_fetched_at ON market_data(fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_market_data_payload_hash ON market_data(payload_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_market_data_dims
+    ON market_data(provider, category, endpoint, exchange, symbol);
+ALTER TABLE market_data ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_data ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_market_ticks_exchange_symbol_event_time ON market_ticks(exchange, symbol, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_source_event_type_time ON market_ticks(source, event_type, event_time DESC);
@@ -394,18 +400,24 @@ CREATE TABLE IF NOT EXISTS market_data (
     provider TEXT NOT NULL,
     category TEXT NOT NULL,
     endpoint TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL DEFAULT '',
     payload JSONB NOT NULL,
     payload_hash TEXT NOT NULL DEFAULT '',
     fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(provider, category, endpoint, symbol)
+    UNIQUE(provider, category, endpoint, exchange, symbol)
 );
 
 CREATE INDEX IF NOT EXISTS idx_market_data_category ON market_data(category);
 CREATE INDEX IF NOT EXISTS idx_market_data_symbol ON market_data(symbol);
 CREATE INDEX IF NOT EXISTS idx_market_data_fetched_at ON market_data(fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_market_data_payload_hash ON market_data(payload_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_market_data_dims
+    ON market_data(provider, category, endpoint, exchange, symbol);
+ALTER TABLE market_data ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_data ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
 
 \connect nse_market
 
@@ -414,12 +426,14 @@ CREATE TABLE IF NOT EXISTS market_data (
     provider TEXT NOT NULL,
     category TEXT NOT NULL,
     endpoint TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL DEFAULT '',
     payload JSONB NOT NULL,
     payload_hash TEXT NOT NULL DEFAULT '',
     fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(provider, category, endpoint, symbol)
+    UNIQUE(provider, category, endpoint, exchange, symbol)
 );
 
 CREATE TABLE IF NOT EXISTS market_ticks (
@@ -461,6 +475,10 @@ CREATE INDEX IF NOT EXISTS idx_market_data_category ON market_data(category);
 CREATE INDEX IF NOT EXISTS idx_market_data_symbol ON market_data(symbol);
 CREATE INDEX IF NOT EXISTS idx_market_data_fetched_at ON market_data(fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_market_data_payload_hash ON market_data(payload_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_market_data_dims
+    ON market_data(provider, category, endpoint, exchange, symbol);
+ALTER TABLE market_data ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_data ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_market_ticks_exchange_symbol_event_time ON market_ticks(exchange, symbol, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_market_ticks_source_event_type_time ON market_ticks(source, event_type, event_time DESC);

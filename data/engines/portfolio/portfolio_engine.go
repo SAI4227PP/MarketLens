@@ -328,14 +328,14 @@ func (p *PortfolioEngine) queryDailyReturns(ctx context.Context, assets []portfo
 	for k, v := range assetParams {
 		params[k] = v
 	}
-	query := fmt.Sprintf(`SELECT
+query := fmt.Sprintf(`SELECT
 toString(d) AS date,
 exchange,
 symbol,
 currency,
 r AS ret
 FROM %s.daily_returns
-PREWHERE (exchange, symbol, currency) IN (%s)
+PREWHERE (exchange, symbol) IN (%s)
 WHERE d >= {from_date:Date}
 AND isFinite(r)
 ORDER BY d ASC, exchange ASC, symbol ASC
@@ -1222,28 +1222,15 @@ func resolvePortfolioPeriod(raw string) (time.Time, string) {
 
 func buildPortfolioAssetTupleParams(assets []portfolioAsset) (string, map[string]string) {
 	predicates := make([]string, 0, len(assets))
-	params := make(map[string]string, len(assets)*3)
+	params := make(map[string]string, len(assets)*2)
 	for i, a := range assets {
 		ek := fmt.Sprintf("ex%d", i)
 		sk := fmt.Sprintf("sym%d", i)
-		ck := fmt.Sprintf("cur%d", i)
-		predicates = append(predicates, fmt.Sprintf("({%s:String}, {%s:String}, {%s:String})", ek, sk, ck))
+		predicates = append(predicates, fmt.Sprintf("({%s:String}, {%s:String})", ek, sk))
 		params[ek] = a.Exchange
 		params[sk] = a.Symbol
-		params[ck] = defaultPortfolioCurrencyForExchange(a.Exchange)
 	}
 	return strings.Join(predicates, ", "), params
-}
-
-func defaultPortfolioCurrencyForExchange(exchange string) string {
-	switch strings.ToUpper(strings.TrimSpace(exchange)) {
-	case "NSE", "BSE":
-		return "INR"
-	case "NASDAQ", "NYSE", "ARCA", "AMEX":
-		return "USD"
-	default:
-		return "USD"
-	}
 }
 
 func asString(v any) string {

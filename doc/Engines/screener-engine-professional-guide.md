@@ -31,7 +31,9 @@ Screener Engine
         v
 ClickHouse
   - factor_snapshot
-  - factor_rank_intraday (latest bucket for score mode)
+  - factor_rank_intraday (latest bucket for intraday score mode)
+  - factor_rank_daily (latest date for daily score mode)
+  - factor_rank_sector (latest date for sector strategy)
   - asset_factors_daily
   - projection + skipping index acceleration
         |
@@ -73,10 +75,19 @@ Default ordering:
 - `roe DESC, pe ASC, market_cap DESC`
 
 Score mode:
-- when `sort_by=score`, query reads from `factor_rank_intraday` (latest `bucket`)
+- when `sort_by=score`, query uses pre-ranked tables:
+- default: `factor_rank_intraday` at latest `bucket`
+- `strategy=daily`: `factor_rank_daily` at latest `date`
 - score is precomputed by MV using:
 - `score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
 - order: `score DESC, roe DESC, pe ASC, market_cap DESC`
+
+Sector strategy:
+- when `strategy=sector`, query reads `factor_rank_sector` (latest `date`)
+- joins `factor_snapshot` on `(exchange, currency, symbol, date)` for full factor columns
+- returns sector rank columns:
+- `sector_roe_rank`
+- `sector_pe_rank`
 
 Strategy presets (`/v1/screener?strategy=...`):
 - `value`:
@@ -89,6 +100,8 @@ Strategy presets (`/v1/screener?strategy=...`):
 - `earnings_momentum > 0`, `revenue_growth > 20`
 - `balanced`:
 - `pe < 25`, `pb < 5`, `roe > 15`, `profit_margin > 10`, `debt_to_equity < 2`, `earnings_momentum > 0`
+- `sector`:
+- routes to `factor_rank_sector` and prioritizes sector-relative ranking fields
 
 Preset behavior:
 - preset values are defaults
@@ -306,6 +319,8 @@ GET /v1/screener?limit=2&offset=2
 Applied in `ClickHouseRecordStore.Setup()`:
 - `factor_snapshot` table + `mv_factor_snapshot` materialized view (pre-joined fundamentals + earnings momentum)
 - `factor_rank_intraday` table + `mv_factor_rank_intraday` materialized view (precomputed score in 5-minute buckets)
+- `factor_rank_daily` table + `mv_factor_rank_daily` materialized view
+- `factor_rank_sector` table + `mv_factor_rank_sector` materialized view
 - data skipping indexes:
 - `idx_pe` on `pe`
 - `idx_roe` on `roe`
@@ -313,6 +328,8 @@ Applied in `ClickHouseRecordStore.Setup()`:
 - `idx_market_cap` on `market_cap`
 - `idx_momentum` on `earnings_momentum` (`factor_snapshot`)
 - `idx_bucket`, `idx_score`, `idx_market_cap`, `idx_pe`, `idx_roe`, `idx_pb` (`factor_rank_intraday`)
+- `idx_roe_rank`, `idx_pe_rank` (`factor_rank_daily`)
+- `idx_sector_roe_rank`, `idx_sector_pe_rank` (`factor_rank_sector`)
 
 - projections:
 - `factor_screen`
@@ -354,6 +371,8 @@ GET /v1/screener?strategy=quality&sort_by=roe
 GET /v1/screener?strategy=growth
 GET /v1/screener?strategy=momentum
 GET /v1/screener?strategy=balanced&sort_by=score
+GET /v1/screener?strategy=daily&sort_by=score
+GET /v1/screener?strategy=sector&sector=Technology&sort_by=score
 GET /v1/screener?sector=technology&roe_gt=20&market_cap_gt=1000000000
 GET /v1/screener/cross-asset?macro_regime=expansion
 ```
@@ -367,7 +386,10 @@ GET /v1/screener/cross-asset?macro_regime=expansion
 - ensure ClickHouse setup/migrations run before serving screener endpoints
 - projections/indexes are added in optional DDL block for compatibility
 - best performance is achieved after sufficient data is loaded and merges stabilize
-- `sort_by=score` is served from the latest intraday rank bucket; freshness depends on materialized-view ingestion cadence
+- `sort_by=score` is served from the latest pre-ranked snapshot:
+- intraday (`factor_rank_intraday`) by default
+- daily (`factor_rank_daily`) when `strategy=daily`
+- sector (`factor_rank_sector`) when `strategy=sector`
 
 ## 10. Next Recommended Enhancements
 - add endpoint for saved screener presets

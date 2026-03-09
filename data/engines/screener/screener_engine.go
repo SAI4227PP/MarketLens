@@ -142,13 +142,64 @@ func (s *ScreenerEngine) ScreenFundamentals(ctx context.Context, f ScreenerFilte
 	selectScore := ""
 	scoreOrder := ""
 	scoreMode := strings.EqualFold(strings.TrimSpace(f.SortBy), "score")
+	sectorStrategy := strings.EqualFold(strings.TrimSpace(f.Strategy), "sector")
 	if scoreMode {
 		selectScore = `,
 fr.score AS score`
 		scoreOrder = "score DESC, roe DESC, pe ASC, market_cap DESC"
 	}
+	if sectorStrategy {
+		if scoreMode {
+			sortExpr = scoreOrder
+		}
+		query := fmt.Sprintf(`SELECT
+fr.symbol AS symbol,
+fr.exchange AS exchange,
+fr.currency AS currency,
+toString(fr.date) AS date,
+fs.pe AS pe,
+fs.pb AS pb,
+fs.roe AS roe,
+fs.price AS price,
+fs.market_cap AS market_cap,
+ifNull(fs.sector, fr.sector) AS sector,
+fs.industry AS industry,
+fs.country AS country,
+fs.debt_to_equity AS debt_to_equity,
+fs.profit_margin AS profit_margin,
+fs.revenue_growth AS revenue_growth,
+fs.earnings_momentum AS earnings_momentum,
+fr.score AS score,
+fr.sector_roe_rank AS sector_roe_rank,
+fr.sector_pe_rank AS sector_pe_rank
+FROM %s.factor_rank_sector
+AS fr
+ANY LEFT JOIN %s.factor_snapshot AS fs
+ON fs.exchange = fr.exchange AND fs.currency = fr.currency AND fs.symbol = fr.symbol AND fs.date = fr.date
+WHERE fr.date = (SELECT max(date) FROM %s.factor_rank_sector)
+AND %s
+ORDER BY %s
+LIMIT {limit:UInt32}
+OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, whereClause, sortExpr)
+		rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"source":    "clickhouse",
+			"count":     len(rows),
+			"strategy":  f.Strategy,
+			"sortBy":    f.SortBy,
+			"sortOrder": f.SortOrder,
+			"limit":     f.Limit,
+			"offset":    f.Offset,
+			"rows":      rows,
+		}, nil
+	}
 	if scoreMode {
 		sortExpr = scoreOrder
+		rankTable, anchorColumn := resolveFundamentalRankTable(f.Strategy)
 		scoreConditions := make([]string, 0, len(conditions))
 		for _, cond := range conditions {
 			scoreConditions = append(scoreConditions, strings.ReplaceAll(cond, "fs.", "fr."))
@@ -174,14 +225,14 @@ fr.debt_to_equity AS debt_to_equity,
 fr.profit_margin AS profit_margin,
 fr.revenue_growth AS revenue_growth,
 fr.earnings_momentum AS earnings_momentum%s
-FROM %s.factor_rank_intraday
+FROM %s.%s
 AS fr
-WHERE fr.bucket = (SELECT max(bucket) FROM %s.factor_rank_intraday)
+WHERE fr.%s = (SELECT max(%s) FROM %s.%s)
 AND %s
 ORDER BY %s
 LIMIT {limit:UInt32}
 OFFSET {offset:UInt32}
-FORMAT JSONEachRow`, selectScore, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, scoreWhereClause, sortExpr)
+FORMAT JSONEachRow`, selectScore, s.cfg.ClickHouseDatabase, rankTable, anchorColumn, anchorColumn, s.cfg.ClickHouseDatabase, rankTable, scoreWhereClause, sortExpr)
 		rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
 		if err != nil {
 			return nil, err
@@ -421,5 +472,14 @@ func isValidMacroRegime(v string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func resolveFundamentalRankTable(strategy string) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "daily":
+		return "factor_rank_daily", "date"
+	default:
+		return "factor_rank_intraday", "bucket"
 	}
 }

@@ -429,11 +429,59 @@ debt_to_equity Float64 CODEC(ZSTD(3)),
 profit_margin Float64 CODEC(ZSTD(3)),
 revenue_growth Float64 CODEC(ZSTD(3)),
 earnings_momentum Nullable(Float64) CODEC(ZSTD(3)),
+pe_rank UInt32 CODEC(ZSTD(3)),
+roe_rank UInt32 CODEC(ZSTD(3)),
+pb_rank UInt32 CODEC(ZSTD(3)),
+sector_roe_rank UInt32 CODEC(ZSTD(3)),
 score Float64 CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toDate(bucket)
-ORDER BY (exchange, currency, bucket, symbol)
+ORDER BY (exchange, currency, bucket, roe_rank, symbol)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_rank_daily (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+price Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+sector LowCardinality(String),
+industry LowCardinality(String),
+country LowCardinality(String),
+debt_to_equity Float64 CODEC(ZSTD(3)),
+profit_margin Float64 CODEC(ZSTD(3)),
+revenue_growth Float64 CODEC(ZSTD(3)),
+earnings_momentum Nullable(Float64) CODEC(ZSTD(3)),
+pe_rank UInt32 CODEC(ZSTD(3)),
+roe_rank UInt32 CODEC(ZSTD(3)),
+pb_rank UInt32 CODEC(ZSTD(3)),
+score Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (exchange, date, roe_rank, symbol)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_rank_sector (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+sector LowCardinality(String),
+symbol String CODEC(ZSTD(3)),
+pe Float64 CODEC(ZSTD(3)),
+pb Float64 CODEC(ZSTD(3)),
+roe Float64 CODEC(ZSTD(3)),
+market_cap Float64 CODEC(ZSTD(3)),
+sector_roe_rank UInt32 CODEC(ZSTD(3)),
+sector_pe_rank UInt32 CODEC(ZSTD(3)),
+score Float64 CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (exchange, sector, date, sector_roe_rank, symbol)
 SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
 symbol String CODEC(ZSTD(3)),
@@ -697,6 +745,7 @@ LEFT JOIN (
 ) ea ON ff.exchange = ea.exchange AND ff.symbol = ea.symbol`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_rank_intraday
 TO %s.factor_rank_intraday AS
+WITH base AS (
 SELECT
 exchange,
 currency,
@@ -723,7 +772,123 @@ earnings_momentum,
 	0.1 * pe
 ) AS score,
 now() AS ingested_at
-FROM %s.factor_snapshot`, c.database, c.database, c.database),
+FROM %s.factor_snapshot
+)
+SELECT
+exchange,
+currency,
+bucket,
+date,
+symbol,
+pe,
+pb,
+roe,
+price,
+market_cap,
+sector,
+industry,
+country,
+debt_to_equity,
+profit_margin,
+revenue_growth,
+earnings_momentum,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket ORDER BY pe ASC, symbol ASC)) AS pe_rank,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket ORDER BY roe DESC, symbol ASC)) AS roe_rank,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket ORDER BY pb ASC, symbol ASC)) AS pb_rank,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, bucket, sector ORDER BY roe DESC, symbol ASC)) AS sector_roe_rank,
+score,
+ingested_at
+FROM base`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_rank_daily
+TO %s.factor_rank_daily AS
+WITH base AS (
+SELECT
+exchange,
+currency,
+date,
+symbol,
+pe,
+pb,
+roe,
+price,
+market_cap,
+sector,
+industry,
+country,
+debt_to_equity,
+profit_margin,
+revenue_growth,
+earnings_momentum,
+(
+	0.3 * roe +
+	0.2 * profit_margin +
+	0.2 * revenue_growth +
+	0.2 * ifNull(earnings_momentum, 0) -
+	0.1 * pe
+) AS score,
+now() AS ingested_at
+FROM %s.factor_snapshot
+)
+SELECT
+exchange,
+currency,
+date,
+symbol,
+pe,
+pb,
+roe,
+price,
+market_cap,
+sector,
+industry,
+country,
+debt_to_equity,
+profit_margin,
+revenue_growth,
+earnings_momentum,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, date ORDER BY pe ASC, symbol ASC)) AS pe_rank,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, date ORDER BY roe DESC, symbol ASC)) AS roe_rank,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, date ORDER BY pb ASC, symbol ASC)) AS pb_rank,
+score,
+ingested_at
+FROM base`, c.database, c.database, c.database),
+		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_factor_rank_sector
+TO %s.factor_rank_sector AS
+WITH base AS (
+SELECT
+exchange,
+currency,
+date,
+sector,
+symbol,
+pe,
+pb,
+roe,
+market_cap,
+(
+	0.4 * roe +
+	0.2 * ifNull((100.0 / nullIf(pe, 0)), 0) +
+	0.2 * ifNull((100.0 / nullIf(pb, 0)), 0) +
+	0.2 * if(market_cap > 0, log10(market_cap), 0)
+) AS score,
+now() AS ingested_at
+FROM %s.factor_snapshot
+)
+SELECT
+exchange,
+currency,
+date,
+sector,
+symbol,
+pe,
+pb,
+roe,
+market_cap,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, date, sector ORDER BY roe DESC, symbol ASC)) AS sector_roe_rank,
+toUInt32(row_number() OVER (PARTITION BY exchange, currency, date, sector ORDER BY pe ASC, symbol ASC)) AS sector_pe_rank,
+score,
+ingested_at
+FROM base`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS shares_outstanding Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS revenue Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.fundamental_factors ADD COLUMN IF NOT EXISTS net_income Float64", c.database),
@@ -746,6 +911,10 @@ FROM %s.factor_snapshot`, c.database, c.database, c.database),
 		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS earnings_drift Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS beat_rate Float64", c.database),
 		fmt.Sprintf("ALTER TABLE %s.earnings_analytics ADD COLUMN IF NOT EXISTS earnings_momentum Float64", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS pe_rank UInt32", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS roe_rank UInt32", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS pb_rank UInt32", c.database),
+		fmt.Sprintf("ALTER TABLE %s.factor_rank_intraday ADD COLUMN IF NOT EXISTS sector_roe_rank UInt32", c.database),
 	}
 	if err := c.createRestTable(ctx); err != nil {
 		return err
@@ -822,6 +991,32 @@ ADD INDEX IF NOT EXISTS idx_pe pe TYPE minmax GRANULARITY 4`, c.database),
 ADD INDEX IF NOT EXISTS idx_roe roe TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
 ADD INDEX IF NOT EXISTS idx_pb pb TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_roe_rank roe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_pe_rank pe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD INDEX IF NOT EXISTS idx_sector_roe_rank sector_roe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_intraday
+ADD PROJECTION IF NOT EXISTS fast_screen
+(
+SELECT symbol, roe, pe, pb, market_cap, roe_rank, pe_rank, score
+ORDER BY (exchange, currency, bucket, roe_rank, symbol)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_daily
+ADD INDEX IF NOT EXISTS idx_roe_rank roe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_daily
+ADD INDEX IF NOT EXISTS idx_pe_rank pe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_daily
+ADD PROJECTION IF NOT EXISTS fast_screen
+(
+SELECT symbol, roe, pe, pb, market_cap, roe_rank, pe_rank, score
+ORDER BY (exchange, date, roe_rank, symbol)
+)`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_sector
+ADD INDEX IF NOT EXISTS idx_sector_roe_rank sector_roe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_rank_sector
+ADD INDEX IF NOT EXISTS idx_sector_pe_rank sector_pe_rank TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
 ADD PROJECTION IF NOT EXISTS backtest_projection
 (
@@ -1010,11 +1205,7 @@ quality String
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
 ORDER BY (exchange, symbol, event_time, sequence)
 SETTINGS index_granularity = 8192`, c.database, table)
-	if err := c.exec(ctx, query, nil); err != nil {
-		return err
-	}
-	alter := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency LowCardinality(String) AFTER source", c.database, table)
-	return c.exec(ctx, alter, nil)
+	return c.exec(ctx, query, nil)
 }
 
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {

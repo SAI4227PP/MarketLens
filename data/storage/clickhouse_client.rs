@@ -18,6 +18,7 @@ pub struct ClickhouseTick {
     pub symbol: String,
     pub exchange: String,
     pub source: String,
+    pub currency: String,
     pub event_type: String,
     pub event_time: i64,
     pub ingest_time: i64,
@@ -34,6 +35,8 @@ pub struct RestRecord {
     pub provider: String,
     pub category: String,
     pub endpoint: String,
+    pub exchange: String,
+    pub currency: String,
     pub symbol: String,
     pub payload: String,
     pub payload_hash: String,
@@ -160,6 +163,7 @@ impl ClickhouseClient {
 symbol String,
 exchange String,
 source String,
+currency String,
 event_type String,
 event_time Int64,
 ingest_time Int64,
@@ -182,14 +186,15 @@ SETTINGS index_granularity = 8192",
         let target = normalize_identifier_or_default(table.unwrap_or(&self.table), &self.table);
         self.ensure_tick_table(Some(target))?;
         let query = format!(
-            "INSERT INTO {}.{} (symbol, exchange, source, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality) FORMAT Values",
+            "INSERT INTO {}.{} (symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality) FORMAT Values",
             self.database, target
         );
         let body = format!(
-            "('{}', '{}', '{}', '{}', {}, {}, {}, {}, {}, {}, {}, '{}')",
+            "('{}', '{}', '{}', '{}', '{}', {}, {}, {}, {}, {}, {}, {}, '{}')",
             escape(&tick.symbol),
             escape(&tick.exchange),
             escape(&tick.source),
+            escape(&tick.currency),
             escape(&tick.event_type),
             tick.event_time,
             tick.ingest_time,
@@ -207,14 +212,16 @@ SETTINGS index_granularity = 8192",
         let target = normalize_identifier_or_default(rest_table.unwrap_or("rest_data"), "rest_data");
         self.ensure_rest_table(Some(target))?;
         let query = format!(
-            "INSERT INTO {}.{} (provider, category, endpoint, symbol, payload, payload_hash, fetched_at) FORMAT Values",
+            "INSERT INTO {}.{} (provider, category, endpoint, exchange, currency, symbol, payload, payload_hash, fetched_at) FORMAT Values",
             self.database, target
         );
         let body = format!(
-            "('{}', '{}', '{}', '{}', '{}', '{}', '{}')",
+            "('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}')",
             escape(&record.provider),
             escape(&record.category),
             escape(&record.endpoint),
+            escape(&record.exchange),
+            escape(&record.currency),
             escape(&record.symbol),
             escape(&record.payload),
             escape(&record.payload_hash),
@@ -231,12 +238,14 @@ SETTINGS index_granularity = 8192",
 provider String,
 category String,
 endpoint String,
+exchange String,
+currency String,
 symbol String,
 payload String,
 payload_hash String,
 fetched_at String
 ) ENGINE = ReplacingMergeTree(fetched_at)
-ORDER BY (provider, category, endpoint, symbol)
+ORDER BY (provider, category, endpoint, exchange, symbol)
 SETTINGS index_granularity = 8192",
             self.database, target
         );
@@ -249,6 +258,7 @@ SETTINGS index_granularity = 8192",
             symbol: row.symbol.clone(),
             exchange: "NASDAQ".to_string(),
             source: "analytics".to_string(),
+            currency: "USD".to_string(),
             event_type: row.metric.clone(),
             event_time,
             event_time,

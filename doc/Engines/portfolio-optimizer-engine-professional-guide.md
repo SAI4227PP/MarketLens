@@ -6,6 +6,7 @@
 
 ## Query Params
 - `symbols` (required; comma-separated, at least 2)
+- symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `risk_free_rate` (optional annual decimal; default `0.02`)
 - `frontier_points` (optional integer; default `20`, min `2`, max `100`)
@@ -26,8 +27,9 @@ Response:
   "source": "clickhouse",
   "period": "1y",
   "fromDate": "2025-03-09",
-  "symbols": ["AAPL", "NVDA", "MSFT"],
+  "symbols": ["NASDAQ:AAPL", "NASDAQ:NVDA", "NASDAQ:MSFT"],
   "count": 3,
+  "currency": "USD",
   "observations": 245,
   "dateRange": { "start": "2025-03-10", "end": "2026-03-06" },
   "riskFreeRate": 0.02,
@@ -98,7 +100,10 @@ Response:
 
 ## Notes
 - Uses `daily_returns` as the return source.
+- Return query universe is filtered by `(exchange, symbol)` tuples; currency is inferred from result rows.
+- Response `symbols` are exchange-qualified (`EXCHANGE:SYMBOL`).
 - Aligns observations by date across all requested symbols before optimization.
+- Mixed-currency universes are rejected for correctness.
 - Optimizer is long-only with full investment (`weights >= 0`, `sum(weights)=1`).
 - Max per-asset weight constraint is supported via `max_weight`.
 - Turnover control is supported via `transaction_cost_lambda` and optional `prev_weights`.
@@ -115,6 +120,7 @@ Response:
 
 ### Query Params
 - `symbols` (required; comma-separated, at least 2)
+- symbol format supports `EXCHANGE:SYMBOL` (default exchange is `NASDAQ` when omitted)
 - `weights` (optional; comma-separated, aligned to symbols; defaults to equal weights)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `rebalance` (optional): `daily`, `weekly`, `monthly`, `quarterly` (default `monthly`)
@@ -133,8 +139,9 @@ Response:
   "source": "clickhouse",
   "period": "3y",
   "fromDate": "2023-03-09",
-  "symbols": ["AAPL", "NVDA", "MSFT"],
+  "symbols": ["NASDAQ:AAPL", "NASDAQ:NVDA", "NASDAQ:MSFT"],
   "count": 3,
+  "currency": "USD",
   "observations": 735,
   "dateRange": { "start": "2023-03-10", "end": "2026-03-06" },
   "rebalance": "monthly",

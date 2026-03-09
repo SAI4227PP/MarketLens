@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -126,16 +127,24 @@ CREATE TABLE IF NOT EXISTS market_data (
     provider TEXT NOT NULL,
     category TEXT NOT NULL,
     endpoint TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT '',
     symbol TEXT NOT NULL DEFAULT '',
     payload JSONB NOT NULL,
     payload_hash TEXT NOT NULL DEFAULT '',
     fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(provider, category, endpoint, symbol)
+    UNIQUE(provider, category, endpoint, exchange, symbol)
 );
 
 ALTER TABLE market_data
     ADD COLUMN IF NOT EXISTS payload_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_data
+    ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT '';
+ALTER TABLE market_data
+    ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_market_data_dims
+    ON market_data(provider, category, endpoint, exchange, symbol);
 `
 	_, err := p.pool.Exec(ctx, query)
 	return err
@@ -145,11 +154,13 @@ func (p *PostgresRecordStore) Save(ctx context.Context, record MarketDataRecord)
 	if record.Fetched.IsZero() {
 		record.Fetched = time.Now().UTC()
 	}
+	exchange, currency, symbol := normalizeRecordDimensions(record)
 	const query = `
-INSERT INTO market_data (provider, category, endpoint, symbol, payload, payload_hash, fetched_at, updated_at)
-VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, NOW())
-ON CONFLICT (provider, category, endpoint, symbol)
+INSERT INTO market_data (provider, category, endpoint, exchange, currency, symbol, payload, payload_hash, fetched_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, NOW())
+ON CONFLICT (provider, category, endpoint, exchange, symbol)
 DO UPDATE SET
+    currency = EXCLUDED.currency,
     payload = EXCLUDED.payload,
     payload_hash = EXCLUDED.payload_hash,
     fetched_at = EXCLUDED.fetched_at,
@@ -163,12 +174,48 @@ WHERE market_data.payload_hash IS DISTINCT FROM EXCLUDED.payload_hash;
 		record.Provider,
 		record.Category,
 		record.Endpoint,
-		record.Symbol,
+		exchange,
+		currency,
+		symbol,
 		string(record.Payload),
 		payloadHash,
 		record.Fetched.UTC(),
 	)
 	return err
+}
+
+func normalizeRecordDimensions(record MarketDataRecord) (string, string, string) {
+	rawSymbol := strings.TrimSpace(record.Symbol)
+	exchange := ""
+	symbol := strings.ToUpper(rawSymbol)
+	if idx := strings.Index(rawSymbol, ":"); idx > 0 && idx < len(rawSymbol)-1 {
+		exchange = strings.ToUpper(strings.TrimSpace(rawSymbol[:idx]))
+		symbol = strings.ToUpper(strings.TrimSpace(rawSymbol[idx+1:]))
+	}
+	currency := ""
+	if len(record.Payload) > 0 {
+		var payload map[string]any
+		if err := json.Unmarshal(record.Payload, &payload); err == nil {
+			if exchange == "" {
+				if v, ok := payload["exchange"].(string); ok {
+					exchange = strings.ToUpper(strings.TrimSpace(v))
+				}
+			}
+			if v, ok := payload["currency"].(string); ok {
+				currency = strings.ToUpper(strings.TrimSpace(v))
+			}
+		}
+	}
+	if exchange == "" {
+		exchange = defaultExchangeFromSource(record.Provider)
+	}
+	if currency == "" {
+		currency = defaultCurrencyFromExchange(exchange)
+	}
+	if currency == "" {
+		currency = defaultCurrencyFromSource(record.Provider)
+	}
+	return exchange, currency, symbol
 }
 
 func (p *PostgresRecordStore) Exec(ctx context.Context, query string, args ...any) error {
