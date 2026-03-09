@@ -9,4 +9,5 @@ require (
 	github.com/linkedin/goavro/v2 v2.13.1
 	github.com/redis/go-redis/v9 v9.7.0
 	github.com/segmentio/kafka-go v0.4.47
+	gopkg.in/yaml.v3 v3.0.1
 )

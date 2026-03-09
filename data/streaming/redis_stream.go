@@ -41,6 +41,7 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	values := map[string]any{
 		"symbol":      evt.Symbol,
 		"source":      evt.Source,
+		"currency":    strings.ToUpper(strings.TrimSpace(evt.Currency)),
 		"event_type":  evt.EventType,
 		"event_time":  evt.EventTime,
 		"ingest_time": evt.IngestTime,

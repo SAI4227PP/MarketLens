@@ -18,6 +18,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/ws/finnhub/start", FinnhubStartHandler)
 	mux.HandleFunc("/v1/ws/finnhub/stop", FinnhubStopHandler)
 	mux.HandleFunc("/v1/ws/finnhub/status", FinnhubStatusHandler)
+	mux.HandleFunc("/v1/ws/nse/start", NSEStartHandler)
+	mux.HandleFunc("/v1/ws/nse/stop", NSEStopHandler)
+	mux.HandleFunc("/v1/ws/nse/status", NSEStatusHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)

@@ -94,5 +94,21 @@ func normalizeCommon(in connectors.MarketEvent, maxStalenessMs int64) (connector
 	if in.IngestTime == 0 {
 		in.IngestTime = now
 	}
+	in.Currency = normalizeEventCurrency(in.Source, in.Currency)
 	return in, nil
+}
+
+func normalizeEventCurrency(source, rawCurrency string) string {
+	ccy := strings.ToUpper(strings.TrimSpace(rawCurrency))
+	if ccy != "" {
+		return ccy
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "INR"
+	case "finnhub", "alpaca", "nasdaq", "sec":
+		return "USD"
+	default:
+		return ""
+	}
 }

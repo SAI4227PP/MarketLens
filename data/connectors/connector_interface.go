@@ -6,6 +6,7 @@ import "context"
 type MarketEvent struct {
 	Symbol     string
 	Source     string
+	Currency   string
 	EventType  string
 	EventTime  int64
 	IngestTime int64

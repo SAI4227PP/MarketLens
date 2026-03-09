@@ -41,8 +41,11 @@ type FREDEngine struct {
 	rateTicker  *time.Ticker
 	rateLimiter <-chan time.Time
 	store       storage.RecordStore
+	pgStore     *storage.PostgresRecordStore
 	initErr     error
 }
+
+const fredCurrency = "USD"
 
 type fredObservationResponse struct {
 	RealtimeStart string `json:"realtime_start"`
@@ -129,6 +132,7 @@ func NewFREDEngineWithConfig(cfg FREDEngineConfig) *FREDEngine {
 		rateTicker:  rateTicker,
 		rateLimiter: rateTicker.C,
 		store:       composed,
+		pgStore:     pgStore,
 		initErr:     initErr,
 	}
 }
@@ -548,7 +552,16 @@ func (f *FREDEngine) persist(ctx context.Context, category, endpoint, symbol str
 	if f.store == nil {
 		return errors.New("fred store is not initialized")
 	}
-	raw, err := json.Marshal(payload)
+	payloadWithCurrency := payload
+	if m, ok := payload.(map[string]any); ok {
+		copied := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			copied[k] = v
+		}
+		copied["currency"] = fredCurrency
+		payloadWithCurrency = copied
+	}
+	raw, err := json.Marshal(payloadWithCurrency)
 	if err != nil {
 		return err
 	}
@@ -568,6 +581,7 @@ func (f *FREDEngine) insertMacroRows(ctx context.Context, series, units string, 
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	var b strings.Builder
+	pgRows := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		date := normalizeYYYYMMDD(asString(row["date"]))
 		if date == "" {
@@ -587,12 +601,37 @@ func (f *FREDEngine) insertMacroRows(ctx context.Context, series, units string, 
 		}
 		b.Write(raw)
 		b.WriteByte('\n')
+		pgRows = append(pgRows, out)
 	}
 	if b.Len() == 0 {
 		return nil
 	}
 	query := fmt.Sprintf("INSERT INTO %s.macro_data FORMAT JSONEachRow", f.cfg.ClickHouseDatabase)
-	return f.clickhouseExec(ctx, query, []byte(b.String()))
+	if err := f.clickhouseExec(ctx, query, []byte(b.String())); err != nil {
+		return err
+	}
+	return f.mirrorMacroRowsToPostgres(ctx, pgRows)
+}
+
+func (f *FREDEngine) mirrorMacroRowsToPostgres(ctx context.Context, rows []map[string]any) error {
+	if f.pgStore == nil || len(rows) == 0 {
+		return nil
+	}
+	const q = `INSERT INTO macro_data (date, series, value, units, source, ingested_at)
+	VALUES ($1::date, $2, $3, $4, $5, $6::timestamptz)`
+	for _, row := range rows {
+		if err := f.pgStore.Exec(ctx, q,
+			asString(row["date"]),
+			asString(row["series"]),
+			toFloat(row["value"]),
+			asString(row["units"]),
+			asString(row["source"]),
+			asString(row["ingested_at"]),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *FREDEngine) clickhouseExec(ctx context.Context, query string, body []byte) error {

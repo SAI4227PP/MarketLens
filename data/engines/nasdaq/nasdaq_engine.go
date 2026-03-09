@@ -43,8 +43,11 @@ type NasdaqEarningsEngine struct {
 	rateTicker  *time.Ticker
 	rateLimiter <-chan time.Time
 	store       storage.RecordStore
+	pgStore     *storage.PostgresRecordStore
 	initErr     error
 }
+
+const nasdaqCurrency = "USD"
 
 func NewNasdaqEarningsEngineWithConfig(cfg NasdaqEarningsEngineConfig) *NasdaqEarningsEngine {
 	if cfg.BaseURL == "" {
@@ -117,6 +120,7 @@ func NewNasdaqEarningsEngineWithConfig(cfg NasdaqEarningsEngineConfig) *NasdaqEa
 		rateTicker:  rateTicker,
 		rateLimiter: rateTicker.C,
 		store:       composed,
+		pgStore:     pgStore,
 		initErr:     initErr,
 	}
 }
@@ -663,6 +667,7 @@ func (n *NasdaqEarningsEngine) insertNasdaqCalendarRows(ctx context.Context, row
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	var b strings.Builder
+	pgRows := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		out := map[string]any{
 			"symbol":                normalizeSymbol(asString(row["symbol"])),
@@ -686,9 +691,13 @@ func (n *NasdaqEarningsEngine) insertNasdaqCalendarRows(ctx context.Context, row
 		}
 		b.Write(raw)
 		b.WriteByte('\n')
+		pgRows = append(pgRows, out)
 	}
 	query := fmt.Sprintf("INSERT INTO %s.nasdaq_earnings_calendar FORMAT JSONEachRow", n.cfg.ClickHouseDatabase)
-	return n.clickhouseExec(ctx, query, []byte(b.String()))
+	if err := n.clickhouseExec(ctx, query, []byte(b.String())); err != nil {
+		return err
+	}
+	return n.mirrorNasdaqRowsToPostgres(ctx, "nasdaq_earnings_calendar", pgRows)
 }
 
 func (n *NasdaqEarningsEngine) insertNasdaqStockEarningsRows(ctx context.Context, rows []map[string]any) error {
@@ -697,6 +706,7 @@ func (n *NasdaqEarningsEngine) insertNasdaqStockEarningsRows(ctx context.Context
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	var b strings.Builder
+	pgRows := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		out := map[string]any{
 			"symbol":               normalizeSymbol(asString(row["symbol"])),
@@ -718,9 +728,13 @@ func (n *NasdaqEarningsEngine) insertNasdaqStockEarningsRows(ctx context.Context
 		}
 		b.Write(raw)
 		b.WriteByte('\n')
+		pgRows = append(pgRows, out)
 	}
 	query := fmt.Sprintf("INSERT INTO %s.nasdaq_stock_earnings FORMAT JSONEachRow", n.cfg.ClickHouseDatabase)
-	return n.clickhouseExec(ctx, query, []byte(b.String()))
+	if err := n.clickhouseExec(ctx, query, []byte(b.String())); err != nil {
+		return err
+	}
+	return n.mirrorNasdaqRowsToPostgres(ctx, "nasdaq_stock_earnings", pgRows)
 }
 
 func (n *NasdaqEarningsEngine) insertNasdaqEarningsEstimateRows(ctx context.Context, rows []map[string]any) error {
@@ -729,6 +743,7 @@ func (n *NasdaqEarningsEngine) insertNasdaqEarningsEstimateRows(ctx context.Cont
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	var b strings.Builder
+	pgRows := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		out := map[string]any{
 			"symbol":              normalizeSymbol(asString(row["symbol"])),
@@ -753,9 +768,93 @@ func (n *NasdaqEarningsEngine) insertNasdaqEarningsEstimateRows(ctx context.Cont
 		}
 		b.Write(raw)
 		b.WriteByte('\n')
+		pgRows = append(pgRows, out)
 	}
 	query := fmt.Sprintf("INSERT INTO %s.nasdaq_earnings_estimate FORMAT JSONEachRow", n.cfg.ClickHouseDatabase)
-	return n.clickhouseExec(ctx, query, []byte(b.String()))
+	if err := n.clickhouseExec(ctx, query, []byte(b.String())); err != nil {
+		return err
+	}
+	return n.mirrorNasdaqRowsToPostgres(ctx, "nasdaq_earnings_estimate", pgRows)
+}
+
+func (n *NasdaqEarningsEngine) mirrorNasdaqRowsToPostgres(ctx context.Context, table string, rows []map[string]any) error {
+	if n.pgStore == nil || len(rows) == 0 {
+		return nil
+	}
+	switch table {
+	case "nasdaq_earnings_calendar":
+		const q = `INSERT INTO nasdaq_earnings_calendar
+		(symbol, date, name, hour, time_classification, eps_estimate, number_of_estimates, last_year_eps, fiscal_quarter_ending, revenue_estimate, market_cap, market_cap_value, source, ingested_at)
+		VALUES ($1, $2::date, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::timestamptz)`
+		for _, row := range rows {
+			if err := n.pgStore.Exec(ctx, q,
+				asString(row["symbol"]),
+				asString(row["date"]),
+				asString(row["name"]),
+				asString(row["hour"]),
+				asString(row["time_classification"]),
+				float64OrNil(row["eps_estimate"]),
+				intOrNil(row["number_of_estimates"]),
+				float64OrNil(row["last_year_eps"]),
+				asString(row["fiscal_quarter_ending"]),
+				float64OrNil(row["revenue_estimate"]),
+				asString(row["market_cap"]),
+				float64OrNil(row["market_cap_value"]),
+				asString(row["source"]),
+				asString(row["ingested_at"]),
+			); err != nil {
+				return err
+			}
+		}
+	case "nasdaq_stock_earnings":
+		const q = `INSERT INTO nasdaq_stock_earnings
+		(symbol, period, report_date, eps_actual, eps_estimate, surprise, surprise_percent, number_of_estimates, previous_quarter_eps, year_ago_eps, source, ingested_at)
+		VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz)`
+		for _, row := range rows {
+			if err := n.pgStore.Exec(ctx, q,
+				asString(row["symbol"]),
+				asString(row["period"]),
+				asString(row["report_date"]),
+				toFloat(row["eps_actual"]),
+				toFloat(row["eps_estimate"]),
+				toFloat(row["surprise"]),
+				toFloat(row["surprise_percent"]),
+				intOrNil(row["number_of_estimates"]),
+				float64OrNil(row["previous_quarter_eps"]),
+				float64OrNil(row["year_ago_eps"]),
+				asString(row["source"]),
+				asString(row["ingested_at"]),
+			); err != nil {
+				return err
+			}
+		}
+	case "nasdaq_earnings_estimate":
+		const q = `INSERT INTO nasdaq_earnings_estimate
+		(symbol, period, eps_actual, eps_avg, eps_low, eps_high, revenue_avg, revenue_low, revenue_high, number_of_estimates, confidence_score, estimate_source, coverage, source, ingested_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::timestamptz)`
+		for _, row := range rows {
+			if err := n.pgStore.Exec(ctx, q,
+				asString(row["symbol"]),
+				asString(row["period"]),
+				float64OrNil(row["eps_actual"]),
+				float64OrNil(row["eps_avg"]),
+				float64OrNil(row["eps_low"]),
+				float64OrNil(row["eps_high"]),
+				float64OrNil(row["revenue_avg"]),
+				float64OrNil(row["revenue_low"]),
+				float64OrNil(row["revenue_high"]),
+				intOrNil(row["number_of_estimates"]),
+				float64OrNil(row["confidence_score"]),
+				asString(row["estimate_source"]),
+				asString(row["coverage"]),
+				asString(row["source"]),
+				asString(row["ingested_at"]),
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (n *NasdaqEarningsEngine) clickhouseExec(ctx context.Context, query string, body []byte) error {
@@ -1505,7 +1604,16 @@ func (n *NasdaqEarningsEngine) persist(ctx context.Context, category, endpoint, 
 	if n.store == nil {
 		return errors.New("nasdaq store is not initialized")
 	}
-	raw, err := json.Marshal(payload)
+	payloadWithCurrency := payload
+	if m, ok := payload.(map[string]any); ok {
+		copied := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			copied[k] = v
+		}
+		copied["currency"] = nasdaqCurrency
+		payloadWithCurrency = copied
+	}
+	raw, err := json.Marshal(payloadWithCurrency)
 	if err != nil {
 		return err
 	}

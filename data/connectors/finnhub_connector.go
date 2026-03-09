@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"marketlens/data/storage"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ type FinnhubConfig struct {
 	APIToken       string
 	Universe       UniverseConfig
 	MaxSymbols     int
+	PersistWorkers int
 	RedisAddr      string
 	RedisTTL       time.Duration
 	PostgresDSN    string
@@ -39,11 +41,22 @@ type FinnhubConnector struct {
 	events         chan MarketEvent
 	errs           chan error
 	readOnce       sync.Once
+	persistOnce    sync.Once
 	closeOnce      sync.Once
 	closed         atomic.Bool
 	reconnectDelay time.Duration
 	store          storage.RecordStore
 	initErr        error
+	persistWorkers int
+	persistTasks   chan finnhubPersistTask
+	persistDone    chan struct{}
+}
+
+type finnhubPersistTask struct {
+	category string
+	endpoint string
+	symbol   string
+	payload  any
 }
 
 type finnhubTradeEnvelope struct {
@@ -56,9 +69,12 @@ type finnhubTrade struct {
 	Price       float64 `json:"p"`
 	Volume      float64 `json:"v"`
 	TimestampMs int64   `json:"t"`
+	Exchange    string  `json:"x"`
 }
 
 type FinnhubQuote struct {
+	Exchange      string  `json:"exchange,omitempty"`
+	Currency      string  `json:"currency,omitempty"`
 	CurrentPrice  float64 `json:"c"`
 	DayHigh       float64 `json:"h"`
 	DayLow        float64 `json:"l"`
@@ -103,6 +119,9 @@ type FinnhubEconomicData struct {
 	Data []map[string]any `json:"data"`
 }
 
+const finnhubExchange = "NASDAQ"
+const finnhubCurrency = "USD"
+
 func NewFinnhubConnector(seed int64, universeCfg UniverseConfig) *FinnhubConnector {
 	_ = seed
 	return NewFinnhubConnectorWithConfig(FinnhubConfig{
@@ -110,6 +129,7 @@ func NewFinnhubConnector(seed int64, universeCfg UniverseConfig) *FinnhubConnect
 		RESTEndpoint:   "https://finnhub.io/api/v1",
 		Universe:       universeCfg,
 		MaxSymbols:     50,
+		PersistWorkers: 4,
 		RedisAddr:      "localhost:6379",
 		RedisTTL:       6 * time.Hour,
 		PostgresDSN:    "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable",
@@ -132,6 +152,9 @@ func NewFinnhubConnectorWithConfig(cfg FinnhubConfig) *FinnhubConnector {
 	}
 	if cfg.MaxSymbols <= 0 {
 		cfg.MaxSymbols = 50
+	}
+	if cfg.PersistWorkers <= 0 {
+		cfg.PersistWorkers = 4
 	}
 	if cfg.RedisAddr == "" {
 		cfg.RedisAddr = "localhost:6379"
@@ -184,6 +207,9 @@ func NewFinnhubConnectorWithConfig(cfg FinnhubConfig) *FinnhubConnector {
 		reconnectDelay: 3 * time.Second,
 		store:          composed,
 		initErr:        initErr,
+		persistWorkers: cfg.PersistWorkers,
+		persistTasks:   make(chan finnhubPersistTask, 4096),
+		persistDone:    make(chan struct{}),
 	}
 }
 
@@ -193,6 +219,11 @@ func (f *FinnhubConnector) Next(ctx context.Context) (MarketEvent, error) {
 	if err := f.connectIfNeeded(ctx); err != nil {
 		return MarketEvent{}, err
 	}
+	f.persistOnce.Do(func() {
+		for i := 0; i < f.persistWorkers; i++ {
+			go f.persistWorker()
+		}
+	})
 	f.readOnce.Do(func() { go f.readLoop() })
 
 	select {
@@ -286,7 +317,7 @@ func (f *FinnhubConnector) readLoop() {
 		if conn == nil {
 			if err := f.connectIfNeeded(context.Background()); err != nil {
 				f.emitErr(err)
-				time.Sleep(f.reconnectDelay)
+				f.sleepWithJitter(f.reconnectDelay)
 			}
 			continue
 		}
@@ -294,7 +325,7 @@ func (f *FinnhubConnector) readLoop() {
 		_, msg, err := conn.Read(context.Background())
 		if err != nil {
 			f.resetConn(conn)
-			time.Sleep(f.reconnectDelay)
+			f.sleepWithJitter(f.reconnectDelay)
 			continue
 		}
 
@@ -331,6 +362,9 @@ func (f *FinnhubConnector) handleMessage(msg []byte) {
 	}
 
 	for _, tr := range envelope.Data {
+		if strings.TrimSpace(tr.Exchange) == "" {
+			tr.Exchange = finnhubExchange
+		}
 		me, ok := f.toMarketEvent(tr)
 		if !ok {
 			continue
@@ -338,6 +372,45 @@ func (f *FinnhubConnector) handleMessage(msg []byte) {
 		select {
 		case f.events <- me:
 		default:
+		}
+
+		f.asyncPersist("trade", "/ws/trade", strings.ToUpper(strings.TrimSpace(tr.Symbol)), map[string]any{
+			"type": "trade",
+			"data": []finnhubTrade{tr},
+		})
+	}
+}
+
+func (f *FinnhubConnector) sleepWithJitter(base time.Duration) {
+	jitter := time.Duration(rand.Intn(2000)) * time.Millisecond
+	time.Sleep(base + jitter)
+}
+
+func (f *FinnhubConnector) asyncPersist(category, endpoint, symbol string, payload any) {
+	task := finnhubPersistTask{
+		category: category,
+		endpoint: endpoint,
+		symbol:   symbol,
+		payload:  payload,
+	}
+	select {
+	case <-f.persistDone:
+		return
+	case f.persistTasks <- task:
+	default:
+		// Drop on backpressure to keep tick ingest path non-blocking.
+	}
+}
+
+func (f *FinnhubConnector) persistWorker() {
+	for {
+		select {
+		case <-f.persistDone:
+			return
+		case task := <-f.persistTasks:
+			if err := f.persist(context.Background(), task.category, task.endpoint, task.symbol, task.payload); err != nil {
+				f.emitErr(err)
+			}
 		}
 	}
 }
@@ -356,6 +429,7 @@ func (f *FinnhubConnector) toMarketEvent(tr finnhubTrade) (MarketEvent, bool) {
 	return MarketEvent{
 		Symbol:     strings.ToUpper(strings.TrimSpace(tr.Symbol)),
 		Source:     f.Name(),
+		Currency:   finnhubCurrency,
 		EventType:  "t",
 		EventTime:  eventTs,
 		IngestTime: time.Now().UTC().UnixMilli(),
@@ -370,9 +444,16 @@ func (f *FinnhubConnector) toMarketEvent(tr finnhubTrade) (MarketEvent, bool) {
 
 func (f *FinnhubConnector) FetchQuote(ctx context.Context, symbol string) (FinnhubQuote, error) {
 	var out FinnhubQuote
-	// Quote snapshots are intentionally not persisted.
-	// Real-time pricing is sourced from websocket trade flow.
-	return out, f.getJSON(ctx, "/quote", map[string]string{"symbol": strings.ToUpper(symbol)}, &out)
+	normalized := strings.ToUpper(strings.TrimSpace(symbol))
+	err := f.getJSON(ctx, "/quote", map[string]string{"symbol": normalized}, &out)
+	if err == nil {
+		out.Exchange = finnhubExchange
+		out.Currency = finnhubCurrency
+		if perr := f.persist(ctx, "quote", "/quote", normalized, out); perr != nil {
+			return FinnhubQuote{}, perr
+		}
+	}
+	return out, err
 }
 
 func (f *FinnhubConnector) FetchFinancialsReported(ctx context.Context, symbol, from, to string) (FinnhubFinancialsReported, error) {
@@ -650,6 +731,7 @@ func (f *FinnhubConnector) Close() error {
 	var outErr error
 	f.closeOnce.Do(func() {
 		f.closed.Store(true)
+		close(f.persistDone)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.conn != nil {
@@ -670,7 +752,13 @@ func (f *FinnhubConnector) persist(ctx context.Context, category, endpoint, symb
 	if f.store == nil {
 		return errors.New("finnhub store is not initialized")
 	}
-	raw, err := json.Marshal(payload)
+	normalizedSymbol := strings.ToUpper(strings.TrimSpace(symbol))
+	enriched := map[string]any{
+		"exchange": finnhubExchange,
+		"currency": finnhubCurrency,
+		"payload":  payload,
+	}
+	raw, err := json.Marshal(enriched)
 	if err != nil {
 		return err
 	}
@@ -678,7 +766,7 @@ func (f *FinnhubConnector) persist(ctx context.Context, category, endpoint, symb
 		Provider: "finnhub",
 		Category: category,
 		Endpoint: endpoint,
-		Symbol:   symbol,
+		Symbol:   normalizedSymbol,
 		Payload:  raw,
 		Fetched:  time.Now().UTC(),
 	})

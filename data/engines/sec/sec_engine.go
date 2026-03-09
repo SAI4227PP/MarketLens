@@ -52,6 +52,7 @@ const defaultFundamentalsTimeseriesTable = "fundamentals_timeseries"
 const defaultFundamentalFactorsTable = "fundamental_factors"
 const defaultFactorTimeseriesTable = "factor_timeseries"
 const defaultFactorDeltasTable = "factor_deltas"
+const secCurrency = "USD"
 
 type SECFinancialEngine struct {
 	cfg          SECFinancialEngineConfig
@@ -61,6 +62,7 @@ type SECFinancialEngine struct {
 	rateTicker   *time.Ticker
 	rateLimiter  <-chan time.Time
 	store        storage.RecordStore
+	pgStore      *storage.PostgresRecordStore
 	initErr      error
 	tickerMapMu  sync.RWMutex
 	tickerToCIK  map[string]string
@@ -375,6 +377,7 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		rateTicker:  rateTicker,
 		rateLimiter: rateTicker.C,
 		store:       composed,
+		pgStore:     pgStore,
 		initErr:     initErr,
 		tickerToCIK: map[string]string{},
 		lastRealtimeFactorPush: map[string]time.Time{},
@@ -1882,7 +1885,16 @@ func (s *SECFinancialEngine) persist(ctx context.Context, category, endpoint, sy
 	if s.store == nil {
 		return errors.New("sec store is not initialized")
 	}
-	raw, err := json.Marshal(payload)
+	payloadWithCurrency := payload
+	if m, ok := payload.(map[string]any); ok {
+		copied := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			copied[k] = v
+		}
+		copied["currency"] = secCurrency
+		payloadWithCurrency = copied
+	}
+	raw, err := json.Marshal(payloadWithCurrency)
 	if err != nil {
 		return err
 	}
@@ -3159,7 +3171,232 @@ func (s *SECFinancialEngine) clickhouseExec(ctx context.Context, query string, b
 		msg, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("clickhouse request failed status=%d query=%s body=%s", resp.StatusCode, query, strings.TrimSpace(string(msg)))
 	}
+	if err := s.mirrorClickHouseInsertToPostgres(ctx, query, body); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *SECFinancialEngine) mirrorClickHouseInsertToPostgres(ctx context.Context, query string, body []byte) error {
+	if s.pgStore == nil || len(body) == 0 {
+		return nil
+	}
+	table := insertTableName(query)
+	if table == "" {
+		return nil
+	}
+	switch table {
+	case strings.ToLower(s.cfg.TimeseriesTable):
+		return s.insertSECRowsIntoPostgres(ctx, "fundamentals_timeseries", body)
+	case strings.ToLower(s.cfg.FactorsTable):
+		return s.insertSECRowsIntoPostgres(ctx, "fundamental_factors", body)
+	case strings.ToLower(s.cfg.FactorTimeseriesTable):
+		return s.insertSECRowsIntoPostgres(ctx, "factor_timeseries", body)
+	case strings.ToLower(defaultFactorDeltasTable):
+		return s.insertSECRowsIntoPostgres(ctx, "factor_deltas", body)
+	default:
+		return nil
+	}
+}
+
+func insertTableName(query string) string {
+	raw := strings.TrimSpace(query)
+	upper := strings.ToUpper(raw)
+	pos := strings.Index(upper, "INSERT INTO")
+	if pos < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(raw[pos+len("INSERT INTO"):])
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	ref := strings.Trim(fields[0], "`\"")
+	if idx := strings.Index(ref, "("); idx >= 0 {
+		ref = ref[:idx]
+	}
+	if dot := strings.LastIndex(ref, "."); dot >= 0 {
+		ref = ref[dot+1:]
+	}
+	return strings.ToLower(strings.TrimSpace(ref))
+}
+
+func (s *SECFinancialEngine) insertSECRowsIntoPostgres(ctx context.Context, table string, body []byte) error {
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	buf := make([]byte, 0, 1024*1024)
+	scanner.Buffer(buf, 10*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		row := map[string]any{}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return err
+		}
+		if err := s.insertSECPostgresRow(ctx, table, row); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func (s *SECFinancialEngine) insertSECPostgresRow(ctx context.Context, table string, row map[string]any) error {
+	switch table {
+	case "fundamentals_timeseries":
+		const q = `INSERT INTO fundamentals_timeseries
+		(symbol, concept, value, fiscal_year, fiscal_period, end_date, filed_date, form, taxonomy, unit, ingested_at)
+		VALUES ($1, $2, $3, $4, $5, $6::date, $7::date, $8, $9, $10, $11::timestamptz)`
+		return s.pgStore.Exec(ctx, q,
+			pgTextOrNil(row["symbol"]),
+			pgTextOrNil(row["concept"]),
+			toFloat(row["value"]),
+			pgIntOrNil(row["fiscal_year"]),
+			pgTextOrNil(row["fiscal_period"]),
+			pgTextOrNil(row["end_date"]),
+			pgTextOrNil(row["filed_date"]),
+			pgTextOrNil(row["form"]),
+			pgTextOrNil(row["taxonomy"]),
+			pgTextOrNil(row["unit"]),
+			pgTextOrNil(row["ingested_at"]),
+		)
+	case "fundamental_factors":
+		const q = `INSERT INTO fundamental_factors
+		(symbol, as_of_date, shares_outstanding, revenue, net_income, assets, liabilities, equity, eps, book_value_per_share, price, market_cap, pe, pb, roe, roa, debt_to_equity, revenue_growth, eps_growth, profit_margin, asset_turnover, ingested_at)
+		VALUES ($1, $2::date, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22::timestamptz)
+		ON CONFLICT (symbol, as_of_date) DO UPDATE SET
+			shares_outstanding = EXCLUDED.shares_outstanding,
+			revenue = EXCLUDED.revenue,
+			net_income = EXCLUDED.net_income,
+			assets = EXCLUDED.assets,
+			liabilities = EXCLUDED.liabilities,
+			equity = EXCLUDED.equity,
+			eps = EXCLUDED.eps,
+			book_value_per_share = EXCLUDED.book_value_per_share,
+			price = EXCLUDED.price,
+			market_cap = EXCLUDED.market_cap,
+			pe = EXCLUDED.pe,
+			pb = EXCLUDED.pb,
+			roe = EXCLUDED.roe,
+			roa = EXCLUDED.roa,
+			debt_to_equity = EXCLUDED.debt_to_equity,
+			revenue_growth = EXCLUDED.revenue_growth,
+			eps_growth = EXCLUDED.eps_growth,
+			profit_margin = EXCLUDED.profit_margin,
+			asset_turnover = EXCLUDED.asset_turnover,
+			ingested_at = EXCLUDED.ingested_at`
+		return s.pgStore.Exec(ctx, q,
+			pgTextOrNil(row["symbol"]),
+			pgTextOrNil(row["as_of_date"]),
+			pgFloatOrNil(row["shares_outstanding"]),
+			pgFloatOrNil(row["revenue"]),
+			pgFloatOrNil(row["net_income"]),
+			pgFloatOrNil(row["assets"]),
+			pgFloatOrNil(row["liabilities"]),
+			pgFloatOrNil(row["equity"]),
+			pgFloatOrNil(row["eps"]),
+			pgFloatOrNil(row["book_value_per_share"]),
+			pgFloatOrNil(row["price"]),
+			pgFloatOrNil(row["market_cap"]),
+			pgFloatOrNil(row["pe"]),
+			pgFloatOrNil(row["pb"]),
+			pgFloatOrNil(row["roe"]),
+			pgFloatOrNil(row["roa"]),
+			pgFloatOrNil(row["debt_to_equity"]),
+			pgFloatOrNil(row["revenue_growth"]),
+			pgFloatOrNil(row["eps_growth"]),
+			pgFloatOrNil(row["profit_margin"]),
+			pgFloatOrNil(row["asset_turnover"]),
+			pgTextOrNil(row["ingested_at"]),
+		)
+	case "factor_timeseries":
+		const q = `INSERT INTO factor_timeseries
+		(symbol, ts, as_of_date, shares_outstanding, revenue, net_income, assets, liabilities, equity, eps, book_value_per_share, price, market_cap, pe, pb, roe, roa, debt_to_equity, revenue_growth, eps_growth, profit_margin, asset_turnover, update_source, ingested_at)
+		VALUES ($1, $2::timestamptz, $3::date, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24::timestamptz)`
+		return s.pgStore.Exec(ctx, q,
+			pgTextOrNil(row["symbol"]),
+			pgTextOrNil(row["ts"]),
+			pgTextOrNil(row["as_of_date"]),
+			pgFloatOrNil(row["shares_outstanding"]),
+			pgFloatOrNil(row["revenue"]),
+			pgFloatOrNil(row["net_income"]),
+			pgFloatOrNil(row["assets"]),
+			pgFloatOrNil(row["liabilities"]),
+			pgFloatOrNil(row["equity"]),
+			pgFloatOrNil(row["eps"]),
+			pgFloatOrNil(row["book_value_per_share"]),
+			pgFloatOrNil(row["price"]),
+			pgFloatOrNil(row["market_cap"]),
+			pgFloatOrNil(row["pe"]),
+			pgFloatOrNil(row["pb"]),
+			pgFloatOrNil(row["roe"]),
+			pgFloatOrNil(row["roa"]),
+			pgFloatOrNil(row["debt_to_equity"]),
+			pgFloatOrNil(row["revenue_growth"]),
+			pgFloatOrNil(row["eps_growth"]),
+			pgFloatOrNil(row["profit_margin"]),
+			pgFloatOrNil(row["asset_turnover"]),
+			pgTextOrNil(row["update_source"]),
+			pgTextOrNil(row["ingested_at"]),
+		)
+	case "factor_deltas":
+		const q = `INSERT INTO factor_deltas
+		(symbol, ts, as_of_date, field, old_value, new_value, update_source, ingested_at)
+		VALUES ($1, $2::timestamptz, $3::date, $4, $5, $6, $7, $8::timestamptz)`
+		return s.pgStore.Exec(ctx, q,
+			pgTextOrNil(row["symbol"]),
+			pgTextOrNil(row["ts"]),
+			pgTextOrNil(row["as_of_date"]),
+			pgTextOrNil(row["field"]),
+			pgFloatOrNil(row["old_value"]),
+			pgFloatOrNil(row["new_value"]),
+			pgTextOrNil(row["update_source"]),
+			pgTextOrNil(row["ingested_at"]),
+		)
+	default:
+		return nil
+	}
+}
+
+func pgTextOrNil(v any) any {
+	s := strings.TrimSpace(asString(v))
+	if s == "" || strings.EqualFold(s, "<nil>") {
+		return nil
+	}
+	return s
+}
+
+func pgFloatOrNil(v any) any {
+	if f, ok := asFloat(v); ok {
+		return f
+	}
+	return nil
+}
+
+func pgIntOrNil(v any) any {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int32:
+		return int(n)
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i)
+		}
+	}
+	s := strings.TrimSpace(asString(v))
+	if s == "" || strings.EqualFold(s, "<nil>") {
+		return nil
+	}
+	i, err := strconv.Atoi(s)
+	if err != nil {
+		return nil
+	}
+	return i
 }
 
 func (s *SECFinancialEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string) ([]map[string]any, error) {

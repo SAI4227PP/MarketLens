@@ -404,6 +404,7 @@ func (a *AlpacaConnector) toMarketEvent(e alpacaStreamEvent) (MarketEvent, bool)
 	return MarketEvent{
 		Symbol:     strings.ToUpper(strings.TrimSpace(e.Symbol)),
 		Source:     a.Name(),
+		Currency:   "USD",
 		EventType:  e.EventType,
 		EventTime:  ts.UnixMilli(),
 		IngestTime: time.Now().UTC().UnixMilli(),

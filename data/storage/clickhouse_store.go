@@ -22,6 +22,7 @@ type ClickHouseRecordStore struct {
 type ClickHouseTick struct {
 	Symbol     string  `json:"symbol"`
 	Source     string  `json:"source"`
+	Currency   string  `json:"currency"`
 	EventType  string  `json:"event_type"`
 	EventTime  int64   `json:"event_time"`
 	IngestTime int64   `json:"ingest_time"`
@@ -757,6 +758,7 @@ func (c *ClickHouseRecordStore) EnsureTickTable(ctx context.Context, table strin
 	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
 symbol String,
 source String,
+currency String,
 event_type String,
 event_time Int64,
 ingest_time Int64,
@@ -770,7 +772,11 @@ quality String
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
 ORDER BY (symbol, event_time, sequence)
 SETTINGS index_granularity = 8192`, c.database, table)
-	return c.exec(ctx, query, nil)
+	if err := c.exec(ctx, query, nil); err != nil {
+		return err
+	}
+	alter := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency String AFTER source", c.database, table)
+	return c.exec(ctx, alter, nil)
 }
 
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {
@@ -888,6 +894,7 @@ func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Contex
 	createKafkaTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
 symbol String,
 source String,
+currency String,
 event_type String,
 event_time Int64,
 ingest_time Int64,
@@ -908,12 +915,17 @@ SETTINGS
 	if err := c.exec(ctx, createKafkaTable, nil); err != nil {
 		return err
 	}
+	alterKafka := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency String AFTER source", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafka, nil); err != nil {
+		return err
+	}
 
 	createMV := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
 symbol,
 source,
+currency,
 event_type,
 event_time,
 ingest_time,

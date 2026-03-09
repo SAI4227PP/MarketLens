@@ -47,6 +47,7 @@ func (k *KafkaStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	if err != nil {
 		return err
 	}
+	exchange := exchangeForKafkaEvent(evt)
 
 	topic := k.resolveTopic(evt, channel)
 	writer := k.writerForTopic(topic)
@@ -55,6 +56,12 @@ func (k *KafkaStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		Key:   []byte(evt.Symbol),
 		Value: payload,
 		Time:  time.Now().UTC(),
+		Headers: []kafka.Header{
+			{Key: "exchange", Value: []byte(exchange)},
+			{Key: "source", Value: []byte(evt.Source)},
+			{Key: "currency", Value: []byte(evt.Currency)},
+			{Key: "event_type", Value: []byte(evt.EventType)},
+		},
 	}
 	return writer.WriteMessages(ctx, msg)
 }
@@ -170,6 +177,7 @@ func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketE
 	record := map[string]any{
 		"symbol":       evt.Symbol,
 		"source":       evt.Source,
+		"currency":     evt.Currency,
 		"event_type":   evt.EventType,
 		"event_time":   evt.EventTime,
 		"ingest_time":  evt.IngestTime,
@@ -221,6 +229,7 @@ func schemaForChannel(channel string) string {
 	  "fields":[
 	    {"name":"symbol","type":"string"},
 	    {"name":"source","type":"string"},
+	    {"name":"currency","type":"string"},
 	    {"name":"event_type","type":"string"},
 	    {"name":"event_time","type":"long"},
 	    {"name":"ingest_time","type":"long"},
@@ -248,5 +257,31 @@ func normalizeKafkaEvent(evt connectors.MarketEvent) connectors.MarketEvent {
 	if evt.EventType == "" {
 		evt.EventType = "s"
 	}
+	evt.Currency = strings.ToUpper(strings.TrimSpace(evt.Currency))
+	if evt.Currency == "" {
+		evt.Currency = defaultCurrencyForSource(evt.Source)
+	}
 	return evt
+}
+
+func defaultCurrencyForSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "nse":
+		return "INR"
+	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+		return "USD"
+	default:
+		return ""
+	}
+}
+
+func exchangeForKafkaEvent(evt connectors.MarketEvent) string {
+	switch strings.ToLower(strings.TrimSpace(evt.Source)) {
+	case "nse":
+		return "NSE"
+	case "finnhub", "alpaca", "nasdaq":
+		return "NASDAQ"
+	default:
+		return "UNKNOWN"
+	}
 }

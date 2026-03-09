@@ -36,6 +36,7 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 	return c.store.SaveTick(ctx, c.table, storage.ClickHouseTick{
 		Symbol:     evt.Symbol,
 		Source:     evt.Source,
+		Currency:   evt.Currency,
 		EventType:  evt.EventType,
 		EventTime:  evt.EventTime,
 		IngestTime: evt.IngestTime,

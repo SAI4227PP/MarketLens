@@ -171,6 +171,14 @@ WHERE market_data.payload_hash IS DISTINCT FROM EXCLUDED.payload_hash;
 	return err
 }
 
+func (p *PostgresRecordStore) Exec(ctx context.Context, query string, args ...any) error {
+	if p == nil || p.pool == nil {
+		return fmt.Errorf("postgres store is not initialized")
+	}
+	_, err := p.pool.Exec(ctx, query, args...)
+	return err
+}
+
 func (p *PostgresRecordStore) Close() error {
 	p.pool.Close()
 	return nil
