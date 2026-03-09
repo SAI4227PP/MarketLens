@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -114,6 +115,33 @@ func (c *ClickHouseQueryClient) QueryJSONEachRow(ctx context.Context, query stri
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+func (c *ClickHouseQueryClient) Execute(ctx context.Context, query string, params map[string]string, body []byte) error {
+	if strings.TrimSpace(c.endpoint) == "" {
+		return errors.New("clickhouse endpoint is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	q := req.URL.Query()
+	q.Set("query", query)
+	for k, v := range params {
+		q.Set("param_"+normalizeClickHouseParamKey(k), v)
+	}
+	req.URL.RawQuery = q.Encode()
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("clickhouse execute failed status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
 }
 
 func normalizeClickHouseParamKey(key string) string {

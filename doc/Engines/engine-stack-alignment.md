@@ -1,0 +1,51 @@
+# Engine Stack Alignment
+
+## Scope
+This document aligns engine responsibilities in MarketLens after alpha signal engine rollout.
+
+The standard flow is:
+factors -> ranks -> signals -> portfolio -> risk -> backtest/research feedback
+
+## Engine Map
+
+| Engine | Purpose | Primary Inputs | Primary Outputs | Used By |
+|---|---|---|---|---|
+| Alpha Engine | Generate trading signals from ranked factors (`LONG`/`SHORT`). | `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector` | API signal rows, optional `alpha_signals` persisted rows | Portfolio engine, risk workflows, backtesting/research |
+| Backtest Engine | Historical simulation and strategy diagnostics. | factor/rank snapshots, returns series, strategy params | Sharpe, drawdown, turnover, hit ratio, decay diagnostics | Quant research, strategy iteration |
+| Correlation Engine | Correlation analytics for diversification and risk. | Price/return series, selected symbols/factors | Pairwise and matrix correlations, rolling correlation | Risk engine, portfolio optimization |
+| FRED Engine | Macro data ingestion and macro regime features/signals. | FRED series and transforms | `macro_data`, `macro_features_daily`, `macro_signals_daily`, regime outputs | Macro-aware screening, regime-aware models |
+| NASDAQ Engine | Earnings and estimates ingestion for US equities. | Nasdaq earnings endpoints | `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate` | Fundamental factor pipelines, research |
+| Portfolio Engine | Convert alpha candidates/signals to portfolio weights. | Alpha signals/candidates, constraints, returns/risk stats | Target weights, rebalanced backtest outputs | Risk engine, execution layers |
+| Risk Engine | Portfolio risk measurement and guardrails. | Portfolio weights, return series, benchmark | Volatility, beta, VaR, expected shortfall, tracking error | Portfolio validation, risk controls |
+| Screener Engine | Fundamental/rank-based stock filtering and discovery. | `factor_snapshot`, rank tables, filter params | Screened symbol sets with selected metrics/scores | Research, upstream signal discovery |
+| Search Engine | Symbol discovery and lookup for APIs/UI. | `symbol_master` | Ranked symbol search results | UI/API symbol workflows |
+| SEC Engine | SEC filings and fundamentals ingestion/serving. | SEC EDGAR + market data context | Fundamentals and filing/insider datasets | Factor computation, fundamental research |
+| Time Series Engine | Time-series analytics on factors/prices/returns. | `factor_timeseries`, aggregate tables, `daily_prices`, `daily_returns` | Metric series, trends, derived signals | Alpha/risk/backtest/research |
+
+## Alpha Engine Notes
+- Endpoint: `GET /v1/alpha/signals`
+- Strategy layer behavior:
+  - `LONG`: top N by strategy order
+  - `SHORT`: bottom N by strategy order
+- Current query pattern:
+  - latest anchor is computed once via `WITH (SELECT max(anchor) ...) AS latest_anchor`
+  - `LONG` + `SHORT` are combined into a single ClickHouse roundtrip via `UNION ALL`
+- Persistence target: `alpha_signals` (optional, `persist=true`)
+
+## Integration Contracts
+- Rank-table contract for alpha/screener:
+  - intraday anchor: `bucket`
+  - daily/sector anchor: `date`
+- Portfolio/risk contract:
+  - signal direction and confidence must be explicit and normalized
+  - mixed-currency handling must remain explicit (reject, normalize, or separate books)
+- Backtest contract:
+  - signal timestamps and effective trade dates must be preserved for replayability
+
+## Near-Term Enhancements
+- Signal decay:
+  - `confidence_t = confidence_0 * exp(-lambda * hours_since_signal)`
+- Multi-factor aggregation:
+  - weighted blend (example): `0.4 momentum + 0.3 value + 0.3 quality`
+- Position caps:
+  - per-symbol and per-sector caps enforced at portfolio construction layer

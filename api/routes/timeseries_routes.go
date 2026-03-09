@@ -70,7 +70,14 @@ func TimeSeriesHandler(w http.ResponseWriter, r *http.Request) {
 			symbols = symbol
 		}
 	}
-	if symbols == "" {
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	useAlpha := strings.EqualFold(source, "alpha")
+	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
+	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
+	alphaN := intQueryOrDefault(r, "alpha_n", 20)
+	if !useAlpha && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbol or symbols is required")
 		return
 	}
@@ -84,6 +91,13 @@ func TimeSeriesHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	withTimeSeriesEngine(w, r, func(ctx context.Context, e *timeseriesengine.TimeSeriesEngine) (any, error) {
+		if useAlpha && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromAlpha(ctx, strategy, horizon, exchange, currency, alphaN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
 		if metrics != "" {
 			return e.FetchMulti(ctx, symbols, metrics, period, interval, limit, forwardFill)
 		}

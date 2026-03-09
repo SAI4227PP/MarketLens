@@ -20,8 +20,13 @@ type BacktestEngineConfig struct {
 }
 
 type BacktestRequest struct {
+	Source    string
 	Factor    string
 	Model     string
+	Strategy  string
+	Horizon   string
+	Exchange  string
+	Currency  string
 	ROEWeight float64
 	EMWeight  float64
 	PEWeight  float64
@@ -58,9 +63,24 @@ func NewBacktestEngineWithConfig(cfg BacktestEngineConfig) *BacktestEngine {
 }
 
 func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[string]any, error) {
-	factorExpr, factorLabel, factorMode, modelROEW, modelEMW, modelPEW, err := resolveFactorExpression(req)
-	if err != nil {
-		return nil, err
+	useAlphaSignals := strings.EqualFold(strings.TrimSpace(req.Source), "alpha")
+	factorExpr := ""
+	factorLabel := ""
+	factorMode := ""
+	modelROEW := 0.0
+	modelEMW := 0.0
+	modelPEW := 0.0
+	var err error
+	if useAlphaSignals {
+		factorLabel, factorMode, err = resolveAlphaSignalConfig(req.Strategy, req.Horizon)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		factorExpr, factorLabel, factorMode, modelROEW, modelEMW, modelPEW, err = resolveFactorExpression(req)
+		if err != nil {
+			return nil, err
+		}
 	}
 	top := req.Top
 	if top <= 0 {
@@ -77,16 +97,31 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	weightExpr, weighting, err := resolveWeighting(req.Weighting)
-	if err != nil {
-		return nil, err
+	weightExpr := ""
+	weighting := ""
+	if useAlphaSignals {
+		weighting, err = resolveAlphaSignalWeighting(req.Weighting)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		weightExpr, weighting, err = resolveWeighting(req.Weighting)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fromDate, toDate, resolvedPeriod, err := resolveDateRange(req.StartDate, req.EndDate, req.Period)
 	if err != nil {
 		return nil, err
 	}
-	exchange := parseBacktestExchange(req.Benchmark)
-	currency := parseBacktestCurrency(exchange)
+	exchange := strings.ToUpper(strings.TrimSpace(req.Exchange))
+	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if exchange == "" {
+		exchange = parseBacktestExchange(req.Benchmark)
+	}
+	if currency == "" {
+		currency = parseBacktestCurrency(exchange)
+	}
 
 	params := map[string]string{
 		"from_date": fromDate,
@@ -96,8 +131,16 @@ func (b *BacktestEngine) Run(ctx context.Context, req BacktestRequest) (map[stri
 		"currency":  currency,
 	}
 
-	rows, err := b.queryPrecomputedRows(ctx, factorLabel, factorMode, req.Normalize, req.Neutralize, weighting, forwardPeriods, params)
-	if err != nil || len(rows) == 0 {
+	rows := make([]map[string]any, 0, 512)
+	if useAlphaSignals {
+		rows, err = b.queryAlphaSignalRows(ctx, factorLabel, factorMode, exchange, currency, rebalanceExpr, forwardPeriods, top, weighting, fromDate, toDate)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		rows, err = b.queryPrecomputedRows(ctx, factorLabel, factorMode, req.Normalize, req.Neutralize, weighting, forwardPeriods, params)
+	}
+	if !useAlphaSignals && (err != nil || len(rows) == 0) {
 		scoreExpr := "raw_factor"
 		if req.Normalize {
 			// Normalization is evaluated in the `scored` CTE, where `rebal_date` is
@@ -255,6 +298,12 @@ FORMAT JSONEachRow`, factorExpr, forwardPeriods, b.cfg.ClickHouseDatabase, rebal
 
 	return map[string]any{
 		"source":      "clickhouse",
+		"sourceMode":  func() string {
+			if useAlphaSignals {
+				return "alpha_signals"
+			}
+			return "factor_snapshot"
+		}(),
 		"factor":      factorLabel,
 		"mode":        factorMode,
 		"factorMode":  factorMode,
@@ -290,9 +339,24 @@ FORMAT JSONEachRow`, factorExpr, forwardPeriods, b.cfg.ClickHouseDatabase, rebal
 }
 
 func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map[string]any, error) {
-	factorExpr, factorLabel, factorMode, modelROEW, modelEMW, modelPEW, err := resolveFactorExpression(req)
-	if err != nil {
-		return nil, err
+	useAlphaSignals := strings.EqualFold(strings.TrimSpace(req.Source), "alpha")
+	factorExpr := ""
+	factorLabel := ""
+	factorMode := ""
+	modelROEW := 0.0
+	modelEMW := 0.0
+	modelPEW := 0.0
+	var err error
+	if useAlphaSignals {
+		factorLabel, factorMode, err = resolveAlphaSignalConfig(req.Strategy, req.Horizon)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		factorExpr, factorLabel, factorMode, modelROEW, modelEMW, modelPEW, err = resolveFactorExpression(req)
+		if err != nil {
+			return nil, err
+		}
 	}
 	top := req.Top
 	if top <= 0 {
@@ -301,9 +365,18 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 	if top > 1000 {
 		top = 1000
 	}
-	weightExpr, weighting, err := resolveWeighting(req.Weighting)
-	if err != nil {
-		return nil, err
+	weightExpr := ""
+	weighting := ""
+	if useAlphaSignals {
+		weighting, err = resolveAlphaSignalWeighting(req.Weighting)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		weightExpr, weighting, err = resolveWeighting(req.Weighting)
+		if err != nil {
+			return nil, err
+		}
 	}
 	neutralCfg, err := resolveNeutralization(req.Neutralize, "date")
 	if err != nil {
@@ -313,8 +386,14 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 	if err != nil {
 		return nil, err
 	}
-	exchange := parseBacktestExchange(req.Benchmark)
-	currency := parseBacktestCurrency(exchange)
+	exchange := strings.ToUpper(strings.TrimSpace(req.Exchange))
+	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if exchange == "" {
+		exchange = parseBacktestExchange(req.Benchmark)
+	}
+	if currency == "" {
+		currency = parseBacktestCurrency(exchange)
+	}
 	horizons := []int{1, 5, 21, 63}
 	out := make([]map[string]any, 0, len(horizons))
 	for _, fp := range horizons {
@@ -325,20 +404,27 @@ func (b *BacktestEngine) RunDecay(ctx context.Context, req BacktestRequest) (map
 			"exchange":  exchange,
 			"currency":  currency,
 		}
-		scoreExpr := "raw_factor"
-		if req.Normalize {
-			if factorMode == "multi_factor" {
-				roeWStr := strconv.FormatFloat(modelROEW, 'f', -1, 64)
-				emWStr := strconv.FormatFloat(modelEMW, 'f', -1, 64)
-				peWStr := strconv.FormatFloat(modelPEW, 'f', -1, 64)
-				scoreExpr = fmt.Sprintf(`(%s * ifNull((roe - avg(roe) OVER (PARTITION BY date)) / nullIf(stddevSamp(roe) OVER (PARTITION BY date), 0), 0))
+		var rows []map[string]any
+		if useAlphaSignals {
+			rows, err = b.queryAlphaSignalRows(ctx, factorLabel, factorMode, exchange, currency, "date", fp, top, weighting, fromDate, toDate)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			scoreExpr := "raw_factor"
+			if req.Normalize {
+				if factorMode == "multi_factor" {
+					roeWStr := strconv.FormatFloat(modelROEW, 'f', -1, 64)
+					emWStr := strconv.FormatFloat(modelEMW, 'f', -1, 64)
+					peWStr := strconv.FormatFloat(modelPEW, 'f', -1, 64)
+					scoreExpr = fmt.Sprintf(`(%s * ifNull((roe - avg(roe) OVER (PARTITION BY date)) / nullIf(stddevSamp(roe) OVER (PARTITION BY date), 0), 0))
  + (%s * ifNull((earnings_momentum - avg(earnings_momentum) OVER (PARTITION BY date)) / nullIf(stddevSamp(earnings_momentum) OVER (PARTITION BY date), 0), 0))
  + (%s * ifNull((pe - avg(pe) OVER (PARTITION BY date)) / nullIf(stddevSamp(pe) OVER (PARTITION BY date), 0), 0))`, roeWStr, emWStr, peWStr)
-			} else {
-				scoreExpr = "(raw_factor - avg(raw_factor) OVER (PARTITION BY date)) / nullIf(stddevSamp(raw_factor) OVER (PARTITION BY date), 0)"
+				} else {
+					scoreExpr = "(raw_factor - avg(raw_factor) OVER (PARTITION BY date)) / nullIf(stddevSamp(raw_factor) OVER (PARTITION BY date), 0)"
+				}
 			}
-		}
-		query := fmt.Sprintf(`WITH base AS (
+			query := fmt.Sprintf(`WITH base AS (
 	SELECT
 		date,
 		symbol,
@@ -386,9 +472,10 @@ SELECT
 FROM ranked
 WHERE factor_rank <= {top:UInt32}
 FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, neutralCfg.RankPartition, weightExpr)
-		rows, qErr := b.clickhouseQueryJSONEachRow(ctx, query, params, 1)
-		if qErr != nil {
-			return nil, qErr
+			rows, err = b.clickhouseQueryJSONEachRow(ctx, query, params, 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 		mean := 0.0
 		if len(rows) > 0 {
@@ -403,6 +490,12 @@ FORMAT JSONEachRow`, factorExpr, fp, b.cfg.ClickHouseDatabase, scoreExpr, neutra
 	}
 	return map[string]any{
 		"source":      "clickhouse",
+		"sourceMode":  func() string {
+			if useAlphaSignals {
+				return "alpha_signals"
+			}
+			return "factor_snapshot"
+		}(),
 		"factor":      factorLabel,
 		"mode":        factorMode,
 		"top":         top,
@@ -493,6 +586,88 @@ FORMAT JSONEachRow`, weightExpr, b.cfg.ClickHouseDatabase)
 	return b.clickhouseQueryJSONEachRow(ctx, query, params, 512)
 }
 
+func (b *BacktestEngine) queryAlphaSignalRows(
+	ctx context.Context,
+	strategy, horizon, exchange, currency, rebalanceExpr string,
+	forwardPeriods int,
+	top int,
+	weighting string,
+	fromDate, toDate string,
+) ([]map[string]any, error) {
+	weightExpr, err := alphaSignalWeightExpr(weighting, "next_return")
+	if err != nil {
+		return nil, err
+	}
+	query := fmt.Sprintf(`WITH ranked_signals AS (
+	SELECT
+		trade_date AS date,
+		symbol,
+		signal,
+		score,
+		confidence,
+		signal_ts,
+		row_number() OVER (
+			PARTITION BY trade_date, upper(signal)
+			ORDER BY confidence DESC, abs(score) DESC, symbol ASC
+		) AS side_rank
+	FROM %s.alpha_signals
+	PREWHERE strategy = {strategy:String}
+	AND horizon = {horizon:String}
+	AND trade_date >= {from_date:Date}
+	WHERE trade_date <= {to_date:Date}
+	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+), dedup AS (
+	SELECT
+		date,
+		symbol,
+		argMax(signal, signal_ts) AS signal,
+		argMax(confidence, signal_ts) AS confidence,
+		argMax(score, signal_ts) AS score
+	FROM ranked_signals
+	WHERE side_rank <= {top:UInt32}
+	GROUP BY date, symbol
+), px AS (
+	SELECT
+		d AS date,
+		symbol,
+		(leadInFrame(close_price, %d) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) / nullIf(close_price, 0)) - 1 AS next_return
+	FROM %s.daily_prices
+	PREWHERE d >= {from_date:Date}
+	WHERE d <= {to_date:Date}
+	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+), joined AS (
+	SELECT
+		%s AS rebal_date,
+		if(upper(d.signal) = 'LONG', 1.0, -1.0) AS signal_dir,
+		greatest(0.0, toFloat64(d.confidence)) AS confidence,
+		abs(toFloat64(d.score)) AS abs_score,
+		px.next_return AS next_return
+	FROM dedup AS d
+	ANY INNER JOIN px
+	ON px.date = d.date AND px.symbol = d.symbol
+	WHERE px.next_return IS NOT NULL
+)
+SELECT
+	toString(rebal_date) AS date,
+	%s AS portfolio_return
+FROM joined
+GROUP BY rebal_date
+ORDER BY rebal_date ASC
+FORMAT JSONEachRow`, b.cfg.ClickHouseDatabase, forwardPeriods, b.cfg.ClickHouseDatabase, rebalanceExpr, weightExpr)
+	params := map[string]string{
+		"strategy": strategy,
+		"horizon":  horizon,
+		"from_date": fromDate,
+		"to_date":   toDate,
+		"exchange":  strings.ToUpper(strings.TrimSpace(exchange)),
+		"currency":  strings.ToUpper(strings.TrimSpace(currency)),
+		"top":       strconv.Itoa(top),
+	}
+	return b.clickhouseQueryJSONEachRow(ctx, query, params, 512)
+}
+
 func (b *BacktestEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(b.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
@@ -567,6 +742,61 @@ func resolveRebalance(raw string) (expr, resolved string, periodsPerYear float64
 
 func resolveWeighting(raw string) (expr, resolved string, err error) {
 	return resolveWeightingWithReturnColumn(raw, "next_return")
+}
+
+func resolveAlphaSignalConfig(rawStrategy, rawHorizon string) (strategy, horizon string, err error) {
+	strategy = strings.ToLower(strings.TrimSpace(rawStrategy))
+	if strategy == "" {
+		strategy = "momentum"
+	}
+	switch strategy {
+	case "momentum", "quality", "value":
+	default:
+		return "", "", fmt.Errorf("invalid strategy for alpha source: %s", rawStrategy)
+	}
+	horizon = strings.ToLower(strings.TrimSpace(rawHorizon))
+	if horizon == "" {
+		horizon = "daily"
+	}
+	switch horizon {
+	case "intraday", "daily", "sector":
+	default:
+		return "", "", fmt.Errorf("invalid horizon for alpha source: %s", rawHorizon)
+	}
+	return strategy, horizon, nil
+}
+
+func resolveAlphaSignalWeighting(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "equal", "equal_weight", "1/n":
+		return "equal", nil
+	case "factor", "factor_weight", "confidence":
+		return "confidence", nil
+	case "score", "abs_score":
+		return "score", nil
+	case "market_cap", "marketcap", "mcap":
+		return "", errors.New("market_cap weighting is not supported for alpha source")
+	default:
+		return "", fmt.Errorf("unsupported weighting for alpha source: %s", raw)
+	}
+}
+
+func alphaSignalWeightExpr(weighting, returnCol string) (string, error) {
+	rc := strings.TrimSpace(returnCol)
+	if rc == "" {
+		rc = "next_return"
+	}
+	switch strings.ToLower(strings.TrimSpace(weighting)) {
+	case "", "equal":
+		return fmt.Sprintf("avg(signal_dir * %s)", rc), nil
+	case "confidence":
+		return fmt.Sprintf("sum(signal_dir * %s * confidence) / nullIf(sum(confidence), 0)", rc), nil
+	case "score":
+		return fmt.Sprintf("sum(signal_dir * %s * abs_score) / nullIf(sum(abs_score), 0)", rc), nil
+	default:
+		return "", fmt.Errorf("unsupported alpha source weighting: %s", weighting)
+	}
 }
 
 func resolveWeightingWithReturnColumn(raw string, returnCol string) (expr, resolved string, err error) {
