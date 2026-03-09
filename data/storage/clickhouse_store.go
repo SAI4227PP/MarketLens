@@ -483,6 +483,24 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(date)
 ORDER BY (exchange, sector, date, sector_roe_rank, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.alpha_signals (
+signal_ts DateTime CODEC(Delta(4), ZSTD(3)),
+trade_date Date CODEC(Delta(2), ZSTD(3)),
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+strategy LowCardinality(String),
+factor LowCardinality(String),
+signal LowCardinality(String),
+confidence Float64 CODEC(ZSTD(3)),
+score Float64 CODEC(ZSTD(3)),
+horizon LowCardinality(String),
+metadata_json JSON,
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(trade_date)
+ORDER BY (strategy, trade_date, exchange, signal, confidence, symbol)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
 symbol String CODEC(ZSTD(3)),
 name String CODEC(ZSTD(3)),
@@ -1017,6 +1035,12 @@ ORDER BY (exchange, date, roe_rank, symbol)
 ADD INDEX IF NOT EXISTS idx_sector_roe_rank sector_roe_rank TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_sector
 ADD INDEX IF NOT EXISTS idx_sector_pe_rank sector_pe_rank TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
+ADD INDEX IF NOT EXISTS idx_trade_date trade_date TYPE minmax GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
+ADD INDEX IF NOT EXISTS idx_strategy strategy TYPE set(32) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
+ADD INDEX IF NOT EXISTS idx_signal signal TYPE set(8) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
 ADD PROJECTION IF NOT EXISTS backtest_projection
 (

@@ -86,6 +86,8 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Quant screener endpoints.
 	mux.HandleFunc("/v1/screener", ScreenerHandler)
 	mux.HandleFunc("/v1/screener/cross-asset", CrossAssetScreenerHandler)
+	// Alpha signal generation endpoint.
+	mux.HandleFunc("/v1/alpha/signals", AlphaSignalsHandler)
 
 	// Asset symbol search endpoint.
 	mux.HandleFunc("/v1/search", SearchHandler)
