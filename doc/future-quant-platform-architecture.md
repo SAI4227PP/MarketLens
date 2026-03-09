@@ -448,7 +448,7 @@ Risk tasks:
 | Factor layer | `Implemented` |
 | Portfolio engine | `Implemented` |
 | Risk engine | `Implemented` |
-| Alpha signal engine | `Missing` |
+| Alpha signal engine | `Implemented` |
 
 ### 11.10 Example alpha strategy
 Momentum-style candidate selection:
@@ -464,7 +464,7 @@ Then:
 - risk engine validates portfolio risk before execution
 
 ### 11.11 Practical conclusion
-MarketLens already contains most of the institutional stack. The critical upgrade is a dedicated alpha signal layer to complete the research-to-portfolio lifecycle:
+MarketLens now contains the dedicated alpha signal layer and the core institutional research-to-portfolio lifecycle:
 - raw data
 - normalized data
 - features

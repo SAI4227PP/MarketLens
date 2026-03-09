@@ -275,7 +275,15 @@ This section tracks production-relevant components currently implemented in this
   - `PREWHERE` symbol filtering for reduced I/O
 
 ### 17.4 Implementation Docs
-- Screener: `doc/screener-engine-professional-guide.md`
-- FRED: `doc/fred-engine-professional-guide.md`
-- Search: `doc/search-engine-professional-guide.md`
-- Time series: `doc/timeseries-engine-professional-guide.md`
+- Engine alignment: `doc/Engines/engine-stack-alignment.md`
+- Alpha: `doc/Engines/alpha-engine-professional-guide.md`
+- Backtest: `doc/Engines/backtest-engine-professional-guide.md`
+- Correlation: `doc/Engines/correlation-engine-professional-guide.md`
+- FRED: `doc/Engines/fred-engine-professional-guide.md`
+- Nasdaq: `doc/Engines/nasdaq-engine-professional-guide.md`
+- Portfolio: `doc/Engines/portfolio-optimizer-engine-professional-guide.md`
+- Risk: `doc/Engines/risk-engine-professional-guide.md`
+- Screener: `doc/Engines/screener-engine-professional-guide.md`
+- Search: `doc/Engines/search-engine-professional-guide.md`
+- SEC: `doc/Engines/sec-engine-professional-guide.md`
+- Time series: `doc/Engines/timeseries-engine-professional-guide.md`

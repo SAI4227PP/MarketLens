@@ -6,7 +6,13 @@
 ## Query Params
 - `metric` (required if `metrics` is not set)
 - `metrics` (required if `metric` is not set; comma-separated list)
-- `symbol` or `symbols` (required; comma-separated for multi-symbol)
+- `symbol` or `symbols` (required unless `source=alpha`; comma-separated for multi-symbol)
+- `source` (optional): `manual` (default) or `alpha`
+- `strategy` (optional when `source=alpha`): `momentum`, `quality`, `value` (default `momentum`)
+- `horizon` (optional when `source=alpha`): `intraday`, `daily`, `sector` (default `daily`)
+- `exchange` (optional when `source=alpha`): exchange filter
+- `currency` (optional when `source=alpha`): currency filter
+- `alpha_n` (optional when `source=alpha`, default `20`, max `500`)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `5y`)
 - `interval` (optional): `1m`, `5m`, `1h`, `1d`, `1w`, `1mo` (default `1d`)
 - `forward_fill` (optional): `true|false` (default `false`), supported for `1d|1w|1mo`
@@ -134,6 +140,16 @@ Sample response:
 }
 ```
 
+### 5. Alpha Universe Series
+Request:
+```http
+GET /v1/timeseries?source=alpha&strategy=quality&horizon=daily&alpha_n=20&metric=price&period=6m&interval=1d
+```
+
+Notes:
+- when `source=alpha` and symbols are not provided, engine resolves symbols from latest `alpha_signals` LONG rows
+- resolved symbols are then fetched through normal timeseries read path
+
 Note:
 - Use `forward_fill=true` (query param uses underscore).
 
@@ -249,6 +265,7 @@ Response:
 - `1d`/`1w`/`1mo` -> `daily_prices`
 - `1m`/`5m`/`1h` -> `factor_agg_1m`/`factor_agg_5m`/`factor_agg_1h`
 - non-price metrics source: `factor_timeseries`
+- Optional alpha mode (`source=alpha`) resolves symbol universe from `alpha_signals` before metric fetch.
 - values are aggregated as latest point per `symbol + as_of_date` using `argMax(metric, ts)`
 - Query is parameterized and metric is allowlisted
 - `metrics` mode runs each metric through the same allowlisted path and returns series grouped by metric

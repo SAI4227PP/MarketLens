@@ -51,6 +51,96 @@ func NewPortfolioEngineWithConfig(cfg PortfolioEngineConfig) *PortfolioEngine {
 	}
 }
 
+func (p *PortfolioEngine) ResolveSymbolsFromAlpha(ctx context.Context, strategy, horizon, exchange, currency string, limit int) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(strategy))
+	if s == "" {
+		s = "momentum"
+	}
+	switch s {
+	case "momentum", "quality", "value":
+	default:
+		return "", fmt.Errorf("invalid strategy: %s", strategy)
+	}
+	h := strings.ToLower(strings.TrimSpace(horizon))
+	if h == "" {
+		h = "daily"
+	}
+	switch h {
+	case "intraday", "daily", "sector":
+	default:
+		return "", fmt.Errorf("invalid horizon: %s", horizon)
+	}
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	ccy := strings.ToUpper(strings.TrimSpace(currency))
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	query := fmt.Sprintf(`WITH (SELECT max(trade_date) FROM %s.alpha_signals
+	WHERE strategy = {strategy:String}
+	AND horizon = {horizon:String}
+	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+) AS latest_date
+SELECT
+exchange,
+symbol
+FROM (
+	SELECT
+		exchange,
+		symbol,
+		argMax(signal, signal_ts) AS signal,
+		argMax(confidence, signal_ts) AS confidence,
+		argMax(score, signal_ts) AS score
+	FROM %s.alpha_signals
+	WHERE trade_date = latest_date
+	AND strategy = {strategy:String}
+	AND horizon = {horizon:String}
+	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+	GROUP BY exchange, symbol
+)
+WHERE upper(signal) = 'LONG'
+ORDER BY confidence DESC, abs(score) DESC, symbol ASC
+LIMIT {limit:UInt32}
+FORMAT JSONEachRow`, p.cfg.ClickHouseDatabase, p.cfg.ClickHouseDatabase)
+	params := map[string]string{
+		"strategy": s,
+		"horizon":  h,
+		"exchange": ex,
+		"currency": ccy,
+		"limit":    strconv.Itoa(limit),
+	}
+	rows, err := p.queryClient.QueryJSONEachRow(ctx, query, params, limit)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", errors.New("no alpha LONG symbols found for the selected strategy/horizon")
+	}
+	out := make([]string, 0, len(rows))
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		rex := strings.ToUpper(strings.TrimSpace(asString(row["exchange"])))
+		rsym := strings.ToUpper(strings.TrimSpace(asString(row["symbol"])))
+		if rex == "" || rsym == "" || !isSafePortfolioSymbol(rex) || !isSafePortfolioSymbol(rsym) {
+			continue
+		}
+		label := rex + ":" + rsym
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	if len(out) == 0 {
+		return "", errors.New("no valid alpha symbols found after filtering")
+	}
+	return strings.Join(out, ","), nil
+}
+
 func (p *PortfolioEngine) Optimize(ctx context.Context, rawSymbols, period string, riskFreeRate float64, frontierPoints int, shrinkageAlpha float64, maxWeight float64, turnoverLambda float64, prevWeightsRaw string) (map[string]any, error) {
 	assets := normalizePortfolioAssets(rawSymbols)
 	if len(assets) < 2 {

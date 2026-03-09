@@ -59,10 +59,16 @@ func BacktestHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	factor := strings.TrimSpace(r.URL.Query().Get("factor"))
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
+	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	roeW, roeWSet := parseOptionalFloat(r.URL.Query().Get("roe_w"))
 	emW, emWSet := parseOptionalFloat(r.URL.Query().Get("em_w"))
 	peW, peWSet := parseOptionalFloat(r.URL.Query().Get("pe_w"))
-	if factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
+	useAlpha := strings.EqualFold(source, "alpha")
+	if !useAlpha && factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
 		writeError(w, http.StatusBadRequest, "factor or model or custom weights are required")
 		return
 	}
@@ -82,8 +88,13 @@ func BacktestHandler(w http.ResponseWriter, r *http.Request) {
 	endDate := strings.TrimSpace(r.URL.Query().Get("end_date"))
 
 	req := backtestengine.BacktestRequest{
+		Source:    source,
 		Factor:    factor,
 		Model:     model,
+		Strategy:  strategy,
+		Horizon:   horizon,
+		Exchange:  exchange,
+		Currency:  currency,
 		ROEWeight: roeW,
 		EMWeight:  emW,
 		PEWeight:  peW,
@@ -108,10 +119,16 @@ func BacktestDecayHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	factor := strings.TrimSpace(r.URL.Query().Get("factor"))
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
+	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	roeW, roeWSet := parseOptionalFloat(r.URL.Query().Get("roe_w"))
 	emW, emWSet := parseOptionalFloat(r.URL.Query().Get("em_w"))
 	peW, peWSet := parseOptionalFloat(r.URL.Query().Get("pe_w"))
-	if factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
+	useAlpha := strings.EqualFold(source, "alpha")
+	if !useAlpha && factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
 		writeError(w, http.StatusBadRequest, "factor or model or custom weights are required")
 		return
 	}
@@ -129,8 +146,13 @@ func BacktestDecayHandler(w http.ResponseWriter, r *http.Request) {
 	endDate := strings.TrimSpace(r.URL.Query().Get("end_date"))
 
 	req := backtestengine.BacktestRequest{
+		Source:    source,
 		Factor:    factor,
 		Model:     model,
+		Strategy:  strategy,
+		Horizon:   horizon,
+		Exchange:  exchange,
+		Currency:  currency,
 		ROEWeight: roeW,
 		EMWeight:  emW,
 		PEWeight:  peW,
