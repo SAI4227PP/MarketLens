@@ -33,6 +33,7 @@ Engine-specific implementation references:
 - [Backtest Engine Guide](c:\MarketLens\doc\Engines\backtest-engine-professional-guide.md)
 - [Correlation Engine Guide](c:\MarketLens\doc\Engines\correlation-engine-professional-guide.md)
 - [FRED Engine Guide](c:\MarketLens\doc\Engines\fred-engine-professional-guide.md)
+- [Factor Library Engine Guide](c:\MarketLens\doc\Engines\factor-library-engine-professional-guide.md)
 - [Nasdaq Engine Guide](c:\MarketLens\doc\Engines\nasdaq-engine-professional-guide.md)
 - [Portfolio Engine Guide](c:\MarketLens\doc\Engines\portfolio-optimizer-engine-professional-guide.md)
 - [Risk Engine Guide](c:\MarketLens\doc\Engines\risk-engine-professional-guide.md)
@@ -107,6 +108,8 @@ Rust runtime env knobs:
 - Search and analytics:
   - `/v1/search`
   - `/v1/alpha/signals`
+  - `/v1/factors/definitions`
+  - `/v1/factors/compute`
   - `/v1/timeseries` (supports `metric=`, multi-metric `metrics=roe,pe,market_cap`, and `forward_fill=true`)
   - `/v1/correlation`
   - `/v1/correlation/rolling` (supports `window=60`, return-based rolling correlation)

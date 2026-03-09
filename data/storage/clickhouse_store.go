@@ -501,6 +501,35 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(trade_date)
 ORDER BY (strategy, trade_date, exchange, signal, confidence, symbol)
 SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_definitions (
+factor_name String CODEC(ZSTD(3)),
+formula String CODEC(ZSTD(3)),
+frequency LowCardinality(String),
+category LowCardinality(String),
+source_table LowCardinality(String),
+enabled UInt8,
+normalize UInt8,
+neutralize LowCardinality(String),
+lookback_window UInt16,
+created_at DateTime CODEC(Delta(4), ZSTD(3)),
+updated_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY (factor_name)
+SETTINGS index_granularity = 8192`, c.database),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.factor_library_values (
+exchange LowCardinality(String) CODEC(ZSTD(3)),
+currency LowCardinality(String) CODEC(ZSTD(3)),
+symbol String CODEC(ZSTD(3)),
+date Date CODEC(Delta(2), ZSTD(3)),
+factor_name LowCardinality(String),
+factor_value Float64 CODEC(ZSTD(3)),
+normalized_value Nullable(Float64) CODEC(ZSTD(3)),
+neutralized_value Nullable(Float64) CODEC(ZSTD(3)),
+ingested_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(date)
+ORDER BY (factor_name, date, exchange, symbol)
+SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.symbol_master (
 symbol String CODEC(ZSTD(3)),
 name String CODEC(ZSTD(3)),
@@ -1041,6 +1070,14 @@ ADD INDEX IF NOT EXISTS idx_trade_date trade_date TYPE minmax GRANULARITY 4`, c.
 ADD INDEX IF NOT EXISTS idx_strategy strategy TYPE set(32) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.alpha_signals
 ADD INDEX IF NOT EXISTS idx_signal signal TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
+ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
+ADD INDEX IF NOT EXISTS idx_enabled enabled TYPE set(8) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_library_values
+ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
+		fmt.Sprintf(`ALTER TABLE %s.factor_library_values
+ADD INDEX IF NOT EXISTS idx_date date TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_rank_snapshot
 ADD PROJECTION IF NOT EXISTS backtest_projection
 (
