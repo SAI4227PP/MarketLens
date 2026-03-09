@@ -43,7 +43,7 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 		endpoint = "http://localhost:8123"
 	}
 	if database == "" {
-		database = "marketlens"
+		database = "market_data"
 	}
 	if restTable == "" {
 		restTable = "rest_data"

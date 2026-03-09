@@ -132,9 +132,9 @@ func NewFinnhubConnector(seed int64, universeCfg UniverseConfig) *FinnhubConnect
 		PersistWorkers: 4,
 		RedisAddr:      "localhost:6379",
 		RedisTTL:       6 * time.Hour,
-		PostgresDSN:    "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable",
+		PostgresDSN:    "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable",
 		ClickHouseEndpoint:  "http://localhost:8123",
-		ClickHouseDatabase:  "finnhub_market",
+		ClickHouseDatabase:  "market_data",
 		ClickHouseRestTable: "rest_data",
 	})
 }
@@ -163,13 +163,13 @@ func NewFinnhubConnectorWithConfig(cfg FinnhubConfig) *FinnhubConnector {
 		cfg.RedisTTL = 6 * time.Hour
 	}
 	if cfg.PostgresDSN == "" {
-		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
+		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
 	}
 	if cfg.ClickHouseEndpoint == "" {
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if cfg.ClickHouseDatabase == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.ClickHouseRestTable == "" {
 		cfg.ClickHouseRestTable = "rest_data"
@@ -374,10 +374,7 @@ func (f *FinnhubConnector) handleMessage(msg []byte) {
 		default:
 		}
 
-		f.asyncPersist("trade", "/ws/trade", strings.ToUpper(strings.TrimSpace(tr.Symbol)), map[string]any{
-			"type": "trade",
-			"data": []finnhubTrade{tr},
-		})
+		f.asyncPersist("trade", "/ws/trade", strings.ToUpper(strings.TrimSpace(tr.Symbol)), StrictMarketPayload(me, tr))
 	}
 }
 
@@ -450,11 +447,35 @@ func (f *FinnhubConnector) FetchQuote(ctx context.Context, symbol string) (Finnh
 	if err == nil {
 		out.Exchange = finnhubExchange
 		out.Currency = finnhubCurrency
-		if perr := f.persist(ctx, "quote", "/quote", normalized, out); perr != nil {
+		quoteEvt := f.toQuoteMarketEvent(normalized, out)
+		if perr := f.persist(ctx, "quote", "/quote", normalized, StrictMarketPayload(quoteEvt, out)); perr != nil {
 			return FinnhubQuote{}, perr
 		}
 	}
 	return out, err
+}
+
+func (f *FinnhubConnector) toQuoteMarketEvent(symbol string, q FinnhubQuote) MarketEvent {
+	nowMs := time.Now().UTC().UnixMilli()
+	price := q.CurrentPrice
+	if price <= 0 {
+		price = q.PreviousClose
+	}
+	return MarketEvent{
+		Symbol:     strings.ToUpper(strings.TrimSpace(symbol)),
+		Source:     f.Name(),
+		Exchange:   finnhubExchange,
+		Currency:   finnhubCurrency,
+		EventType:  "q",
+		EventTime:  nowMs,
+		IngestTime: nowMs,
+		Sequence:   atomic.AddInt64(&f.seq, 1),
+		Price:      price,
+		Size:       0,
+		Bid:        0,
+		Ask:        0,
+		Quality:    "snapshot",
+	}
 }
 
 func (f *FinnhubConnector) FetchFinancialsReported(ctx context.Context, symbol, from, to string) (FinnhubFinancialsReported, error) {

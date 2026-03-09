@@ -10,6 +10,7 @@ This guide documents the ClickHouse layer used by MarketLens for:
 Primary implementation files:
 - `data/storage/clickhouse_store.go`
 - `data/storage/clickhouse_query_client.go`
+- `data/storage/clickhouse_client.rs`
 - `data/streaming/clickhouse_stream.go`
 
 ---
@@ -42,6 +43,16 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 ---
 
 ## 3. Key Functions
+
+### 3.0 Runtime Defaults
+- Go store (`NewClickHouseRecordStore`):
+  - endpoint default: `http://localhost:8123`
+  - database default: `market_data`
+  - REST table default: `rest_data`
+- Rust client (`ClickhouseClient::new`, `with_target`):
+  - endpoint default: `http://localhost:8123`
+  - database default/fallback: `market_data`
+  - tick table default: `ticks`
 
 ### 3.1 Storage and Schema
 - `NewClickHouseRecordStore(...)`

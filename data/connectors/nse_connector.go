@@ -66,9 +66,9 @@ func NewNSEConnector(seed int64, universeCfg UniverseConfig) *NSEConnector {
 		MaxSymbols:          50,
 		RedisAddr:           "localhost:6379",
 		RedisTTL:            6 * time.Hour,
-		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/nse_market?sslmode=disable",
+		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable",
 		ClickHouseEndpoint:  "http://localhost:8123",
-		ClickHouseDatabase:  "nse_market",
+		ClickHouseDatabase:  "market_data",
 		ClickHouseRestTable: "rest_data",
 		PollInterval:        5 * time.Second,
 	})
@@ -95,13 +95,13 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 		cfg.RedisTTL = 6 * time.Hour
 	}
 	if cfg.PostgresDSN == "" {
-		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/nse_market?sslmode=disable"
+		cfg.PostgresDSN = "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
 	}
 	if cfg.ClickHouseEndpoint == "" {
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if cfg.ClickHouseDatabase == "" {
-		cfg.ClickHouseDatabase = "nse_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.ClickHouseRestTable == "" {
 		cfg.ClickHouseRestTable = "rest_data"
@@ -205,6 +205,9 @@ func (n *NSEConnector) pollLoop() {
 				case n.events <- event:
 				default:
 				}
+				if perr := n.persistWithCategory(context.Background(), "quote", "/ws/quote", event.Symbol, StrictMarketPayload(event, nil)); perr != nil {
+					n.emitErr(perr)
+				}
 			}
 			if err := n.persistWithCategory(context.Background(), "quote", "/equity-stockIndices", indexName, payload); err != nil {
 				n.emitErr(err)
@@ -238,9 +241,12 @@ func (n *NSEConnector) pollLoop() {
 					case n.events <- event:
 					default:
 					}
+					if perr := n.persistWithCategory(context.Background(), "quote", "/ws/quote", event.Symbol, StrictMarketPayload(event, quote)); perr != nil {
+						n.emitErr(perr)
+					}
 				}
 
-				if err := n.persist(context.Background(), "/quote-equity", symbol, quote); err != nil {
+				if err := n.persist(context.Background(), "/quote-equity", symbol, StrictMarketPayload(event, quote)); err != nil {
 					n.emitErr(err)
 				}
 				time.Sleep(nseSymbolCallDelay)
@@ -277,7 +283,29 @@ func (n *NSEConnector) FetchQuote(ctx context.Context, symbol string) (NSEQuote,
 	normalized := strings.ToUpper(strings.TrimSpace(symbol))
 	err := n.getJSON(ctx, "/quote-equity", map[string]string{"symbol": normalized}, &out)
 	if err == nil {
-		if perr := n.persistWithCategory(ctx, "quote", "/quote-equity", normalized, out); perr != nil {
+		price, ok := lastPriceFromNSEQuote(out)
+		var evt MarketEvent
+		if ok {
+			evt, _ = n.toMarketEvent(normalized, price)
+		} else {
+			nowMs := time.Now().UTC().UnixMilli()
+			evt = MarketEvent{
+				Symbol:     normalized,
+				Source:     n.Name(),
+				Exchange:   nseExchange,
+				Currency:   nseCurrency,
+				EventType:  "q",
+				EventTime:  nowMs,
+				IngestTime: nowMs,
+				Sequence:   atomic.AddInt64(&n.seq, 1),
+				Price:      0,
+				Size:       0,
+				Bid:        0,
+				Ask:        0,
+				Quality:    "snapshot",
+			}
+		}
+		if perr := n.persistWithCategory(ctx, "quote", "/quote-equity", normalized, StrictMarketPayload(evt, out)); perr != nil {
 			return nil, perr
 		}
 	}
@@ -292,7 +320,23 @@ func (n *NSEConnector) FetchQuoteTradeInfo(ctx context.Context, symbol string) (
 		"section": "trade_info",
 	}, &out)
 	if err == nil {
-		if perr := n.persistWithCategory(ctx, "quote", "/quote-equity?section=trade_info", normalized, out); perr != nil {
+		// Trade-info endpoint does not include full tick fields; keep strict schema with missing numeric values as zero.
+		evt := MarketEvent{
+			Symbol:     normalized,
+			Source:     n.Name(),
+			Exchange:   nseExchange,
+			Currency:   nseCurrency,
+			EventType:  "q",
+			EventTime:  time.Now().UTC().UnixMilli(),
+			IngestTime: time.Now().UTC().UnixMilli(),
+			Sequence:   atomic.AddInt64(&n.seq, 1),
+			Price:      0,
+			Size:       0,
+			Bid:        0,
+			Ask:        0,
+			Quality:    "snapshot",
+		}
+		if perr := n.persistWithCategory(ctx, "quote", "/quote-equity?section=trade_info", normalized, StrictMarketPayload(evt, out)); perr != nil {
 			return nil, perr
 		}
 	}

@@ -44,12 +44,14 @@ WebSocket:
 REST:
 - endpoint base: `https://finnhub.io/api/v1`
 - successful REST payloads are persisted through `RecordStore`
-- `/quote` is intentionally **not** persisted (websocket-first pricing policy)
+- `/quote` is persisted using strict canonical payload shape (`eventType = q`)
 
 ## 3. Canonical Event Contract
 Shared provider-neutral fields:
 - `symbol`
 - `source`
+- `exchange`
+- `currency`
 - `event_type`
 - `event_time`
 - `ingest_time`
@@ -63,10 +65,72 @@ Shared provider-neutral fields:
 Contract source:
 - [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
 
+Strict persisted payload:
+- built via `StrictMarketPayload(evt, raw)`
+- schema version: `market_event_v1`
+- required normalized keys: `symbol, source, exchange, currency, eventType, eventTime, ingestTime, sequence, price, size, bid, ask, quality, raw`
+
 Finnhub mapping notes:
 - `source = "finnhub"`
 - `event_type = "t"` for websocket trades
 - `bid/ask = 0` for trade-only websocket payloads
+
+### 3.1 Sample responses
+Strict trade payload (websocket, persisted):
+```json
+{
+  "schemaVersion": "market_event_v1",
+  "symbol": "AAPL",
+  "source": "finnhub",
+  "exchange": "NASDAQ",
+  "currency": "USD",
+  "eventType": "t",
+  "eventTime": 1773110400123,
+  "ingestTime": 1773110400180,
+  "sequence": 9934102,
+  "price": 221.37,
+  "size": 100,
+  "bid": 0,
+  "ask": 0,
+  "quality": "live",
+  "raw": {
+    "s": "AAPL",
+    "p": 221.37,
+    "v": 100,
+    "t": 1773110400123,
+    "x": "NASDAQ"
+  }
+}
+```
+
+Strict quote payload (REST `/quote`, persisted):
+```json
+{
+  "schemaVersion": "market_event_v1",
+  "symbol": "MSFT",
+  "source": "finnhub",
+  "exchange": "NASDAQ",
+  "currency": "USD",
+  "eventType": "q",
+  "eventTime": 1773110410000,
+  "ingestTime": 1773110410000,
+  "sequence": 9934201,
+  "price": 417.82,
+  "size": 0,
+  "bid": 0,
+  "ask": 0,
+  "quality": "snapshot",
+  "raw": {
+    "c": 417.82,
+    "h": 420.01,
+    "l": 413.12,
+    "o": 415.44,
+    "pc": 416.19,
+    "exchange": "NASDAQ",
+    "currency": "USD"
+  }
+}
+```
 
 ## 4. Supported REST Surface (Persisted)
 ### 4.1 Fundamentals and Valuation
@@ -149,6 +213,7 @@ Canonical topics:
 
 Current stream mapping:
 - `event_type=t` -> `market.finnhub.trades`
+- `event_type=q` (REST quote snapshots) -> `market.finnhub.quotes`
 
 ## 7. Reliability Characteristics
 - reconnect loop on stream read failure
@@ -160,7 +225,7 @@ Current stream mapping:
 Current storage policy:
 - strict persistence for supported REST endpoints
 - persistence failures are returned to caller
-- quote endpoint fetch does not persist by design
+- quote endpoint fetch persists by design using strict canonical payload
 
 ## 8. Failure Modes and Mitigations
 - missing token -> startup/runtime error

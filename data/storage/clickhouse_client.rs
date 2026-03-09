@@ -59,7 +59,7 @@ impl ClickhouseClient {
             .unwrap_or_else(|_| Client::new());
         Self {
             endpoint: "http://localhost:8123".trim_end_matches('/').to_string(),
-            database: "marketlens".to_string(),
+            database: "market_data".to_string(),
             table: "ticks".to_string(),
             client,
         }
@@ -73,7 +73,7 @@ impl ClickhouseClient {
             .unwrap_or_else(|_| Client::new());
         Self {
             endpoint: normalize_endpoint(endpoint),
-            database: normalize_identifier_or_default(database, "marketlens"),
+            database: normalize_identifier_or_default(database, "market_data"),
             table: normalize_identifier_or_default(table, "ticks"),
             client,
         }
