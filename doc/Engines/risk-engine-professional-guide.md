@@ -187,7 +187,7 @@ Response:
 - `daily_returns`: covariance, volatility, beta, VaR, expected shortfall
 - `factor_snapshot`: factor exposure and sector exposure (latest available snapshot)
 - `asset_factors_daily`: optional extension source for daily factor regime overlays
-- `symbol_master`: optional extension source for country/industry/metadata exposures
+- `instruments` + `fundamentals`: optional extension source for country/industry/metadata exposures
 
 ## Storage Guidance
 - Persist risk results only if you need historical portfolio snapshots or scheduled reporting.

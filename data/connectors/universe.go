@@ -30,6 +30,8 @@ func ResolveUniverse(cfg UniverseConfig, providerUniverse []string) []string {
 		key := strings.ToUpper(strings.TrimSpace(s))
 		if key != "" {
 			excluded[key] = struct{}{}
+			excluded[strings.ReplaceAll(key, ".", "-")] = struct{}{}
+			excluded[strings.ReplaceAll(key, "-", ".")] = struct{}{}
 		}
 	}
 
@@ -74,6 +76,104 @@ func ResolveUniverse(cfg UniverseConfig, providerUniverse []string) []string {
 	return out
 }
 
+func ResolveUniverseFromMaster(cfg UniverseConfig, masterUniverse []string) []string {
+	masterUniverse = dedupeSymbols(masterUniverse)
+	if cfg.MaxSymbols > 0 && len(masterUniverse) > cfg.MaxSymbols {
+		masterUniverse = masterUniverse[:cfg.MaxSymbols]
+	}
+
+	masterSet := map[string]struct{}{}
+	masterByAlias := map[string]string{}
+	registerMaster := func(symbol string) {
+		key := strings.ToUpper(strings.TrimSpace(symbol))
+		if key == "" {
+			return
+		}
+		masterSet[key] = struct{}{}
+		if _, ok := masterByAlias[key]; !ok {
+			masterByAlias[key] = key
+		}
+		dash := strings.ReplaceAll(key, ".", "-")
+		dot := strings.ReplaceAll(key, "-", ".")
+		if _, ok := masterByAlias[dash]; !ok {
+			masterByAlias[dash] = key
+		}
+		if _, ok := masterByAlias[dot]; !ok {
+			masterByAlias[dot] = key
+		}
+	}
+	for _, s := range masterUniverse {
+		registerMaster(s)
+	}
+	if len(masterSet) == 0 {
+		return []string{}
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(cfg.SymbolMode))
+	requested := cfg.Symbols
+	if len(requested) == 0 && len(cfg.IncludeSymbols) > 0 {
+		requested = cfg.IncludeSymbols
+	}
+
+	base := masterUniverse
+	if mode != "all" && len(requested) > 0 {
+		base = requested
+	}
+
+	excluded := map[string]struct{}{}
+	for _, s := range cfg.UniverseFilters.ExcludeSymbols {
+		key := strings.ToUpper(strings.TrimSpace(s))
+		if key != "" {
+			excluded[key] = struct{}{}
+			excluded[strings.ReplaceAll(key, ".", "-")] = struct{}{}
+			excluded[strings.ReplaceAll(key, "-", ".")] = struct{}{}
+		}
+	}
+
+	out := make([]string, 0, len(base))
+	seen := map[string]struct{}{}
+	for _, s := range base {
+		key := strings.ToUpper(strings.TrimSpace(s))
+		if key == "" {
+			continue
+		}
+		canonical, ok := masterByAlias[key]
+		if !ok {
+			continue
+		}
+		if _, found := excluded[canonical]; found {
+			continue
+		}
+		if _, found := seen[canonical]; found {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+
+	if cfg.MaxSymbols > 0 && len(out) > cfg.MaxSymbols {
+		out = out[:cfg.MaxSymbols]
+	}
+	return out
+}
+
+func dedupeSymbols(in []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		key := strings.ToUpper(strings.TrimSpace(raw))
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
+}
+
 func defaultAlpacaUniverse() []string {
 	return []string{
 		"AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "GOOG", "TSLA", "AVGO", "NFLX",
@@ -82,15 +182,5 @@ func defaultAlpacaUniverse() []string {
 		"ORCL", "CSCO", "TMO", "MCD", "ACN", "ABT", "DHR", "LIN", "TXN", "NEE",
 		"AMAT", "QCOM", "INTU", "NOW", "PM", "HON", "RTX", "LOW", "UNP", "SPGI",
 		"SPY", "QQQ", "IWM", "DIA", "XLF", "XLK", "XLE", "XLV", "SMH", "SOXX",
-	}
-}
-
-func defaultFinnhubUniverse() []string {
-	return []string{
-		"AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "NFLX", "AMD", "INTC",
-		"JPM", "BAC", "GS", "MS", "WFC", "C", "BLK", "SCHW", "SPGI", "ICE",
-		"XOM", "CVX", "COP", "SLB", "EOG", "PXD", "OXY", "MPC", "VLO", "PSX",
-		"UNH", "LLY", "JNJ", "MRK", "PFE", "ABT", "TMO", "DHR", "ISRG", "SYK",
-		"SPY", "QQQ", "IWM", "DIA", "VTI", "XLK", "XLF", "XLE", "TLT", "HYG",
 	}
 }

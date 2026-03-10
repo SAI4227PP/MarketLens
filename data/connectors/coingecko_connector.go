@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"marketlens/data/storage"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type CoinGeckoConfig struct {
@@ -27,6 +30,7 @@ type CoinGeckoConnector struct {
 	cfg    CoinGeckoConfig
 	client *http.Client
 	store  storage.RecordStore
+	cache  *redis.Client
 	initErr error
 }
 
@@ -74,6 +78,7 @@ func NewCoinGeckoConnectorWithConfig(cfg CoinGeckoConfig) *CoinGeckoConnector {
 		cfg:    cfg,
 		client: &http.Client{Timeout: 20 * time.Second},
 		store:  composed,
+		cache:  redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}),
 		initErr: initErr,
 	}
 }
@@ -313,6 +318,15 @@ func (c *CoinGeckoConnector) FetchStatusUpdates(
 }
 
 func (c *CoinGeckoConnector) getJSON(ctx context.Context, path string, params map[string]string, out any) error {
+	cacheKey := c.cacheKey(path, params)
+	if c.cache != nil {
+		if cached, err := c.cache.Get(ctx, cacheKey).Bytes(); err == nil && len(cached) > 0 {
+			if err := json.Unmarshal(cached, out); err == nil {
+				return nil
+			}
+		}
+	}
+
 	base := strings.TrimRight(c.cfg.RESTEndpoint, "/")
 	u, err := url.Parse(base + path)
 	if err != nil {
@@ -344,7 +358,17 @@ func (c *CoinGeckoConnector) getJSON(ctx context.Context, path string, params ma
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("coingecko request failed path=%s status=%d", path, resp.StatusCode)
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return err
+	}
+	if c.cache != nil && len(body) > 0 {
+		_ = c.cache.Set(ctx, cacheKey, body, c.cfg.RedisTTL).Err()
+	}
+	return nil
 }
 
 func (c *CoinGeckoConnector) persist(ctx context.Context, category, endpoint, symbol string, payload any) error {
@@ -369,8 +393,27 @@ func (c *CoinGeckoConnector) persist(ctx context.Context, category, endpoint, sy
 }
 
 func (c *CoinGeckoConnector) Close() error {
+	if c.cache != nil {
+		_ = c.cache.Close()
+	}
 	if c.store != nil {
 		return c.store.Close()
 	}
 	return nil
+}
+
+func (c *CoinGeckoConnector) cacheKey(path string, params map[string]string) string {
+	v := url.Values{}
+	for k, val := range params {
+		clean := strings.TrimSpace(val)
+		if clean == "" {
+			continue
+		}
+		v.Set(strings.TrimSpace(k), clean)
+	}
+	encoded := v.Encode()
+	if encoded == "" {
+		return "md:req:v1:coingecko:" + path
+	}
+	return "md:req:v1:coingecko:" + path + "?" + encoded
 }

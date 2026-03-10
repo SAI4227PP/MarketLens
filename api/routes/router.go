@@ -15,12 +15,10 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/ws/alpaca/start", AlpacaStartHandler)
 	mux.HandleFunc("/v1/ws/alpaca/stop", AlpacaStopHandler)
 	mux.HandleFunc("/v1/ws/alpaca/status", AlpacaStatusHandler)
-	mux.HandleFunc("/v1/ws/finnhub/start", FinnhubStartHandler)
-	mux.HandleFunc("/v1/ws/finnhub/stop", FinnhubStopHandler)
-	mux.HandleFunc("/v1/ws/finnhub/status", FinnhubStatusHandler)
 	mux.HandleFunc("/v1/ws/nse/start", NSEStartHandler)
 	mux.HandleFunc("/v1/ws/nse/stop", NSEStopHandler)
 	mux.HandleFunc("/v1/ws/nse/status", NSEStatusHandler)
+	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWSHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)
@@ -58,9 +56,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 
 	// SEC professional fundamentals engine endpoints.
 	mux.HandleFunc("/v1/sec/financials-reported", SECFinancialsReportedHandler)
-	mux.HandleFunc("/v1/sec/metric", SECMetricHandler)
 	mux.HandleFunc("/v1/sec/company-profile", SECCompanyProfileHandler)
-	mux.HandleFunc("/v1/sec/basic-financials", SECBasicFinancialsHandler)
+	mux.HandleFunc("/v1/sec/ratios", SECRatiosHandler)
+	mux.HandleFunc("/v1/sec/earnings", SECEarningsHandler)
 	mux.HandleFunc("/v1/sec/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
 	mux.HandleFunc("/v1/sec/insider-transactions", SECInsiderTransactionsHandler)
 	mux.HandleFunc("/v1/sec/insider-sentiment", SECInsiderSentimentHandler)
@@ -83,7 +81,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/macro/hmm-regime", MacroHMMRegimeHandler)
 	mux.HandleFunc("/v1/macro/crash-probability", MacroCrashProbabilityHandler)
 
-	// Quant screener endpoints.
+	// Quant screener endpoints.  // done
 	mux.HandleFunc("/v1/screener", ScreenerHandler)
 	mux.HandleFunc("/v1/screener/cross-asset", CrossAssetScreenerHandler)
 	// Alpha signal generation endpoint.
@@ -96,7 +94,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/features", FeatureStoreHandler)
 	mux.HandleFunc("/v1/features/compute-all", FeatureComputeAllHandler)
 
-	// Asset symbol search endpoint.
+	// Asset symbol search endpoint.  // done
 	mux.HandleFunc("/v1/search", SearchHandler)
 
 	// Time-series analytics endpoint.

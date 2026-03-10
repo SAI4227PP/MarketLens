@@ -442,6 +442,26 @@ func (s *SECFinancialEngine) FetchFinancialsReported(ctx context.Context, symbol
 	return payload, nil
 }
 
+func (s *SECFinancialEngine) FetchFinancialsReportedFromStore(ctx context.Context, symbol, from, to string) (map[string]any, error) {
+	if s == nil {
+		return nil, errors.New("sec engine is not configured")
+	}
+	symbol = normalizeSymbol(symbol)
+	if s.pgStore != nil {
+		if rows, ok, err := s.pgStore.FetchFinancialStatements(ctx, symbol, from, to, 50); err != nil {
+			return nil, err
+		} else if ok {
+			return buildFinancialsReportedPayload("store", symbol, rows), nil
+		}
+	}
+	if rows, ok, err := s.fetchFinancialStatementsFromClickHouse(ctx, symbol, from, to, 50); err != nil {
+		return nil, err
+	} else if ok {
+		return buildFinancialsReportedPayload("clickhouse", symbol, rows), nil
+	}
+	return nil, errors.New("financial statements not found")
+}
+
 func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol string) (map[string]any, error) {
 	symbol = normalizeSymbol(symbol)
 	cik, err := s.resolveCIK(ctx, symbol)
@@ -493,45 +513,119 @@ func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol str
 	return profile, nil
 }
 
-func (s *SECFinancialEngine) FetchStockMetric(ctx context.Context, symbol string) (map[string]any, error) {
-	symbol = normalizeSymbol(symbol)
-	cik, err := s.resolveCIK(ctx, symbol)
-	if err != nil {
-		return nil, err
+func (s *SECFinancialEngine) FetchCompanyProfileFromStore(ctx context.Context, symbol string) (map[string]any, error) {
+	if s == nil {
+		return nil, errors.New("sec engine is not configured")
 	}
-	facts, err := s.fetchCompanyFacts(ctx, cik)
-	if err != nil {
-		return nil, err
+	if s.pgStore != nil {
+		if row, ok, err := s.pgStore.FetchFundamentalsProfile(ctx, symbol); err != nil {
+			return nil, err
+		} else if ok {
+			return row, nil
+		}
 	}
-	if err := s.ensureTimeseriesCached(ctx, symbol, facts); err != nil {
+	if row, ok, err := s.fetchFundamentalsProfileFromClickHouse(ctx, symbol); err != nil {
 		return nil, err
+	} else if ok {
+		return row, nil
 	}
+	return nil, errors.New("company profile not found")
+}
 
-	metric := s.computeMetricFromFacts(facts)
-	if err := s.storeFactorSnapshot(ctx, symbol, facts, metric); err != nil {
+func (s *SECFinancialEngine) fetchFundamentalsProfileFromClickHouse(ctx context.Context, symbol string) (map[string]any, bool, error) {
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	query := fmt.Sprintf(`SELECT
+instrument_id,
+name,
+ticker,
+country,
+currency,
+exchange,
+sector,
+toString(ipo_date) AS ipo_date,
+logo,
+phone,
+website,
+shares_outstanding,
+market_cap,
+profile,
+updated_at
+FROM %s.fundamentals
+WHERE
+upper(ticker) = upper({symbol:String})
+OR upper(instrument_id) = upper({symbol:String})
+OR upper(arrayElement(splitByChar(':', instrument_id), 2)) = upper({symbol:String})
+ORDER BY updated_at DESC
+LIMIT 1
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase)
+
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, map[string]string{
+		"symbol": symbol,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		return nil, false, nil
+	}
+	row := rows[0]
+	out := map[string]any{
+		"instrument_id":      asString(row["instrument_id"]),
+		"name":               asString(row["name"]),
+		"ticker":             asString(row["ticker"]),
+		"country":            asString(row["country"]),
+		"currency":           asString(row["currency"]),
+		"exchange":           asString(row["exchange"]),
+		"sector":             asString(row["sector"]),
+		"ipo_date":           asString(row["ipo_date"]),
+		"logo":               asString(row["logo"]),
+		"phone":              asString(row["phone"]),
+		"website":            asString(row["website"]),
+		"shares_outstanding": toFloat(row["shares_outstanding"]),
+		"market_cap":         toFloat(row["market_cap"]),
+		"profile":            row["profile"],
+		"updated_at":         asString(row["updated_at"]),
+	}
+	return out, true, nil
+}
+
+func (s *SECFinancialEngine) FetchStockMetric(ctx context.Context, symbol string) (map[string]any, error) {
+	return nil, errors.New("sec stock metric fetch is disabled; use /v1/sec/ratios")
+}
+
+func (s *SECFinancialEngine) FetchStockMetricFromStore(ctx context.Context, symbol string) (map[string]any, error) {
+	if s == nil {
+		return nil, errors.New("sec engine is not configured")
+	}
+	symbol = normalizeSymbol(symbol)
+	if s.pgStore != nil {
+		if row, ok, err := s.pgStore.FetchRatiosLatest(ctx, symbol); err != nil {
+			return nil, err
+		} else if ok {
+			return row, nil
+		}
+	}
+	if row, ok, err := s.fetchRatiosFromClickHouse(ctx, symbol); err != nil {
 		return nil, err
+	} else if ok {
+		return row, nil
 	}
-	payload := map[string]any{
-		"schema_version": 1,
-		"source":         "sec",
-		"provider":       "sec",
-		"currency":       "USD",
-		"ingest_time":    time.Now().UTC().Format(time.RFC3339Nano),
-		"symbol":         symbol,
-		"metric":         metric,
-	}
-	if perr := s.persist(ctx, "fundamentals", "/stock/metric", symbol, payload); perr != nil {
-		return nil, perr
-	}
-	return payload, nil
+	return nil, errors.New("metrics not found")
 }
 
 func (s *SECFinancialEngine) FetchBasicFinancials(ctx context.Context, symbol string) (map[string]any, error) {
-	rawMetric, err := s.FetchStockMetric(ctx, symbol)
+	return nil, errors.New("sec basic financials fetch is disabled; use /v1/sec/ratios")
+}
+
+func (s *SECFinancialEngine) FetchBasicFinancialsFromStore(ctx context.Context, symbol string) (map[string]any, error) {
+	rawMetric, err := s.FetchStockMetricFromStore(ctx, symbol)
 	if err != nil {
 		return nil, err
 	}
-	metric, _ := rawMetric["metric"].(map[string]any)
+	metric, _ := rawMetric["metrics"].(map[string]any)
 
 	revenue := toFloat(metric["revenueTTM"])
 	netIncome := toFloat(metric["netIncomeTTM"])
@@ -545,11 +639,11 @@ func (s *SECFinancialEngine) FetchBasicFinancials(ctx context.Context, symbol st
 
 	payload := map[string]any{
 		"schema_version": 1,
-		"source":         "sec",
-		"provider":       "sec",
+		"source":         "store",
+		"provider":       "marketlens",
 		"currency":       "USD",
-		"ingest_time":    time.Now().UTC().Format(time.RFC3339Nano),
-		"symbol":         symbol,
+		"ingest_time":    rawMetric["updated_at"],
+		"symbol":         normalizeSymbol(symbol),
 		"metric": map[string]any{
 			"netMargin":        netMargin,
 			"assetTurnover":    assetTurnover,
@@ -561,10 +655,191 @@ func (s *SECFinancialEngine) FetchBasicFinancials(ctx context.Context, symbol st
 			"netIncomeTTM":     netIncome,
 		},
 	}
-	if perr := s.persist(ctx, "fundamentals", "/company/basic-financials", strings.ToUpper(symbol), payload); perr != nil {
-		return nil, perr
-	}
 	return payload, nil
+}
+
+func (s *SECFinancialEngine) FetchEarningsFromStore(ctx context.Context, symbol string, limit int) ([]map[string]any, error) {
+	if s == nil {
+		return nil, errors.New("sec engine is not configured")
+	}
+	symbol = normalizeSymbol(symbol)
+	if s.pgStore != nil {
+		if rows, ok, err := s.pgStore.FetchEarnings(ctx, symbol, limit); err != nil {
+			return nil, err
+		} else if ok {
+			return buildEarningsRows(rows), nil
+		}
+	}
+	if rows, ok, err := s.fetchEarningsFromClickHouse(ctx, symbol, limit); err != nil {
+		return nil, err
+	} else if ok {
+		return buildEarningsRows(rows), nil
+	}
+	return nil, errors.New("earnings not found")
+}
+
+func buildFinancialsReportedPayload(source, symbol string, rows []map[string]any) map[string]any {
+	out := map[string]any{
+		"schema_version": 1,
+		"source":         source,
+		"provider":       "marketlens",
+		"currency":       "USD",
+		"ingest_time":    time.Now().UTC().Format(time.RFC3339Nano),
+		"symbol":         symbol,
+		"data":           []map[string]any{},
+	}
+	data := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		data = append(data, map[string]any{
+			"symbol":   symbol,
+			"period":   row["period"],
+			"year":     row["year"],
+			"quarter":  row["quarter"],
+			"endDate":  row["report_date"],
+			"report": map[string]any{
+				"bs": row["balance_sheet"],
+				"ic": row["income_statement"],
+				"cf": row["cash_flow"],
+			},
+		})
+	}
+	out["data"] = data
+	return out
+}
+
+func buildEarningsRows(rows []map[string]any) []map[string]any {
+	data := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		if row["actual_eps"] == nil {
+			continue
+		}
+		data = append(data, map[string]any{
+			"instrument_id":    row["instrument_id"],
+			"period":           row["period"],
+			"actual_eps":       row["actual_eps"],
+			"estimate_eps":     row["estimate_eps"],
+			"surprise":         row["surprise"],
+			"surprise_percent": row["surprise_percent"],
+			"updated_at":       row["updated_at"],
+		})
+	}
+	return data
+}
+
+func (s *SECFinancialEngine) fetchFinancialStatementsFromClickHouse(ctx context.Context, symbol, from, to string, limit int) ([]map[string]any, bool, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	conds := []string{
+		"upper(instrument_id) = upper({symbol:String}) OR upper(arrayElement(splitByChar(':', instrument_id), 2)) = upper({symbol:String})",
+	}
+	params := map[string]string{"symbol": symbol, "limit": strconv.Itoa(limit)}
+	if strings.TrimSpace(from) != "" {
+		conds = append(conds, "report_date >= {from:Date}")
+		params["from"] = strings.TrimSpace(from)
+	}
+	if strings.TrimSpace(to) != "" {
+		conds = append(conds, "report_date <= {to:Date}")
+		params["to"] = strings.TrimSpace(to)
+	}
+	query := fmt.Sprintf(`SELECT
+instrument_id,
+toString(report_date) AS report_date,
+period,
+year,
+quarter,
+income_statement,
+balance_sheet,
+cash_flow,
+updated_at
+FROM %s.financial_statements
+WHERE %s
+ORDER BY report_date DESC, updated_at DESC
+LIMIT {limit:UInt32}
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, strings.Join(conds, " AND "))
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		return nil, false, nil
+	}
+	return rows, true, nil
+}
+
+func (s *SECFinancialEngine) fetchRatiosFromClickHouse(ctx context.Context, symbol string) (map[string]any, bool, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	query := fmt.Sprintf(`SELECT
+instrument_id,
+toString(date) AS date,
+metrics,
+updated_at
+FROM %s.ratios
+WHERE
+upper(instrument_id) = upper({symbol:String})
+OR upper(arrayElement(splitByChar(':', instrument_id), 2)) = upper({symbol:String})
+ORDER BY date DESC, updated_at DESC
+LIMIT 1
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase)
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, map[string]string{
+		"symbol": symbol,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		return nil, false, nil
+	}
+	return rows[0], true, nil
+}
+
+func (s *SECFinancialEngine) fetchEarningsFromClickHouse(ctx context.Context, symbol string, limit int) ([]map[string]any, bool, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	query := fmt.Sprintf(`SELECT
+instrument_id,
+period,
+actual_eps,
+estimate_eps,
+surprise,
+surprise_percent,
+updated_at
+FROM %s.earnings
+WHERE
+upper(instrument_id) = upper({symbol:String})
+OR upper(arrayElement(splitByChar(':', instrument_id), 2)) = upper({symbol:String})
+ORDER BY updated_at DESC, period DESC
+LIMIT {limit:UInt32}
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase)
+	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, map[string]string{
+		"symbol": symbol,
+		"limit":  strconv.Itoa(limit),
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		return nil, false, nil
+	}
+	return buildEarningsRows(rows), true, nil
 }
 
 func (s *SECFinancialEngine) PublishFilingEvents(ctx context.Context, symbol, from, to string, limit int) (map[string]any, error) {
@@ -3496,7 +3771,6 @@ func (s *SECFinancialEngine) getLatestTradePriceFromRedis(ctx context.Context, s
 		"market.price",
 		"market.trades.latest",
 		"market.alpaca.latest_price",
-		"market.finnhub.latest_price",
 		"market.latest_price",
 	)
 	seen := map[string]struct{}{}

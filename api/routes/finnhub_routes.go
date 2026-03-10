@@ -26,11 +26,8 @@ func getFinnhubRESTConnector() (*connectors.FinnhubConnector, error) {
 		}
 
 		cfg := connectors.FinnhubConfig{
-			StreamEndpoint: envOrDefault("FINNHUB_WS_ENDPOINT", "wss://ws.finnhub.io"),
 			RESTEndpoint:   envOrDefault("FINNHUB_REST_ENDPOINT", "https://finnhub.io/api/v1"),
 			APIToken:       token,
-			Universe:       connectors.UniverseConfig{SymbolMode: "all"},
-			MaxSymbols:     intEnvOrDefault("FINNHUB_MAX_SYMBOLS", 50),
 			RedisAddr:      envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379"),
 			RedisTTL:       durationSecondsEnvOrDefault("FINNHUB_REDIS_TTL_SECONDS", 21600),
 			PostgresDSN:    envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),

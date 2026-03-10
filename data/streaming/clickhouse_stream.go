@@ -39,7 +39,7 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 	}
 	exchange := strings.ToUpper(strings.TrimSpace(evt.Exchange))
 	if exchange == "" {
-		exchange = defaultExchangeForSource(evt.Source)
+		exchange = defaultExchangeForClickHouseSource(evt.Source)
 	}
 	return c.store.SaveTick(ctx, c.table, storage.ClickHouseTick{
 		Symbol:     evt.Symbol,
@@ -58,11 +58,11 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 	})
 }
 
-func defaultExchangeForSource(source string) string {
+func defaultExchangeForClickHouseSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec", "economic":
+	case "alpaca", "nasdaq", "sec", "economic":
 		return "NASDAQ"
 	default:
 		return ""

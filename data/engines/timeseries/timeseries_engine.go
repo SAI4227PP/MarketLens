@@ -636,7 +636,7 @@ joined AS (
 		g.d AS d,
 		p.close_price AS value
 	FROM grid g
-	LEFT JOIN %s.daily_prices p
+	LEFT JOIN %s.prices_daily p
 		ON p.symbol = g.symbol AND p.d = g.d
 		AND p.exchange = {exchange:String}
 		AND p.currency = {currency:String}
@@ -706,7 +706,7 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 symbol,
 toString(toStartOfWeek(d)) AS date,
 argMax(close_price, d) AS value
-FROM %s.daily_prices
+FROM %s.prices_daily
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
 AND exchange = {exchange:String}
@@ -720,7 +720,7 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 symbol,
 toString(toStartOfMonth(d)) AS date,
 argMax(close_price, d) AS value
-FROM %s.daily_prices
+FROM %s.prices_daily
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
 AND exchange = {exchange:String}
@@ -734,7 +734,7 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 symbol,
 toString(d) AS date,
 close_price AS value
-FROM %s.daily_prices
+FROM %s.prices_daily
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
 AND exchange = {exchange:String}

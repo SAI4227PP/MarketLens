@@ -322,8 +322,8 @@ Defined in `ClickHouseRecordStore.Setup`:
 - `nasdaq_earnings_estimate`
 - `earnings_analytics` (precomputed per-symbol earnings analytics)
 - `mv_earnings_analytics` (materialized view into `earnings_analytics`)
-- `daily_prices` (symbol daily close series)
-- `mv_daily_prices` (materialized view from `factor_timeseries`)
+- `prices_daily` (symbol daily close series)
+- `mv_prices_daily` (materialized view from `factor_timeseries`)
 - `latest_market_cap` (precomputed latest market cap per symbol)
 - `mv_latest_market_cap` (materialized view into `latest_market_cap`)
 

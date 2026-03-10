@@ -74,7 +74,11 @@ Query params:
 
 Data source:
 - `factor_snapshot`
-- materialized from `fundamental_factors` + latest `earnings_analytics`
+- materialized from universal master + financials:
+  - `instruments` (active universe)
+  - `fundamentals`
+  - latest `ratios` (`argMax(metrics, date)`)
+  - latest `earnings` (`argMax(surprise_percent, updated_at)`)
 
 Feature source mode (`source=feature`):
 - reads latest `feature_store` date for selected `feature_name` with optional `exchange/currency` filters
@@ -335,10 +339,11 @@ GET /v1/screener?limit=2&offset=2
 ## 5. ClickHouse Performance Design
 ### 5.1 Fundamental factors acceleration
 Applied in `ClickHouseRecordStore.Setup()`:
-- `factor_snapshot` table + `mv_factor_snapshot` materialized view (pre-joined fundamentals + earnings momentum)
+- `factor_snapshot` table + `mv_factor_snapshot` materialized view (computed from universal master + latest ratios/earnings)
 - `factor_rank_intraday` table + `mv_factor_rank_intraday` materialized view (precomputed score in 5-minute buckets)
 - `factor_rank_daily` table + `mv_factor_rank_daily` materialized view
 - `factor_rank_sector` table + `mv_factor_rank_sector` materialized view
+- `feature_store` fed by `mv_feature_store_from_factor_snapshot` for feature-source screener mode
 - data skipping indexes:
 - `idx_pe` on `pe`
 - `idx_roe` on `roe`

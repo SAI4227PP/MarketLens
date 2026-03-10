@@ -800,7 +800,7 @@ ANY INNER JOIN (
 		symbol,
 		d,
 		(close_price / lagInFrame(close_price) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) - 1 AS r
-	FROM %s.daily_prices
+	FROM %s.prices_daily
 	PREWHERE symbol IN (%s)
 	WHERE d >= {from_date:Date}
 	AND exchange = {exchange:String}
@@ -811,7 +811,7 @@ ANY INNER JOIN (
 		symbol,
 		d,
 		(close_price / lagInFrame(close_price) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) - 1 AS r
-	FROM %s.daily_prices
+	FROM %s.prices_daily
 	PREWHERE symbol IN (%s)
 	WHERE d >= {from_date:Date}
 	AND exchange = {exchange:String}
@@ -844,7 +844,7 @@ func (c *CorrelationEngine) rollingRowsFallback(ctx context.Context, symbolExpr 
 			symbol,
 			d,
 			(close_price / lagInFrame(close_price) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) - 1 AS r
-		FROM %s.daily_prices
+		FROM %s.prices_daily
 		PREWHERE symbol IN (%s)
 		WHERE d >= {from_date:Date}
 		AND exchange = {exchange:String}
@@ -855,7 +855,7 @@ func (c *CorrelationEngine) rollingRowsFallback(ctx context.Context, symbolExpr 
 			symbol,
 			d,
 			(close_price / lagInFrame(close_price) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) - 1 AS r
-		FROM %s.daily_prices
+		FROM %s.prices_daily
 		PREWHERE symbol IN (%s)
 		WHERE d >= {from_date:Date}
 		AND exchange = {exchange:String}

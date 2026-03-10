@@ -275,6 +275,10 @@ This section tracks production-relevant components currently implemented in this
   - `GET /v1/macro/regime`
   - `GET /v1/macro/hmm-regime`
   - `GET /v1/macro/crash-probability`
+- Realtime stream control and client feed:
+  - `POST /v1/ws/alpaca/start|stop`, `GET /v1/ws/alpaca/status`
+  - `POST /v1/ws/nse/start|stop`, `GET /v1/ws/nse/status`
+  - `GET /v1/ws/market/stream?provider=<alpaca|nse>`
 
 Runtime execution note:
 - Full platform orchestration is served by the Go API process (`go run ./api`).
@@ -284,14 +288,14 @@ Runtime execution note:
 - Core factors:
   - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - aggregate tables: `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - derived tables/views: `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
+  - derived tables/views: `prices_daily`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
   - pre-ranked screener tables/views: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
 - Macro:
   - `macro_data`, `macro_features_daily`, `macro_signals_daily`
 - Search:
-  - `symbol_master`
+  - `instruments`, `fundamentals`, `instrument_identifiers`
 - Feature and factor governance:
   - `feature_definitions`, `feature_store`
   - `factor_definitions`, `factor_library_values`, `factor_rank_snapshot`
@@ -301,7 +305,7 @@ Runtime execution note:
 ### 17.3 Query/Engine Standards in Current Implementation
 - Search engine:
   - parameterized ClickHouse queries with symbol/name matching and rank ordering
-  - text indexes (`tokenbf_v1`) on `symbol_master` fields
+  - text indexes (`tokenbf_v1`) on `instruments.symbol`, `instruments.name`, and identifier columns
 - Screener engine:
   - allowlisted sort fields and macro-regime validation
   - parameterized filters with pagination and score modes
@@ -312,7 +316,7 @@ Runtime execution note:
 - Time series engine:
   - allowlisted metrics only
   - interval-aware routing:
-  - `price` from `daily_prices` (`1d/1w/1mo`) or factor aggregates (`1m/5m/1h`)
+  - `price` from `prices_daily` (`1d/1w/1mo`) or factor aggregates (`1m/5m/1h`)
   - non-price metrics from `factor_timeseries`
   - `PREWHERE` symbol filtering for reduced I/O
 - Feature store engine:
@@ -355,7 +359,53 @@ Runtime execution note:
 - Tick-table initialization safety:
   - one-time tick table ensure uses per-table synchronized readiness (race-safe under concurrency)
 
-### 17.5 Implementation Docs
+### 17.5 Realtime Websocket Pipeline (Current)
+- Source:
+  - connector websocket loop (`alpaca`) plus poll-based source (`nse`)
+  - snapshot poller emits quote snapshots to Kafka snapshot topic
+  - snapshot polling is tiered (`fast/medium/slow`) with request-per-minute guard
+- Runtime requirement:
+  - `KAFKA_BROKERS` must be configured; websocket runtime fails fast otherwise
+- Kafka topics per source:
+  - `market.<source>.trades`
+  - `market.<source>.quotes`
+  - `market.<source>.snapshot`
+  - `market.<source>.bars`
+  - `market.<source>.meta`
+  - `market.<source>.raw` (pre-normalization replay)
+  - `market.<source>.invalid` (dead-letter for decode/validation/sink failures)
+- Stream processor/state:
+  - ingestor publishes raw events to `raw`, normalized events to canonical channels, and normalization rejects to `invalid`
+  - `kafka_market_processor` consumes source topics and fans out to sinks
+  - `market_state_engine` keeps latest per `exchange|symbol`
+  - subscribers receive live updates for fan-out
+- Sinks:
+  - Redis latest-price cache
+  - Postgres bar storage (`prices_intraday`, `prices_daily`)
+  - ClickHouse stream sink
+- Client delivery:
+  - `/v1/ws/market/stream` returns initial snapshot + live updates
+- Runtime metrics exposure:
+  - `/v1/ws/<provider>/status` includes:
+  - `snapshot_metrics` (batches/events/errors/lag/tier coverage)
+  - `connector_metrics` (events/reconnects/rest calls)
+  - `processor_metrics` (decoded/decode errors/publish errors/invalid count/kafka lag)
+
+### 17.8 Security Master Startup Cache (Current)
+- Universe bootstrap loader uses a two-layer cache before hitting PostgreSQL:
+  - Redis cache (when configured)
+  - local file snapshot cache
+- Cache key dimensions:
+  - postgres DSN
+  - normalized exchange alias list
+  - `maxSymbols`
+- Cache TTL:
+  - `SECURITY_MASTER_CACHE_TTL_SECONDS` (default `300`)
+- Redis address resolution:
+  - `SECURITY_MASTER_CACHE_REDIS_ADDR` (preferred)
+  - fallback: `REDIS_ADDR`, `ALPACA_REDIS_ADDR`, `NSE_REDIS_ADDR`
+
+### 17.6 Implementation Docs
 - Engine alignment: `doc/Engines/engine-stack-alignment.md`
 - Alpha: `doc/Engines/alpha-engine-professional-guide.md`
 - Alpha Research Lab: `doc/Engines/alpha-research-lab-guide.md`
@@ -373,17 +423,17 @@ Runtime execution note:
 - SEC: `doc/Engines/sec-engine-professional-guide.md`
 - Time series: `doc/Engines/timeseries-engine-professional-guide.md`
 
-### 17.6 ClickHouse Baseline (Reference)
+### 17.7 ClickHouse Baseline (Reference)
 Production storage currently includes:
 - Raw and operational:
   - `rest_data`
-  - tick stream tables in single/split modes:
-  - `ticks`
-  - `ticks_nse`, `ticks_nasdaq`, `ticks_other` (plus dynamic `ticks_<exchange>` when enabled)
+  - bar tables:
+  - `prices_intraday`
+  - `prices_daily`
 - Fundamentals and factors:
   - `fundamentals_timeseries`, `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
+  - `prices_daily`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
   - `factor_rank_snapshot`, `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
   - `factor_definitions`, `factor_library_values`
 - Feature layer:
@@ -394,7 +444,7 @@ Production storage currently includes:
 - Macro:
   - `macro_data`, `macro_features_daily`, `macro_signals_daily`
 - Search:
-  - `symbol_master`
+  - `instruments`, `fundamentals`, `instrument_identifiers`
 - Alpha and research registry:
   - `alpha_signals`
   - `alpha_strategies`

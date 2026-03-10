@@ -204,8 +204,8 @@ FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.C
 	}
 	sortExpr := resolveSortExpr(f.SortBy, f.SortOrder, false)
 	selectScore := ""
-	scoreOrder := ""
 	scoreMode := strings.EqualFold(strings.TrimSpace(f.SortBy), "score")
+	scoreOrder := ""
 	sectorStrategy := strings.EqualFold(strings.TrimSpace(f.Strategy), "sector")
 	if scoreMode {
 		selectScore = `,
@@ -541,15 +541,6 @@ func isValidMacroRegime(v string) bool {
 	}
 }
 
-func resolveFundamentalRankTable(strategy string) (string, string) {
-	switch strings.ToLower(strings.TrimSpace(strategy)) {
-	case "daily":
-		return "factor_rank_daily", "date"
-	default:
-		return "factor_rank_intraday", "bucket"
-	}
-}
-
 func isSafeFeatureName(s string) bool {
 	if strings.TrimSpace(s) == "" {
 		return false
@@ -561,4 +552,13 @@ func isSafeFeatureName(s string) bool {
 		return false
 	}
 	return true
+}
+
+func resolveFundamentalRankTable(strategy string) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "daily":
+		return "factor_rank_daily", "date"
+	default:
+		return "factor_rank_intraday", "bucket"
+	}
 }

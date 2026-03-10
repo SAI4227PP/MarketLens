@@ -22,9 +22,9 @@ raw data -> feature store/factor library -> ranks/signals -> portfolio -> risk -
 | Portfolio Engine | Convert alpha candidates/signals to portfolio weights. | Alpha signals/candidates, constraints, returns/risk stats | Target weights, rebalanced backtest outputs | Risk engine, execution layers |
 | Risk Engine | Portfolio risk measurement, risk graph analytics, and guardrails. | Portfolio weights, return series, benchmark, optional risk limits, factor snapshot | Volatility, beta, VaR, expected shortfall, tracking error, limit breaches + mitigation guidance (`riskGuard`), hidden-correlation graph (`risk-graph`) | Portfolio validation, risk controls |
 | Screener Engine | Fundamental/rank-based stock filtering and discovery. | `factor_snapshot`, rank tables, filter params | Screened symbol sets with selected metrics/scores | Research, upstream signal discovery |
-| Search Engine | Symbol discovery and lookup for APIs/UI. | `symbol_master` | Ranked symbol search results | UI/API symbol workflows |
+| Search Engine | Symbol discovery and lookup for APIs/UI. | `instruments` + `fundamentals` + `instrument_identifiers` | Ranked symbol search results | UI/API symbol workflows |
 | SEC Engine | SEC filings and fundamentals ingestion/serving. | SEC EDGAR + market data context | Fundamentals and filing/insider datasets | Factor computation, fundamental research |
-| Time Series Engine | Time-series analytics on factors/prices/returns. | `factor_timeseries`, aggregate tables, `daily_prices`, `daily_returns` | Metric series, trends, derived signals | Alpha/risk/backtest/research |
+| Time Series Engine | Time-series analytics on factors/prices/returns. | `factor_timeseries`, aggregate tables, `prices_daily`, `daily_returns` | Metric series, trends, derived signals | Alpha/risk/backtest/research |
 
 ## Alpha Engine Notes
 - Endpoint: `GET /v1/alpha/signals`

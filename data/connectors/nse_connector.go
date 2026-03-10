@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"marketlens/data/storage"
 	"net/http"
 	"net/http/cookiejar"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type NSEConfig struct {
@@ -39,6 +42,7 @@ type NSEConnector struct {
 	closed    atomic.Bool
 	mu        sync.Mutex
 	store     storage.RecordStore
+	cache     *redis.Client
 	initErr   error
 }
 
@@ -137,6 +141,7 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 		events:  make(chan MarketEvent, 2048),
 		errs:    make(chan error, 64),
 		store:   composed,
+		cache:   redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}),
 		initErr: initErr,
 	}
 }
@@ -170,7 +175,11 @@ func (n *NSEConnector) Next(ctx context.Context) (MarketEvent, error) {
 }
 
 func (n *NSEConnector) pollLoop() {
-	symbols := n.buildSubscriptionUniverse()
+	symbols, err := n.buildSubscriptionUniverse(context.Background())
+	if err != nil {
+		n.emitErr(err)
+		return
+	}
 	if len(symbols) == 0 {
 		n.emitErr(errors.New("empty nse subscription universe"))
 		return
@@ -257,12 +266,31 @@ func (n *NSEConnector) pollLoop() {
 	}
 }
 
-func (n *NSEConnector) buildSubscriptionUniverse() []string {
-	symbols := ResolveUniverse(n.cfg.Universe, defaultNSEUniverse())
+func (n *NSEConnector) buildSubscriptionUniverse(ctx context.Context) ([]string, error) {
+	loadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	rows, err := loadSecurityMasterUniverse(loadCtx, n.cfg.PostgresDSN, []string{"NSE", "BSE"}, n.cfg.MaxSymbols)
+	if err != nil {
+		return nil, err
+	}
+	masterUniverse := make([]string, 0, len(rows))
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		symbol := subscriptionSymbolForProvider(row)
+		if symbol == "" {
+			continue
+		}
+		if _, ok := seen[symbol]; ok {
+			continue
+		}
+		seen[symbol] = struct{}{}
+		masterUniverse = append(masterUniverse, symbol)
+	}
+	symbols := ResolveUniverseFromMaster(n.cfg.Universe, masterUniverse)
 	if len(symbols) > n.cfg.MaxSymbols {
 		symbols = symbols[:n.cfg.MaxSymbols]
 	}
-	return symbols
+	return symbols, nil
 }
 
 func (n *NSEConnector) fetchQuote(ctx context.Context, symbol string) (NSEQuote, error) {
@@ -281,7 +309,7 @@ func (n *NSEConnector) fetchQuote(ctx context.Context, symbol string) (NSEQuote,
 func (n *NSEConnector) FetchQuote(ctx context.Context, symbol string) (NSEQuote, error) {
 	var out NSEQuote
 	normalized := strings.ToUpper(strings.TrimSpace(symbol))
-	err := n.getJSON(ctx, "/quote-equity", map[string]string{"symbol": normalized}, &out)
+	err := n.getJSONCached(ctx, "/quote-equity", map[string]string{"symbol": normalized}, &out)
 	if err == nil {
 		price, ok := lastPriceFromNSEQuote(out)
 		var evt MarketEvent
@@ -315,7 +343,7 @@ func (n *NSEConnector) FetchQuote(ctx context.Context, symbol string) (NSEQuote,
 func (n *NSEConnector) FetchQuoteTradeInfo(ctx context.Context, symbol string) (NSETradeInfo, error) {
 	var out NSETradeInfo
 	normalized := strings.ToUpper(strings.TrimSpace(symbol))
-	err := n.getJSON(ctx, "/quote-equity", map[string]string{
+	err := n.getJSONCached(ctx, "/quote-equity", map[string]string{
 		"symbol":  normalized,
 		"section": "trade_info",
 	}, &out)
@@ -345,7 +373,7 @@ func (n *NSEConnector) FetchQuoteTradeInfo(ctx context.Context, symbol string) (
 
 func (n *NSEConnector) FetchMarketStatus(ctx context.Context) (NSEMarketStatus, error) {
 	var out NSEMarketStatus
-	err := n.getJSON(ctx, "/marketStatus", nil, &out)
+	err := n.getJSONCached(ctx, "/marketStatus", nil, &out)
 	if err == nil {
 		if perr := n.persistWithCategory(ctx, "market", "/marketStatus", "global", out); perr != nil {
 			return nil, perr
@@ -356,7 +384,7 @@ func (n *NSEConnector) FetchMarketStatus(ctx context.Context) (NSEMarketStatus, 
 
 func (n *NSEConnector) FetchAllIndices(ctx context.Context) (NSEAllIndices, error) {
 	var out NSEAllIndices
-	err := n.getJSON(ctx, "/allIndices", nil, &out)
+	err := n.getJSONCached(ctx, "/allIndices", nil, &out)
 	if err == nil {
 		if perr := n.persistWithCategory(ctx, "market", "/allIndices", "global", out); perr != nil {
 			return nil, perr
@@ -371,7 +399,7 @@ func (n *NSEConnector) FetchIndexConstituents(ctx context.Context, index string)
 	if indexName == "" {
 		indexName = "NIFTY 50"
 	}
-	err := n.getJSON(ctx, "/equity-stockIndices", map[string]string{"index": indexName}, &out)
+	err := n.getJSONCached(ctx, "/equity-stockIndices", map[string]string{"index": indexName}, &out)
 	if err == nil {
 		if perr := n.persistWithCategory(ctx, "index", "/equity-stockIndices", strings.ToUpper(indexName), out); perr != nil {
 			return nil, perr
@@ -427,7 +455,7 @@ func (n *NSEConnector) FetchHolidayMaster(ctx context.Context, holidayType strin
 	if t == "" {
 		t = "trading"
 	}
-	err := n.getJSON(ctx, "/holiday-master", map[string]string{"type": t}, &out)
+	err := n.getJSONCached(ctx, "/holiday-master", map[string]string{"type": t}, &out)
 	if err == nil {
 		if perr := n.persistWithCategory(ctx, "calendar", "/holiday-master", strings.ToUpper(t), out); perr != nil {
 			return nil, perr
@@ -461,6 +489,49 @@ func (n *NSEConnector) getJSON(ctx context.Context, path string, params map[stri
 		return fmt.Errorf("nse request failed path=%s status=%d", path, resp.StatusCode)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (n *NSEConnector) getJSONCached(ctx context.Context, path string, params map[string]string, out any) error {
+	cacheKey := n.cacheKey(path, params)
+	if n.cache != nil {
+		if cached, err := n.cache.Get(ctx, cacheKey).Bytes(); err == nil && len(cached) > 0 {
+			if err := json.Unmarshal(cached, out); err == nil {
+				return nil
+			}
+		}
+	}
+	base := strings.TrimRight(n.cfg.BaseURL, "/")
+	u, err := url.Parse(base + path)
+	if err != nil {
+		return err
+	}
+	q := u.Query()
+	for k, v := range params {
+		if strings.TrimSpace(v) != "" {
+			q.Set(k, v)
+		}
+	}
+	u.RawQuery = q.Encode()
+
+	resp, err := n.doRequest(ctx, u.String())
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("nse request failed path=%s status=%d", path, resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return err
+	}
+	if n.cache != nil && len(body) > 0 {
+		_ = n.cache.Set(ctx, cacheKey, body, n.cfg.RedisTTL).Err()
+	}
+	return nil
 }
 
 func (n *NSEConnector) doRequest(ctx context.Context, urlStr string) (*http.Response, error) {
@@ -614,8 +685,27 @@ func (n *NSEConnector) Close() error {
 		if n.store != nil {
 			outErr = n.store.Close()
 		}
+		if n.cache != nil {
+			_ = n.cache.Close()
+		}
 	})
 	return outErr
+}
+
+func (n *NSEConnector) cacheKey(path string, params map[string]string) string {
+	v := url.Values{}
+	for k, val := range params {
+		clean := strings.TrimSpace(val)
+		if clean == "" {
+			continue
+		}
+		v.Set(strings.TrimSpace(k), clean)
+	}
+	encoded := v.Encode()
+	if encoded == "" {
+		return "md:req:v1:nse:" + path
+	}
+	return "md:req:v1:nse:" + path + "?" + encoded
 }
 
 func (n *NSEConnector) persist(ctx context.Context, endpoint, symbol string, payload any) error {

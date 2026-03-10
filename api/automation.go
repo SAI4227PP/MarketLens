@@ -47,7 +47,7 @@ func loadAutomationConfig() automationConfig {
 		database = strings.TrimSpace(os.Getenv("FINNHUB_CLICKHOUSE_DATABASE"))
 	}
 	if database == "" {
-		database = "finnhub_market"
+		database = "market_data"
 	}
 	intervalMinutes := intEnvOrDefault("FEATURE_AUTOMATION_INTERVAL_MINUTES", 60)
 	if intervalMinutes <= 0 {

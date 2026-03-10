@@ -555,7 +555,7 @@ func (b *BacktestEngine) queryBenchmarkRows(ctx context.Context, benchmark, exch
 	SELECT
 		d AS date,
 		(leadInFrame(close_price, %d) OVER (ORDER BY d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) / nullIf(close_price, 0)) - 1 AS next_return
-	FROM %s.daily_prices
+	FROM %s.prices_daily
 	PREWHERE symbol = {benchmark:String}
 	AND exchange = {exchange:String}
 	AND currency = {currency:String}
@@ -671,7 +671,7 @@ func (b *BacktestEngine) queryAlphaSignalRows(
 		d AS date,
 		symbol,
 		(leadInFrame(close_price, %d) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) / nullIf(close_price, 0)) - 1 AS next_return
-	FROM %s.daily_prices
+	FROM %s.prices_daily
 	PREWHERE d >= {from_date:Date}
 	WHERE d <= {to_date:Date}
 	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
@@ -727,7 +727,7 @@ func (b *BacktestEngine) queryFeatureRows(
 		ifNull(s.market_cap, 0) AS market_cap,
 		(leadInFrame(p.close_price, %d) OVER (PARTITION BY f.symbol ORDER BY p.d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) / nullIf(p.close_price, 0)) - 1 AS next_return
 	FROM %s.feature_store AS f
-	ANY INNER JOIN %s.daily_prices AS p
+	ANY INNER JOIN %s.prices_daily AS p
 	ON p.symbol = f.symbol
 	AND p.d = f.date
 	AND p.exchange = f.exchange

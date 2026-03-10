@@ -275,7 +275,7 @@ Response:
 
 ## Notes
 - `metric=price` source:
-- `1d`/`1w`/`1mo` -> `daily_prices`
+- `1d`/`1w`/`1mo` -> `prices_daily`
 - `1m`/`5m`/`1h` -> `factor_agg_1m`/`factor_agg_5m`/`factor_agg_1h`
 - non-price metrics source: `factor_timeseries`
 - Optional alpha mode (`source=alpha`) resolves symbol universe from `alpha_signals` before metric fetch.

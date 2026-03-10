@@ -30,20 +30,26 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		return errors.New("redis client is not initialized")
 	}
 	// Redis is used as a latest-price cache, not an append-only stream.
-	if strings.ToLower(strings.TrimSpace(evt.EventType)) != "t" {
+	eventType := strings.ToLower(strings.TrimSpace(evt.EventType))
+	if !isCacheableEventType(eventType) {
 		return nil
 	}
 	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	if symbol == "" || evt.Price <= 0 {
 		return nil
 	}
+	source := strings.ToLower(strings.TrimSpace(evt.Source))
+	currency := strings.ToUpper(strings.TrimSpace(evt.Currency))
+	exchange := defaultExchangeForSource(evt)
+	quality := strings.TrimSpace(evt.Quality)
 
 	values := map[string]any{
-		"symbol":      evt.Symbol,
-		"exchange":    defaultExchangeForSource(evt),
-		"source":      evt.Source,
-		"currency":    strings.ToUpper(strings.TrimSpace(evt.Currency)),
-		"event_type":  evt.EventType,
+		"instrument_id": strings.TrimSpace(evt.InstrumentID),
+		"symbol":      symbol,
+		"exchange":    exchange,
+		"source":      source,
+		"currency":    currency,
+		"event_type":  eventType,
 		"event_time":  evt.EventTime,
 		"ingest_time": evt.IngestTime,
 		"sequence":    evt.Sequence,
@@ -51,7 +57,7 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		"size":        strconv.FormatFloat(evt.Size, 'f', -1, 64),
 		"bid":         strconv.FormatFloat(evt.Bid, 'f', -1, 64),
 		"ask":         strconv.FormatFloat(evt.Ask, 'f', -1, 64),
-		"quality":     evt.Quality,
+		"quality":     quality,
 	}
 
 	raw, err := r.client.HGet(ctx, r.Key, symbol).Result()
@@ -62,7 +68,11 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		prev := map[string]any{}
 		if jsonErr := json.Unmarshal([]byte(raw), &prev); jsonErr == nil {
 			prevEventTime := int64(toFloat(prev["event_time"]))
+			prevSeq := int64(toFloat(prev["sequence"]))
 			if prevEventTime > evt.EventTime {
+				return nil
+			}
+			if prevEventTime == evt.EventTime && prevSeq > evt.Sequence {
 				return nil
 			}
 		}
@@ -75,6 +85,15 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	return r.client.HSet(ctx, r.Key, symbol, packed).Err()
 }
 
+func isCacheableEventType(eventType string) bool {
+	switch strings.ToLower(strings.TrimSpace(eventType)) {
+	case "t", "q":
+		return true
+	default:
+		return false
+	}
+}
+
 func defaultExchangeForSource(evt connectors.MarketEvent) string {
 	if ex := strings.ToUpper(strings.TrimSpace(evt.Exchange)); ex != "" {
 		return ex
@@ -82,7 +101,7 @@ func defaultExchangeForSource(evt connectors.MarketEvent) string {
 	switch strings.ToLower(strings.TrimSpace(evt.Source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec", "economic":
+	case "alpaca", "nasdaq", "sec", "economic":
 		return "NASDAQ"
 	default:
 		return ""

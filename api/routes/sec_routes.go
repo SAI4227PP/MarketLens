@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"marketlens/data/engines/sec"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ var (
 	secEngineOnce sync.Once
 	secEngineInst *secengine.SECFinancialEngine
 	secUniverseJob = &secUniverseLoaderRuntime{}
+	secAutoIngestOnce sync.Once
 )
 
 type secUniverseLoaderRuntime struct {
@@ -56,8 +58,40 @@ func getSECEngine() *secengine.SECFinancialEngine {
 			FilingsTopic:        envOrDefault("SEC_FILINGS_TOPIC", "market.sec.filings"),
 		}
 		secEngineInst = secengine.NewSECFinancialEngineWithConfig(cfg)
+		startSECAutoIngestIfEnabled(secEngineInst)
 	})
 	return secEngineInst
+}
+
+func startSECAutoIngestIfEnabled(engine *secengine.SECFinancialEngine) {
+	secAutoIngestOnce.Do(func() {
+		if strings.ToLower(strings.TrimSpace(os.Getenv("SEC_AUTO_INGEST_ENABLED"))) != "true" {
+			return
+		}
+		workers := intEnvWithFallback(os.Getenv("SEC_AUTO_INGEST_WORKERS"), 20)
+		limit := intEnvWithFallback(os.Getenv("SEC_AUTO_INGEST_LIMIT"), 0)
+		interval := durationSecondsEnvOrDefault("SEC_AUTO_INGEST_INTERVAL_SECONDS", 86400)
+		if interval <= 0 {
+			interval = 86400
+		}
+		go func() {
+			ingestor := secengine.NewDailyFundamentalIngestor(engine)
+			ticker := time.NewTicker(interval * time.Second)
+			defer ticker.Stop()
+			for {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
+				summary, err := ingestor.Run(ctx, workers, limit)
+				cancel()
+				if err != nil {
+					log.Printf("sec auto-ingest failed: %v", err)
+				} else {
+					log.Printf("sec auto-ingest complete: total=%d succeeded=%d failed=%d rows=%d factors=%d",
+						summary.TotalSymbols, summary.Succeeded, summary.Failed, summary.RowsInserted, summary.FactorRowsInserted)
+				}
+				<-ticker.C
+			}
+		}()
+	})
 }
 
 func useSECFundamentalsEngine() bool {
@@ -94,7 +128,7 @@ func SECFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	from := r.URL.Query().Get("from")
 	to := r.URL.Query().Get("to")
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchFinancialsReported(ctx, symbol, from, to)
+		return e.FetchFinancialsReportedFromStore(ctx, symbol, from, to)
 	})
 }
 
@@ -108,7 +142,22 @@ func SECMetricHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchStockMetric(ctx, symbol)
+		return e.FetchStockMetricFromStore(ctx, symbol)
+	})
+}
+
+func SECEarningsHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbol, err := requireQuery(r, "symbol")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 50)
+	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
+		return e.FetchEarningsFromStore(ctx, symbol, limit)
 	})
 }
 
@@ -122,11 +171,11 @@ func SECCompanyProfileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchCompanyProfile(ctx, symbol)
+		return e.FetchCompanyProfileFromStore(ctx, symbol)
 	})
 }
 
-func SECBasicFinancialsHandler(w http.ResponseWriter, r *http.Request) {
+func SECRatiosHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
@@ -136,7 +185,7 @@ func SECBasicFinancialsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchBasicFinancials(ctx, symbol)
+		return e.FetchStockMetricFromStore(ctx, symbol)
 	})
 }
 

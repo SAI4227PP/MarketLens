@@ -441,7 +441,7 @@ Sample Kafka event payload (`market.sec.filings`):
 ### 5.10 Point-in-time price join for factors
 - factor snapshots use historical trade price as-of the factor date (filing date), not only latest price
 - primary lookup:
-- ClickHouse ticks table (`event_type='t'`, latest `event_time <= as_of_date`)
+- ClickHouse `prices_intraday` / `prices_daily` as-of price row at or before factor date
 - fallback:
 - Redis latest-price cache when historical tick is unavailable
 - this enables point-in-time factor accuracy (`PE_t = price_t / EPS_t`) for backtesting
@@ -479,10 +479,14 @@ Persistence adapter:
 ### 8.2 PostgreSQL
 - `market_data` table via `PostgresRecordStore`
 - upsert + payload hash dedupe
+- security master + fundamentals tables:
+- `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
 
 ### 8.3 ClickHouse
 - `rest_data` table via `ClickHouseRecordStore`
 - `JSONEachRow` ingestion for analytical queries
+- security master + fundamentals tables:
+- `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
 - `fundamentals_timeseries` table for historical facts
 - default table name configurable by `SEC_CLICKHOUSE_TIMESERIES_TABLE`
 - `fundamental_factors` table for screening/ranking
@@ -605,7 +609,6 @@ Read path in SEC engine:
 - parses `price` and computes market cap
 - fallback read keys also include provider-specific defaults:
 - `market.alpaca.latest_price`
-- `market.finnhub.latest_price`
 - `market.trades.latest`
 - `market.latest_price`
 
@@ -615,7 +618,6 @@ Environment keys:
 - realtime factor update throttle:
 - `SEC_REALTIME_FACTOR_MIN_INTERVAL_SECONDS` (default `30`)
 - writer-side defaults:
-- `FINNHUB_REDIS_LATEST_PRICE_KEY` (default `market.finnhub.latest_price`)
 - `ALPACA_REDIS_LATEST_PRICE_KEY` (default `market.alpaca.latest_price`)
 - SEC filing stream:
 - `SEC_KAFKA_BROKERS` (fallback `KAFKA_BROKERS`)

@@ -11,6 +11,8 @@ Primary objectives:
 
 Primary implementation:
 - [nse_connector.go](c:\MarketLens\data\connectors\nse_connector.go)
+- [security_master_universe.go](c:\MarketLens\data\connectors\security_master_universe.go)
+- [universe.go](c:\MarketLens\data\connectors\universe.go)
 - [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
 - [market_data_store.go](c:\MarketLens\data\storage\market_data_store.go)
 - [clickhouse_store.go](c:\MarketLens\data\storage\clickhouse_store.go)
@@ -24,6 +26,23 @@ Configuration object: `NSEConfig`
 - PostgreSQL DSN
 - ClickHouse endpoint/database/table
 - polling interval
+
+Universe source-of-truth:
+- stream poll universe is resolved from universal book tables:
+  - `instruments` (active symbols)
+  - `instrument_identifiers`
+  - `exchanges` (alias mapping)
+- NSE/BSE alias handling includes `NSE/XNSE` and `BSE/XBOM`.
+- manual `symbols` / `include_symbols` are constrained to universal-book symbols.
+- if resolved universe is empty, connector startup fails fast.
+
+Startup cache behavior:
+- security-master bootstrap checks Redis cache first, then local file snapshot cache, then PostgreSQL query.
+- cache key is derived from DSN + exchange aliases + `maxSymbols`.
+- TTL controlled by `SECURITY_MASTER_CACHE_TTL_SECONDS` (default `300`).
+- Redis cache address priority:
+  - `SECURITY_MASTER_CACHE_REDIS_ADDR`
+  - fallback: `REDIS_ADDR`, `ALPACA_REDIS_ADDR`, `NSE_REDIS_ADDR`
 
 Lifecycle:
 - `Next` starts `pollLoop` once
@@ -126,9 +145,22 @@ Persistence adapter:
 ### 6.1 Redis (hot cache)
 Implementation:
 - `RedisRecordStore.Save`
+- read-through request cache in `getJSONCached`
 
 Key format:
 - `market:nse:<category>:<endpoint>:<symbol>`
+- `md:req:v1:nse:<path>?<sorted_query_params>`
+
+Value:
+- `market:*` key stores persisted envelope (`exchange`, `currency`, payload metadata)
+- `md:req:*` key stores raw upstream JSON response bytes
+
+Retention:
+- TTL configurable via `RedisTTL`
+
+Read behavior:
+- `Fetch*` REST methods use Redis request-cache first and fallback to upstream on miss
+- polling stream path keeps direct `getJSON` fetch for freshness (`pollLoop`/`fetchIndexSnapshot`/`fetchQuote`)
 
 ### 6.2 PostgreSQL (durable relational store)
 Implementation:
@@ -159,6 +191,14 @@ Connector emits normalized `MarketEvent` and is compatible with Kafka stream pub
 
 Canonical topic expectation:
 - `eventType=q` -> `market.nse.quotes`
+- snapshot channel (canonical): `market.nse.snapshot`
+- raw replay channel: `market.nse.raw`
+- dead-letter channel: `market.nse.invalid`
+
+Websocket runtime behavior:
+- ingestor publishes connector events to Kafka first
+- `kafka_market_processor` consumes Kafka topics and fans out to state/cache/storage sinks
+- `KAFKA_BROKERS` is required when running `/v1/ws/nse/start`
 
 ## 9. Failure Modes and Mitigations
 - NSE `401/403` -> automatic warmup + retry
@@ -181,7 +221,17 @@ NSE REST Polling
        v
 NSEConnector (normalized MarketEvent)
        |
-       +--> Kafka (optional): market.nse.quotes
+       +--> Ingestor
+       |      |
+       |      +--> Kafka: market.nse.raw|quotes|snapshot|invalid
+       |              |
+       |              v
+       |        Kafka Market Processor
+       |              |
+       |              +--> MarketStateEngine -> WS clients (/v1/ws/market/stream)
+       |              +--> Redis latest cache
+       |              +--> Postgres bars (prices_intraday/prices_daily)
+       |              `--> ClickHouse stream sink
        |
        +--> CompositeStore
              |- Redis

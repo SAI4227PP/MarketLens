@@ -20,6 +20,17 @@ Market Data Connectors
 Ingestion + Normalization
         |
         v
+Kafka Topics (realtime + snapshot)
+        |
+        v
+Kafka Stream Processor
+        |
+        +--> Market State Engine -> /v1/ws/market/stream
+        +--> Redis latest cache
+        +--> Postgres bars (prices_intraday, prices_daily)
+        +--> ClickHouse tick sink
+        |
+        v
 ClickHouse Core Tables + Materialized Views
         |
         +--> Factor/Feature Layer (factor_snapshot, feature_store, rank tables)
@@ -87,14 +98,33 @@ Primary datasets include:
 - factor core: `fundamental_factors`, `factor_timeseries`, `factor_snapshot`
 - rank layer: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`, `factor_rank_snapshot`
 - feature/factor governance: `feature_definitions`, `feature_store`, `factor_definitions`, `factor_library_values`
-- returns/risk support: `daily_prices`, `daily_returns`
+- returns/risk support: `prices_daily`, `daily_returns`
 - research registry: `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`
-- macro/search/earnings: `macro_*`, `symbol_master`, `nasdaq_*`, `earnings_analytics`
+- macro/search/earnings: `macro_*`, `nasdaq_*`, `earnings_analytics`
+- security master/fundamentals: `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
 
 Scale/safety highlights:
 - `feature_store` partitioning: `(toYYYYMM(date), exchange)` for multi-exchange pruning
-- tick-table ensure path is concurrency-safe
+- intraday-bar table ensure path is concurrency-safe
 - AlphaLab graph materialization is budget-capped (`graph_budget`)
+
+Universal book and stream-subscription policy:
+- `exchanges`, `instruments`, and `instrument_identifiers` are the canonical universe source for realtime connectors.
+- Alpaca/Finnhub/NSE connector startup resolves subscription symbols from this universal book only.
+- If no active symbols are resolved for the provider exchange set, connector startup fails fast.
+- Realtime websocket runtime requires Kafka brokers (`KAFKA_BROKERS`) and runs Kafka-first fanout.
+- Manual `symbols` / `include_symbols` are constrained to symbols present in the universal book.
+- Exchange alias handling supports MIC/name variants (examples: `XNAS`/`NASDAQ`, `XNYS`/`NYSE`, `XASE`/`AMEX`, `ARCX`/`ARCA`).
+
+Redis request-cache policy for repeated REST reads:
+- Connectors now use read-through Redis caching before upstream REST calls for repeated requests.
+- Provider request cache key format:
+  - `md:req:v1:finnhub:<path>?<sorted_query_params>`
+  - `md:req:v1:nse:<path>?<sorted_query_params>`
+  - `md:req:v1:coingecko:<path>?<sorted_query_params>`
+- Cache TTL is connector-scoped via `RedisTTL`.
+- Persist cache path (`market:<provider>:<category>:<endpoint>:<symbol>`) remains active for storage-layer payload durability and dedupe.
+- NSE live poll loop keeps direct fetch behavior for market freshness; cached read path is used by explicit REST fetch methods.
 
 ## 7. API and Engine Docs
 Endpoint contracts are maintained in engine-specific docs to avoid README drift.

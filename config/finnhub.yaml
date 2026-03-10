@@ -5,9 +5,9 @@ finnhub:
   max_symbols: 50
   redis_addr: "localhost:6379"
   redis_ttl_seconds: 21600
-  postgres_dsn: "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
+  postgres_dsn: "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
   clickhouse_endpoint: "http://localhost:8123"
-  clickhouse_database: "finnhub_market"
+  clickhouse_database: "market_data"
   clickhouse_rest_table: "rest_data"
   symbol_mode: "all"
   symbols: []

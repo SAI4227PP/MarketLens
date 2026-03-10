@@ -7,6 +7,7 @@ import (
 
 // MarketEvent is the canonical event contract used across ingestion and feature pipelines.
 type MarketEvent struct {
+	InstrumentID string
 	Symbol     string
 	Source     string
 	Exchange   string
@@ -55,6 +56,7 @@ func StrictMarketPayload(evt MarketEvent, raw any) map[string]any {
 
 	return map[string]any{
 		"schemaVersion": "market_event_v1",
+		"instrument_id": evt.InstrumentID,
 		"symbol":        symbol,
 		"source":        source,
 		"exchange":      exchange,

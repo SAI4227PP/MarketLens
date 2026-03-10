@@ -46,11 +46,11 @@ Purpose:
 - standardize market data dimensions (`exchange`, `currency`, `symbol`)
 
 Current tables/components:
-- tick tables (`ticks` or split mode: `ticks_nse`, `ticks_nasdaq`, `ticks_other`)
-- `daily_prices`
+- `prices_intraday`
+- `prices_daily`
 - `daily_returns`
-- `symbol_master`
-- tick ingest via direct insert and Kafka pipeline
+- universal master: `instruments`, `instrument_identifiers`, `fundamentals`
+- bar ingest from normalized market events
 
 Status:
 - `Implemented`
@@ -124,13 +124,29 @@ Status:
 
 ### 4.1 Runtime component flow
 ```text
-Connectors (Finnhub / NSE / SEC / Economic)
+Security Master (Postgres)
+   -> loadSecurityMasterUniverse() + ResolveUniverseFromMaster()
+   -> universe split: websocket subset + snapshot subset
                 |
                 v
-ClickHouseRecordStore
-  - Save()      -> rest_data
-  - SaveTick()  -> tick tables (single or exchange-split)
-  - Setup()     -> tables, MVs, indexes, projections
+Realtime Connectors (Alpaca websocket, NSE poll)
+                |
+                v
+Ingestor
+  - raw events -> Kafka `market.<source>.raw`
+  - normalized events -> Kafka `market.<source>.trades|quotes|bars|meta`
+  - normalization rejects -> Kafka `market.<source>.invalid`
+  - snapshot poller -> Kafka `market.<source>.snapshot`
+                |
+                v
+Kafka Market Processor
+  - consumes trades/quotes/bars/meta/snapshot
+  - decode/validation/sink failures -> `market.<source>.invalid`
+                |
+                +--> MarketStateEngine -> WS clients (`/v1/ws/market/stream`)
+                +--> Redis latest cache
+                +--> Postgres bars (`prices_intraday`, `prices_daily`)
+                `--> ClickHouse stream sink
                 |
                 v
 ClickHouse Query Serving
@@ -158,7 +174,7 @@ ClickHouse Query Serving
 - Raw:
   - `rest_data`
 - Market normalized:
-  - tick tables + `daily_prices`, `daily_returns`, `symbol_master`
+  - `prices_intraday` + `prices_daily` + `daily_returns`, universal master (`instruments`, `instrument_identifiers`, `fundamentals`)
 - Features:
   - `factor_timeseries`, `asset_factors_daily`, `macro_features_daily`, `macro_signals_daily`
 - Factors/ranks:
@@ -183,13 +199,13 @@ ClickHouse Query Serving
 ## 5. Reference Dataflow (Target)
 
 ```text
-Data Sources (NSE, Finnhub, SEC, Economic, etc.)
+Data Sources (Alpaca websocket, NSE poll, SEC, Economic, REST connectors)
                 |
                 v
-L0 Raw Data (rest_data)
+L0 Raw Data (`rest_data`, Kafka `market.<source>.raw`)
                 |
                 v
-L1 Normalized Market Data (tick tables, daily_prices, daily_returns, symbol_master)
+L1 Normalized Market Data (Kafka normalized channels, prices_intraday, prices_daily, daily_returns, instruments, instrument_identifiers, fundamentals)
                 |
                 v
 L2 Feature Engineering (factor_timeseries, macro_features, asset_factors)
@@ -358,10 +374,10 @@ Purpose:
 - transform raw payloads into standardized market records
 
 Current implementation:
-- tick tables (`ticks` single mode, or exchange-split tables)
-- `daily_prices`
+- `prices_intraday`
+- `prices_daily`
 - `daily_returns`
-- `symbol_master`
+- universal master: `instruments`, `instrument_identifiers`, `fundamentals`
 
 Example normalized row:
 - `exchange=NASDAQ`, `symbol=AAPL`, `price=190`, `currency=USD`
@@ -439,7 +455,7 @@ Risk tasks:
                     |
                     v
          NORMALIZED MARKET DATA
-      tick tables | daily_prices | daily_returns
+  prices_intraday | prices_daily | daily_returns
                     |
                     v
           FEATURE ENGINEERING

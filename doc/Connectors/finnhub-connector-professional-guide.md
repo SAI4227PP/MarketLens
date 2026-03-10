@@ -1,273 +1,105 @@
 # Finnhub Connector Professional Guide
 
-## 1. Scope and Objectives
-This document specifies the current implementation of Finnhub integration in `MarketLens`.
+## 1. Scope
+This document specifies the current Finnhub integration in `MarketLens`.
 
-Primary objectives:
-- low-latency real-time trade intake over WebSocket
-- normalized event contract compatibility across providers
-- deterministic REST persistence to Redis, PostgreSQL, and ClickHouse
-- source-isolated Kafka topic routing compatibility
+Current role:
+- **REST-only** connector for fundamentals/news/insider/economic datasets.
+- No realtime trade/quote/bar websocket ingestion from Finnhub.
+- Realtime market-data pipeline is sourced from Alpaca/NSE.
 
 Primary implementation:
 - [finnhub_connector.go](c:\MarketLens\data\connectors\finnhub_connector.go)
+- [finnhub_routes.go](c:\MarketLens\api\routes\finnhub_routes.go)
 - [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
 - [market_data_store.go](c:\MarketLens\data\storage\market_data_store.go)
 - [clickhouse_store.go](c:\MarketLens\data\storage\clickhouse_store.go)
-- [kafka_stream.go](c:\MarketLens\data\streaming\kafka_stream.go)
-- [finnhub.yaml](c:\MarketLens\config\finnhub.yaml)
-- [postgres-init.sql](c:\MarketLens\config\postgres-init.sql)
 
-## 2. Control Plane and Data Plane
-### 2.1 Control Plane
+## 2. Configuration Model
 Configuration object: `FinnhubConfig`
-- stream endpoint
-- REST endpoint
-- API token
-- symbol universe + max symbol cap
-- Redis/TTL settings
-- PostgreSQL DSN
-- ClickHouse endpoint/database/table
+- `RESTEndpoint`
+- `APIToken`
+- `RESTRequestsPerSec`
+- `RedisAddr`, `RedisTTL`
+- `PostgresDSN`
+- `ClickHouseEndpoint`, `ClickHouseDatabase`, `ClickHouseRestTable`
 
-Connection lifecycle:
-- `connectIfNeeded` establishes stream session and subscribes universe
-- `readLoop` consumes continuously with reconnect backoff
-- `heartbeatLoop` enforces liveness with periodic ping
-- `Close` performs idempotent shutdown
+Notes:
+- Stream endpoint / subscription universe fields were removed from active behavior.
+- `Next(ctx)` returns a disabled error for realtime usage.
 
-### 2.2 Data Plane
-WebSocket:
-- endpoint: `wss://ws.finnhub.io?token=<API_TOKEN>`
-- accepted envelope: `{ "type":"trade", "data":[...] }`
-- mapped canonical event type: `t`
-
-REST:
-- endpoint base: `https://finnhub.io/api/v1`
-- successful REST payloads are persisted through `RecordStore`
-- `/quote` is persisted using strict canonical payload shape (`eventType = q`)
-
-## 3. Canonical Event Contract
-Shared provider-neutral fields:
-- `symbol`
-- `source`
-- `exchange`
-- `currency`
-- `event_type`
-- `event_time`
-- `ingest_time`
-- `sequence`
-- `price`
-- `size`
-- `bid`
-- `ask`
-- `quality`
-
-Contract source:
-- [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
-
-Strict persisted payload:
-- built via `StrictMarketPayload(evt, raw)`
-- schema version: `market_event_v1`
-- required normalized keys: `symbol, source, exchange, currency, eventType, eventTime, ingestTime, sequence, price, size, bid, ask, quality, raw`
-
-Finnhub mapping notes:
-- `source = "finnhub"`
-- `event_type = "t"` for websocket trades
-- `bid/ask = 0` for trade-only websocket payloads
-
-### 3.1 Sample responses
-Strict trade payload (websocket, persisted):
-```json
-{
-  "schemaVersion": "market_event_v1",
-  "symbol": "AAPL",
-  "source": "finnhub",
-  "exchange": "NASDAQ",
-  "currency": "USD",
-  "eventType": "t",
-  "eventTime": 1773110400123,
-  "ingestTime": 1773110400180,
-  "sequence": 9934102,
-  "price": 221.37,
-  "size": 100,
-  "bid": 0,
-  "ask": 0,
-  "quality": "live",
-  "raw": {
-    "s": "AAPL",
-    "p": 221.37,
-    "v": 100,
-    "t": 1773110400123,
-    "x": "NASDAQ"
-  }
-}
-```
-
-Strict quote payload (REST `/quote`, persisted):
-```json
-{
-  "schemaVersion": "market_event_v1",
-  "symbol": "MSFT",
-  "source": "finnhub",
-  "exchange": "NASDAQ",
-  "currency": "USD",
-  "eventType": "q",
-  "eventTime": 1773110410000,
-  "ingestTime": 1773110410000,
-  "sequence": 9934201,
-  "price": 417.82,
-  "size": 0,
-  "bid": 0,
-  "ask": 0,
-  "quality": "snapshot",
-  "raw": {
-    "c": 417.82,
-    "h": 420.01,
-    "l": 413.12,
-    "o": 415.44,
-    "pc": 416.19,
-    "exchange": "NASDAQ",
-    "currency": "USD"
-  }
-}
-```
-
-## 4. Supported REST Surface (Persisted)
-### 4.1 Fundamentals and Valuation
+## 3. Supported REST Surface (Persisted)
+### 3.1 Fundamentals and Valuation
 - `/stock/financials-reported`
 - `/stock/metric`
 - `/company/profile2`
 - `/company/basic-financials`
 
-### 4.2 Earnings
+### 3.2 Earnings
 - `/calendar/earnings`
 - `/stock/earnings`
 - `/stock/earnings-estimate`
 
-### 4.3 Analyst
+### 3.3 Analyst
 - `/stock/recommendation`
 - `/stock/price-target`
 
-### 4.4 News and Sentiment
+### 3.4 News and Sentiment
 - `/news`
 - `/company-news`
 - `/news-sentiment`
 
-### 4.5 Insider
+### 3.5 Insider
 - `/stock/insider-transactions`
 - `/stock/insider-sentiment`
 
-### 4.6 Macro/Economic
+### 3.6 Macro/Economic
 - `/economic`
 
-## 5. Persistence Topology
+## 4. Persistence Topology
 Persistence adapter:
-- `CompositeStore` writes to Redis, PostgreSQL, and ClickHouse sequentially.
+- `CompositeStore` writes to Redis, PostgreSQL, and ClickHouse.
 
-### 5.1 Redis (hot cache)
-Implementation:
-- `RedisRecordStore.Save`
-
-Key format:
+Redis keys:
 - `market:finnhub:<category>:<endpoint>:<symbol>`
+- request-cache: `md:req:v1:finnhub:<path>?<sorted_query_params>`
 
-Value:
-- JSON envelope with metadata, payload, and payload hash
-
-Retention:
-- TTL configurable via `RedisTTL`
-
-### 5.2 PostgreSQL (durable relational store)
-Implementation:
-- `PostgresRecordStore.Save`
-
-Database/table:
+PostgreSQL:
 - database: `market_data`
 - table: `market_data`
+- upsert key: `(provider, category, endpoint, symbol)`
 
-Write semantics:
-- `INSERT ... ON CONFLICT ... DO UPDATE`
-- uniqueness key: `(provider, category, endpoint, symbol)`
-- dedupe by `payload_hash`
-
-### 5.3 ClickHouse (analytics store)
-Implementation:
-- `ClickHouseRecordStore.Save`
-
-Database/table:
+ClickHouse:
 - database: `market_data`
-- table: `rest_data`
+- table: `rest_data` (default)
 
-Write semantics:
-- `JSONEachRow` inserts for fast analytical retrieval
+Payload write shape:
+- connector persists JSON as `{ "exchange": "...", "currency": "...", "payload": <upstream_response> }`.
 
-## 6. Kafka Interoperability
-Connector does not publish directly; normalized `MarketEvent` is compatible with:
-- `KafkaStream.Publish` in [kafka_stream.go](c:\MarketLens\data\streaming\kafka_stream.go)
+## 5. API Routes
+Finnhub REST routes are available under `/v1/finnhub/*` via:
+- [finnhub_routes.go](c:\MarketLens\api\routes\finnhub_routes.go)
 
-Canonical topics:
-- `market.finnhub.trades`
-- `market.finnhub.quotes`
-- `market.finnhub.bars`
-- `market.finnhub.meta`
+There are no active Finnhub realtime websocket control routes in `router.go`.
 
-Current stream mapping:
-- `event_type=t` -> `market.finnhub.trades`
-- `event_type=q` (REST quote snapshots) -> `market.finnhub.quotes`
+## 6. Operational Notes
+- Missing `FINNHUB_API_TOKEN` causes connector initialization failure.
+- REST errors (4xx/5xx) are propagated per endpoint.
+- Redis request-cache can satisfy repeated calls within TTL.
 
-## 7. Reliability Characteristics
-- reconnect loop on stream read failure
-- heartbeat ping for dead-peer detection
-- bounded in-memory channels for events/errors
-- atomic sequence monotonicity
-- graceful close with connector/store cleanup
-
-Current storage policy:
-- strict persistence for supported REST endpoints
-- persistence failures are returned to caller
-- quote endpoint fetch persists by design using strict canonical payload
-
-## 8. Failure Modes and Mitigations
-- missing token -> startup/runtime error
-- websocket disconnect -> reconnect with fixed delay
-- REST 4xx/5xx -> propagated endpoint-status error
-- Redis write failure -> propagated
-- PostgreSQL/ClickHouse init failure -> connector initialization error
-
-## 9. Security and Secret Handling
-- token is injected at runtime
-- no credentials hardcoded in connector logic
-- use env/config for API tokens and DSNs
-
-## 10. Operations
-Infrastructure dependency:
-- [docker-compose.yml](c:\MarketLens\docker-compose.yml)
-
-Core checks:
-- websocket trade throughput and reconnect rate
-- REST latency and error rate by endpoint
-- Redis write success and dedupe effectiveness
-- PostgreSQL upsert latency/conflict stats
-- ClickHouse insert latency/failure rate
-
-## 11. Dataflow
-```text
-Finnhub WebSocket
-       |
-       v
-Kafka
-market.finnhub.trades
-```
-
+## 7. Dataflow
 ```text
 Finnhub REST
-       |
-       v
-MarketDataStore
-       |
- +----------------+
- | Redis Cache    |
- | PostgreSQL     |
- | ClickHouse     |
- +----------------+
+     |
+     v
+FinnhubConnector (REST-only)
+     |
+     v
+CompositeStore
+  |      |      |
+  v      v      v
+Redis  Postgres ClickHouse
 ```
+
+Realtime dataflow is separate:
+- Alpaca/NSE connector -> Kafka -> Market processor -> Redis/ClickHouse/Postgres -> WS clients.
