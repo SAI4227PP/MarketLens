@@ -760,3 +760,14 @@ func runtimeProcessorMetrics(processor *streaming.KafkaMarketProcessor) map[stri
 	}
 	return processor.Metrics()
 }
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
