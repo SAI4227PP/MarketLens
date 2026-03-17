@@ -521,40 +521,6 @@ LIMIT 1;
 	return out, true, nil
 }
 
-func normalizeRecordDimensions(record MarketDataRecord) (string, string, string) {
-	rawSymbol := strings.TrimSpace(record.Symbol)
-	exchange := ""
-	symbol := strings.ToUpper(rawSymbol)
-	if idx := strings.Index(rawSymbol, ":"); idx > 0 && idx < len(rawSymbol)-1 {
-		exchange = strings.ToUpper(strings.TrimSpace(rawSymbol[:idx]))
-		symbol = strings.ToUpper(strings.TrimSpace(rawSymbol[idx+1:]))
-	}
-	currency := ""
-	if len(record.Payload) > 0 {
-		var payload map[string]any
-		if err := json.Unmarshal(record.Payload, &payload); err == nil {
-			if exchange == "" {
-				if v, ok := payload["exchange"].(string); ok {
-					exchange = strings.ToUpper(strings.TrimSpace(v))
-				}
-			}
-			if v, ok := payload["currency"].(string); ok {
-				currency = strings.ToUpper(strings.TrimSpace(v))
-			}
-		}
-	}
-	if exchange == "" {
-		exchange = defaultExchangeFromSource(record.Provider)
-	}
-	if currency == "" {
-		currency = defaultCurrencyFromExchange(exchange)
-	}
-	if currency == "" {
-		currency = defaultCurrencyFromSource(record.Provider)
-	}
-	return exchange, currency, symbol
-}
-
 func valueOrZero(v *float64) float64 {
 	if v == nil {
 		return 0
