@@ -98,7 +98,7 @@ services:
       - marketlens_internal
 
   kafka:
-    image: bitnami/kafka:3.7
+    image: bitnami/kafka:latest
     restart: unless-stopped
     ports:
       - "9092:9092"

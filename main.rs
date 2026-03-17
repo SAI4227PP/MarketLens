@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 #[path = "analysis/correlation_analysis.rs"]
 mod correlation_analysis;
 #[path = "analysis/liquidity_analysis.rs"]
