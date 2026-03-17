@@ -87,7 +87,9 @@ fn main() {
             let write = ch.insert_tick(
                 &ClickhouseTick {
                     symbol: tick.symbol.clone(),
+                    exchange: "XNAS".to_string(),
                     source: "rust_analytics".to_string(),
+                    currency: "USD".to_string(),
                     event_type: event_type.to_string(),
                     event_time: now_ms,
                     ingest_time: now_ms,

@@ -60,8 +60,8 @@ impl AnalysisService {
     }
 
     pub fn on_tick(&mut self, tick: TickInput) -> AnalysisSnapshot {
-        let volatility = None;
-        let momentum = None;
+        let volatility: Option<VolatilitySignal> = None;
+        let momentum: Option<MomentumSignal> = None;
 
         let abs_ret = if let Some(last) = self.last_price {
             (tick.price / last).ln().abs()
