@@ -46,7 +46,7 @@ services:
       - marketlens_internal
       - marketlens_edge
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost/health | grep -q ok"]
+      test: ["CMD-SHELL", "wget -q --spider http://localhost/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -54,7 +54,13 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
-    command: tunnel --no-autoupdate run --token eyJhIjoiN2EyZjlkZTU1OWNjYjY4YmE4Y2EwZWFiOTU0ZmYxN2MiLCJ0IjoiOGJhN2YyYmUtYzFiOS00NzY0LTliYTItMGU0NTBmM2MwYWI5IiwicyI6IlB2NEF1SGxCQVZtWCtKaEtpd1NKampKQWxyQVc0dnpMcngyOElmbU83eEk9In0=
+    command: tunnel --no-autoupdate --metrics 0.0.0.0:2000 run --token eyJhIjoiN2EyZjlkZTU1OWNjYjY4YmE4Y2EwZWFiOTU0ZmYxN2MiLCJ0IjoiOGJhN2YyYmUtYzFiOS00NzY0LTliYTItMGU0NTBmM2MwYWI5IiwicyI6IlB2NEF1SGxCQVZtWCtKaEtpd1NKampKQWxyQVc0dnpMcngyOElmbU83eEk9In0=
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:2000/ready | grep -q OK"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
     depends_on:
       nginx:
         condition: service_healthy
