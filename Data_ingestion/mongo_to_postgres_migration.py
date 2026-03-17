@@ -148,7 +148,7 @@ def pick_field(doc: Dict[str, Any], profile: Dict[str, Any], key: str) -> Any:
 
 
 def iter_collection(coll, batch_size: int) -> Iterable[Dict[str, Any]]:
-    for doc in coll.find({}, no_cursor_timeout=True).batch_size(batch_size):
+    for doc in coll.find({}).batch_size(batch_size):
         yield doc
 
 
