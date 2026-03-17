@@ -162,10 +162,19 @@ func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q strin
 	COALESCE(i.country, f.country, '') AS country,
 	COALESCE(f.sector, '') AS sector,
 	'' AS industry,
-	COALESCE(f.market_cap, 0) AS market_cap
+	COALESCE(f.market_cap, 0) AS market_cap,
+	to_jsonb(i) AS instrument,
+	CASE WHEN ii.instrument_id IS NULL THEN NULL ELSE to_jsonb(ii) END AS instrument_identifiers,
+	CASE WHEN ex.exchange_id IS NULL THEN NULL ELSE to_jsonb(ex) END AS exchange_record
 FROM instruments i
 LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+	SELECT e.*
+	FROM exchanges e
+	WHERE e.exchange_id = COALESCE(NULLIF(i.exchange_id, ''), NULLIF(i.exchange, ''))
+	LIMIT 1
+) ex ON TRUE
 WHERE i.active = TRUE
 AND (
 	i.symbol ILIKE '%' || $1 || '%'
@@ -196,29 +205,62 @@ LIMIT $2`
 	out := make([]map[string]any, 0, limit)
 	for rows.Next() {
 		var (
-			symbol    string
-			name      string
-			typeName  string
-			exchange  string
-			currency  string
-			country   string
-			sector    string
-			industry  string
-			marketCap float64
+			symbol             string
+			name               string
+			typeName           string
+			exchange           string
+			currency           string
+			country            string
+			sector             string
+			industry           string
+			marketCap          float64
+			instrumentJSON     []byte
+			identifiersJSON    []byte
+			exchangeRecordJSON []byte
 		)
-		if err := rows.Scan(&symbol, &name, &typeName, &exchange, &currency, &country, &sector, &industry, &marketCap); err != nil {
+		if err := rows.Scan(
+			&symbol,
+			&name,
+			&typeName,
+			&exchange,
+			&currency,
+			&country,
+			&sector,
+			&industry,
+			&marketCap,
+			&instrumentJSON,
+			&identifiersJSON,
+			&exchangeRecordJSON,
+		); err != nil {
 			return nil, fmt.Errorf("postgres scan failed: %w", err)
 		}
+
+		instrument, err := decodeJSONMap(instrumentJSON)
+		if err != nil {
+			return nil, fmt.Errorf("postgres instrument decode failed: %w", err)
+		}
+		identifiers, err := decodeJSONMap(identifiersJSON)
+		if err != nil {
+			return nil, fmt.Errorf("postgres identifiers decode failed: %w", err)
+		}
+		exchangeRecord, err := decodeJSONMap(exchangeRecordJSON)
+		if err != nil {
+			return nil, fmt.Errorf("postgres exchange decode failed: %w", err)
+		}
+
 		out = append(out, map[string]any{
-			"symbol":     symbol,
-			"name":       name,
-			"type":       typeName,
-			"exchange":   exchange,
-			"currency":   currency,
-			"country":    country,
-			"sector":     sector,
-			"industry":   industry,
-			"market_cap": marketCap,
+			"symbol":                 symbol,
+			"name":                   name,
+			"type":                   typeName,
+			"exchange":               exchange,
+			"currency":               currency,
+			"country":                country,
+			"sector":                 sector,
+			"industry":               industry,
+			"market_cap":             marketCap,
+			"instrument":             instrument,
+			"instrument_identifiers": identifiers,
+			"exchange_record":        exchangeRecord,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -227,6 +269,16 @@ LIMIT $2`
 	return out, nil
 }
 
+func decodeJSONMap(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(s.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
