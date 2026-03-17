@@ -1310,3 +1310,98 @@ html[data-theme="dark"] .top-nav-icon-btn:hover {
 }
 
 
+
+/* Overview card refresh: chart + icon rows */
+.overview-mini-chart {
+  border: 1px solid #27303d;
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 8px;
+  padding: 10px 10px 6px;
+  background: linear-gradient(180deg, #0f151f 0%, #0c1118 100%);
+}
+
+.overview-line-chart {
+  width: 100%;
+  height: 165px;
+  display: block;
+}
+
+.overview-chart-axis {
+  display: flex;
+  justify-content: space-between;
+  color: #9aa8be;
+  font-size: 0.78rem;
+  padding: 2px 2px 4px;
+}
+
+.overview-range-tabs {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.overview-range-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #aab8cb;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.overview-range-tab.active {
+  border-color: #3f4c61;
+  background: #252f3e;
+  color: #f4f8ff;
+}
+
+.overview-quote-row {
+  align-items: center;
+}
+
+.overview-quote-row.active {
+  background: linear-gradient(90deg, rgba(33, 47, 43, 0.7), rgba(17, 26, 23, 0.3));
+}
+
+.overview-quote-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.quote-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #0d121a;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.quote-icon.tone-amber { background: #f2b645; }
+.quote-icon.tone-red { background: #e55757; }
+.quote-icon.tone-blue { background: #4fa2e6; }
+.quote-icon.tone-white { background: #e9edf3; }
+.quote-icon.tone-cyan { background: #4ad1d8; }
+.quote-icon.tone-orange { background: #f18a4a; }
+.quote-icon.tone-green { background: #6dcf78; }
+
+.overview-quote-row .sym-dot {
+  color: #b4c2d5;
+  margin-left: 1px;
+}
+
+@media (max-width: 760px) {
+  .overview-range-tabs {
+    overflow-x: auto;
+    white-space: nowrap;
+    padding-bottom: 2px;
+  }
+}
