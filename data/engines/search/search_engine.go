@@ -10,11 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type SearchEngineConfig struct {
 	ClickHouseEndpoint string
 	ClickHouseDatabase string
+	PostgresDSN        string
 	RequestTimeout     time.Duration
 }
 
@@ -39,7 +42,7 @@ func NewSearchEngineWithConfig(cfg SearchEngineConfig) *SearchEngine {
 		IdleConnTimeout:     90 * time.Second,
 	}
 	return &SearchEngine{
-		cfg:    cfg,
+		cfg: cfg,
 		client: &http.Client{
 			Timeout:   cfg.RequestTimeout,
 			Transport: transport,
@@ -59,15 +62,13 @@ func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int) (
 		limit = 100
 	}
 
-	// Universal master search path:
-	// instruments + fundamentals + instrument_identifiers
-	rows, err := s.searchSecurityMaster(ctx, q, limit)
+	// Search is sourced from PostgreSQL security-master tables only.
+	rows, err := s.searchSecurityMasterPostgres(ctx, q, limit)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("postgres search failed: %w", err)
 	}
-
 	return map[string]any{
-		"source":  "clickhouse",
+		"source":  "postgres",
 		"query":   q,
 		"count":   len(rows),
 		"results": rows,
@@ -140,6 +141,92 @@ FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.C
 	}, limit)
 }
 
+func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q string, limit int) ([]map[string]any, error) {
+	dsn := strings.TrimSpace(s.cfg.PostgresDSN)
+	if dsn == "" {
+		return nil, errors.New("postgres dsn is not configured")
+	}
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("postgres connect failed: %w", err)
+	}
+	defer pool.Close()
+
+	sql := `SELECT
+	i.symbol,
+	COALESCE(f.name, i.name) AS name,
+	COALESCE(i.asset_class, '') AS type,
+	COALESCE(i.exchange, '') AS exchange,
+	COALESCE(f.currency, '') AS currency,
+	COALESCE(i.country, f.country, '') AS country,
+	COALESCE(f.sector, '') AS sector,
+	'' AS industry,
+	COALESCE(f.market_cap, 0) AS market_cap
+FROM instruments i
+LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
+LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+WHERE i.active = TRUE
+AND (
+	i.symbol ILIKE '%' || $1 || '%'
+	OR COALESCE(f.name, i.name) ILIKE '%' || $1 || '%'
+	OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.figi, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.reuters_ticker, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.sedol, '')) = UPPER($1)
+	OR UPPER(i.instrument_id) = UPPER($1)
+)
+ORDER BY
+	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 0 ELSE 1 END,
+	CASE WHEN LOWER(i.symbol) LIKE LOWER($1) || '%' THEN 0 ELSE 1 END,
+	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 0 ELSE 1 END,
+	COALESCE(f.market_cap, 0) DESC,
+	i.symbol ASC
+LIMIT $2`
+
+	rows, err := pool.Query(ctx, sql, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("postgres query failed: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			symbol    string
+			name      string
+			typeName  string
+			exchange  string
+			currency  string
+			country   string
+			sector    string
+			industry  string
+			marketCap float64
+		)
+		if err := rows.Scan(&symbol, &name, &typeName, &exchange, &currency, &country, &sector, &industry, &marketCap); err != nil {
+			return nil, fmt.Errorf("postgres scan failed: %w", err)
+		}
+		out = append(out, map[string]any{
+			"symbol":     symbol,
+			"name":       name,
+			"type":       typeName,
+			"exchange":   exchange,
+			"currency":   currency,
+			"country":    country,
+			"sector":     sector,
+			"industry":   industry,
+			"market_cap": marketCap,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres rows error: %w", err)
+	}
+	return out, nil
+}
+
 func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(s.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
@@ -183,3 +270,4 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
+

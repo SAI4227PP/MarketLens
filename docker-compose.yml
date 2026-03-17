@@ -20,6 +20,8 @@ services:
       - FINNHUB_CLICKHOUSE_DATABASE=finnhub_market
       - COINGECKO_CLICKHOUSE_ENDPOINT=http://clickhouse:8123
       - COINGECKO_CLICKHOUSE_DATABASE=coingecko_market
+      - MARKET_DATA_POSTGRES_DSN=postgres://marketlens:marketlens@postgres:5432/market_data?sslmode=disable
+      - SEARCH_POSTGRES_DSN=postgres://marketlens:marketlens@postgres:5432/market_data?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
