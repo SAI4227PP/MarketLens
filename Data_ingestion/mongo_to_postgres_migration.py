@@ -62,6 +62,25 @@ def to_text(v: Any) -> str:
     return str(v).strip()
 
 
+def to_limited_text(v: Any, max_len: int) -> Optional[str]:
+    s = to_text(v)
+    if not s:
+        return None
+    return s[:max_len]
+
+
+def normalize_exchange(v: Any, instrument_id: str, max_len: int = 16) -> Optional[str]:
+    s = to_text(v)
+    if not s:
+        return None
+    if len(s) <= max_len:
+        return s
+    prefix = to_text(instrument_id.split(":", 1)[0] if ":" in instrument_id else "")
+    if prefix and len(prefix) <= max_len:
+        return prefix
+    return s[:max_len]
+
+
 def to_float(v: Any) -> Optional[float]:
     if v is None:
         return None
@@ -392,10 +411,10 @@ def migrate_fundamentals(cur, mdb, batch_size: int) -> int:
         if not isinstance(profile, dict):
             profile = {}
         name = pick_field(d, profile, "name")
-        ticker = pick_field(d, profile, "ticker")
+        ticker = to_limited_text(pick_field(d, profile, "ticker"), 32)
         country = pick_field(d, profile, "country")
-        currency = pick_field(d, profile, "currency")
-        exchange = pick_field(d, profile, "exchange")
+        currency = to_limited_text(pick_field(d, profile, "currency"), 8)
+        exchange = normalize_exchange(pick_field(d, profile, "exchange"), instrument_id, 16)
         sector = pick_field(d, profile, "sector")
         ipo_date = to_date(pick_field(d, profile, "ipo_date"))
         logo = pick_field(d, profile, "logo")
