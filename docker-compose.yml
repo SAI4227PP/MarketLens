@@ -58,6 +58,8 @@ services:
       - 1.1.1.1
       - 1.0.0.1
       - 8.8.8.8
+    dns_opt:
+      - use-vc
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:2000/ready | grep -q OK"]
       interval: 15s
