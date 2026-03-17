@@ -1,0 +1,17 @@
+import { apiGet } from "@/lib/api/client";
+
+export const endpoints = {
+  health: () => apiGet<string>("/health"),
+  macroRegime: (market = "NASDAQ") =>
+    apiGet<unknown>("/v1/macro/regime", { market }),
+  screener: (exchange = "NASDAQ", limit = 20) =>
+    apiGet<unknown>("/v1/screener", { exchange, limit }),
+  correlation: (a = "AAPL", b = "MSFT", exchange = "NASDAQ") =>
+    apiGet<unknown>("/v1/correlation", { symbol_a: a, symbol_b: b, exchange }),
+  alphaSignals: (symbol = "AAPL", exchange = "NASDAQ") =>
+    apiGet<unknown>("/v1/alpha/signals", { symbol, exchange }),
+  portfolioRisk: (symbols = "AAPL,MSFT,NVDA") =>
+    apiGet<unknown>("/v1/portfolio/risk", { symbols }),
+  backtestDecay: (factor = "quality") =>
+    apiGet<unknown>("/v1/backtest/decay", { factor })
+};
