@@ -478,9 +478,20 @@ Persistence adapter:
 
 ### 8.2 PostgreSQL
 - `market_data` table via `PostgresRecordStore`
-- upsert + payload hash dedupe
+- upsert dimensions: `(provider, category, endpoint, exchange, symbol)`
+- payload hash dedupe and JSON shape guard (`payload` must be object/array)
 - security master + fundamentals tables:
 - `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
+- `instruments.exchange_id` is canonical (FK), `instruments.exchange` is denormalized cache/display
+- India compatibility: `instrument_identifiers.bse_code` and optional India/ETF/index JSON blocks in `fundamentals` with type checks
+- retention helpers in bootstrap SQL:
+- `cleanup_old_price_partitions(retention_months)` for price partitions
+- `cleanup_market_data(retention_days)` for raw payload retention
+- BRIN indexes for large partitioned bar scans:
+- `idx_prices_intraday_brin` on `prices_intraday(bar_time)`
+- `idx_prices_daily_brin` on `prices_daily(trade_date)`
+- optional future tuning (not enabled by default):
+- `ALTER TABLE prices_intraday SET (autovacuum_vacuum_scale_factor = 0.01);`
 
 ### 8.3 ClickHouse
 - `rest_data` table via `ClickHouseRecordStore`

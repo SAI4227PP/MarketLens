@@ -38,6 +38,7 @@ Universe source-of-truth:
 
 Startup cache behavior:
 - security-master bootstrap checks Redis cache first, then local file snapshot cache, then PostgreSQL query.
+- PostgreSQL universe resolution prefers `instruments.exchange_id` (fallback `instruments.exchange`) and uses `instrument_identifiers.exchange_ticker` with `bse_code` fallback for India symbols.
 - cache key is derived from DSN + exchange aliases + `maxSymbols`.
 - TTL controlled by `SECURITY_MASTER_CACHE_TTL_SECONDS` (default `300`).
 - Redis cache address priority:
@@ -169,6 +170,7 @@ Implementation:
 Defaults:
 - database: `market_data`
 - table: `market_data`
+- upsert key dimensions: `(provider, category, endpoint, exchange, symbol)`
 
 ### 6.3 ClickHouse (analytics store)
 Implementation:

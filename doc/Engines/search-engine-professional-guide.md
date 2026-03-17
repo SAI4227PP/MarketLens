@@ -49,6 +49,9 @@ Legacy compatibility:
 
 Search indexes:
 - `idx_instruments_symbol` on `instruments.symbol`
+- `idx_instruments_symbol_active` on `instruments(symbol, active)`
+- `idx_instruments_active_search` on `instruments(symbol, popularity_score DESC)` with `active = TRUE`
+- `idx_instruments_sync` on `instruments(instrument_id, updated_at DESC)` for incremental sync paths
 - `idx_identifier_instrument_id` on `instrument_identifiers.instrument_id`
 - exchange and active indexes on `instruments` for universe filtering
 

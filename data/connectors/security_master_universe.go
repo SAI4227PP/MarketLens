@@ -67,26 +67,26 @@ func loadSecurityMasterUniverse(ctx context.Context, postgresDSN string, exchang
 	queryCtx, queryCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer queryCancel()
 
-	const q = `
+const q = `
 SELECT
     upper(trim(coalesce(i.instrument_id, ''))) AS instrument_id,
     upper(trim(coalesce(i.symbol, ''))) AS symbol,
-    upper(trim(coalesce(i.exchange, ex.exchange_id, ex.mic, ex.name, ''))) AS exchange,
+    upper(trim(coalesce(i.exchange_id, i.exchange, ex.exchange_id, ex.mic, ex.name, ''))) AS exchange,
     upper(trim(coalesce(f.currency, ''))) AS currency,
-    upper(trim(coalesce(ii.exchange_ticker, ''))) AS exchange_ticker
+    upper(trim(coalesce(ii.exchange_ticker, ii.bse_code, ''))) AS exchange_ticker
 FROM instruments i
 LEFT JOIN instrument_identifiers ii
     ON ii.instrument_id = i.instrument_id
 LEFT JOIN fundamentals f
     ON f.instrument_id = i.instrument_id
 LEFT JOIN exchanges ex
-    ON upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
-    OR upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.mic, '')))
-    OR upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.name, '')))
+    ON upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
+    OR upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.mic, '')))
+    OR upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.name, '')))
 WHERE
     i.active = TRUE
     AND (
-        upper(trim(coalesce(i.exchange, ''))) = ANY($1)
+        upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.exchange_id, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.mic, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.name, ''))) = ANY($1)

@@ -67,7 +67,8 @@ Redis keys:
 PostgreSQL:
 - database: `market_data`
 - table: `market_data`
-- upsert key: `(provider, category, endpoint, symbol)`
+- upsert key: `(provider, category, endpoint, exchange, symbol)`
+- payload constraint: `payload` must be JSON `object` or `array`
 
 ClickHouse:
 - database: `market_data`

@@ -103,6 +103,21 @@ Primary datasets include:
 - macro/search/earnings: `macro_*`, `nasdaq_*`, `earnings_analytics`
 - security master/fundamentals: `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
 
+PostgreSQL security-master notes:
+- `instruments.exchange_id` is the canonical exchange reference (FK to `exchanges.exchange_id`).
+- `instruments.exchange` is a denormalized cache/display field.
+- `instrument_identifiers` supports US + India identifiers, including `bse_code`.
+- API/sync indexes include:
+  - `idx_instruments_symbol_active` (`symbol, active`)
+  - `idx_instruments_active_search` (`symbol, popularity_score DESC` where `active = TRUE`)
+  - `idx_instruments_sync` (`instrument_id, updated_at DESC`)
+- `market_data` uniqueness dimensions are `(provider, category, endpoint, exchange, symbol)`.
+- `market_data.payload` accepts JSON `object` or `array` and is GIN-indexed for JSON queries.
+- `fundamentals.profile` is enforced as JSON `object` and is GIN-indexed.
+- time-series pruning/scans are optimized with BRIN indexes:
+  - `idx_prices_intraday_brin` on `prices_intraday(bar_time)`
+  - `idx_prices_daily_brin` on `prices_daily(trade_date)`
+
 Scale/safety highlights:
 - `feature_store` partitioning: `(toYYYYMM(date), exchange)` for multi-exchange pruning
 - intraday-bar table ensure path is concurrency-safe
@@ -110,6 +125,7 @@ Scale/safety highlights:
 
 Universal book and stream-subscription policy:
 - `exchanges`, `instruments`, and `instrument_identifiers` are the canonical universe source for realtime connectors.
+- universe resolution prefers `instruments.exchange_id` (fallback `instruments.exchange`) and identifier fallback `exchange_ticker -> bse_code` for India support.
 - Alpaca/Finnhub/NSE connector startup resolves subscription symbols from this universal book only.
 - If no active symbols are resolved for the provider exchange set, connector startup fails fast.
 - Realtime websocket runtime requires Kafka brokers (`KAFKA_BROKERS`) and runs Kafka-first fanout.
@@ -125,6 +141,12 @@ Redis request-cache policy for repeated REST reads:
 - Cache TTL is connector-scoped via `RedisTTL`.
 - Persist cache path (`market:<provider>:<category>:<endpoint>:<symbol>`) remains active for storage-layer payload durability and dedupe.
 - NSE live poll loop keeps direct fetch behavior for market freshness; cached read path is used by explicit REST fetch methods.
+
+PostgreSQL retention jobs:
+- `cleanup_old_price_partitions(retention_months default 36)` for monthly partition cleanup.
+- `cleanup_market_data(retention_days default 7)` for raw payload retention control.
+- optional future tuning (not enabled by default):
+  - `ALTER TABLE prices_intraday SET (autovacuum_vacuum_scale_factor = 0.01);`
 
 ## 7. API and Engine Docs
 Endpoint contracts are maintained in engine-specific docs to avoid README drift.
