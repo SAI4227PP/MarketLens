@@ -101,7 +101,7 @@ func NewKafkaMarketProcessor(
 			RequiredAcks:           kafka.RequireAll,
 			BatchSize:              1000,
 			BatchTimeout:           10 * time.Millisecond,
-			CompressionCodec:       kafka.Snappy,
+			Compression:            kafka.Snappy,
 			AllowAutoTopicCreation: true,
 			Async:                  true,
 		},

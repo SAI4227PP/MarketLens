@@ -4,17 +4,21 @@ FROM golang:1.22-alpine AS go-builder
 
 WORKDIR /src
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates
+
+ENV CGO_ENABLED=0 \
+    GOOS=linux \
+    GOARCH=amd64 \
+    GOFLAGS=-mod=mod
 
 COPY go.mod ./
-RUN GOFLAGS=-mod=mod go mod download
+RUN go mod download
 
 COPY api ./api
 COPY data ./data
 COPY research ./research
 COPY monitoring ./monitoring
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    GOFLAGS=-mod=mod go build -trimpath -ldflags="-s -w -buildid=" -o /out/marketlens-api ./api
+RUN go build -trimpath -ldflags="-s -w -buildid=" -o /out/marketlens-api ./api
 
 FROM rust:1.78-alpine AS rust-builder
 
@@ -23,6 +27,8 @@ RUN apk add --no-cache musl-dev pkgconfig
 
 COPY Cargo.toml ./
 COPY main.rs ./
+RUN cargo fetch
+
 COPY analysis ./analysis
 COPY data/storage ./data/storage
 COPY monitoring/latency_monitor.rs ./monitoring/latency_monitor.rs

@@ -305,15 +305,16 @@ func (f *EconomicEngine) FetchMacroRegime(ctx context.Context) (map[string]any, 
 		return nil, err
 	}
 
-	yieldSpread := extractNestedFloat(signals, "signals", "yieldSpread", "value")
-	inversion := extractNestedBool(signals, "signals", "yieldCurveInverted", "value")
-	inflationYoY := extractNestedFloat(signals, "signals", "inflationMomentum", "yoyPercent")
-	unemployment := extractNestedFloat(indicators, "indicators", "unemployment")
-	fedFunds := extractNestedFloat(indicators, "indicators", "fedFundsRate")
+	yieldSpread, yieldSpreadOK := extractNestedFloat(signals, "signals", "yieldSpread", "value")
+	inversion, inversionOK := extractNestedBool(signals, "signals", "yieldCurveInverted", "value")
+	inflationYoY, inflationYoYOK := extractNestedFloat(signals, "signals", "inflationMomentum", "yoyPercent")
+	unemployment, unemploymentOK := extractNestedFloat(indicators, "indicators", "unemployment")
+	fedFunds, fedFundsOK := extractNestedFloat(indicators, "indicators", "fedFundsRate")
 
 	growth := "neutral"
-	if u, ok := unemployment; ok {
-		switch {
+	if unemploymentOK {
+			u := unemployment
+			switch {
 		case u < 4.0:
 			growth = "expansion"
 		case u > 6.0:
@@ -323,8 +324,9 @@ func (f *EconomicEngine) FetchMacroRegime(ctx context.Context) (map[string]any, 
 		}
 	}
 	inflation := "moderate"
-	if inf, ok := inflationYoY; ok {
-		switch {
+	if inflationYoYOK {
+			inf := inflationYoY
+			switch {
 		case inf >= 4.0:
 			inflation = "high"
 		case inf <= 2.0:
@@ -334,8 +336,9 @@ func (f *EconomicEngine) FetchMacroRegime(ctx context.Context) (map[string]any, 
 		}
 	}
 	rates := "neutral"
-	if ff, ok := fedFunds; ok {
-		switch {
+	if fedFundsOK {
+			ff := fedFunds
+			switch {
 		case ff >= 4.0:
 			rates = "restrictive"
 		case ff <= 2.0:
@@ -345,14 +348,16 @@ func (f *EconomicEngine) FetchMacroRegime(ctx context.Context) (map[string]any, 
 		}
 	}
 	yieldCurve := "flat"
-	if inv, ok := inversion; ok {
-		if inv {
+	if inversionOK {
+			inv := inversion
+			if inv {
 			yieldCurve = "inverted"
 		} else {
 			yieldCurve = "normal"
 		}
-	} else if ys, ok := yieldSpread; ok {
-		if ys < 0 {
+	} else if yieldSpreadOK {
+			ys := yieldSpread
+			if ys < 0 {
 			yieldCurve = "inverted"
 		} else {
 			yieldCurve = "normal"
@@ -374,10 +379,10 @@ func (f *EconomicEngine) FetchMacroRegime(ctx context.Context) (map[string]any, 
 		"yieldCurve": yieldCurve,
 		"riskRegime": riskRegime,
 		"inputs": map[string]any{
-			"yieldSpread":   floatOrNilFromTuple(yieldSpread),
-			"inflationYoY":  floatOrNilFromTuple(inflationYoY),
-			"unemployment":  floatOrNilFromTuple(unemployment),
-			"fedFundsRate":  floatOrNilFromTuple(fedFunds),
+			"yieldSpread":   floatOrNilFromTuple(yieldSpread, yieldSpreadOK),
+			"inflationYoY":  floatOrNilFromTuple(inflationYoY, inflationYoYOK),
+			"unemployment":  floatOrNilFromTuple(unemployment, unemploymentOK),
+			"fedFundsRate":  floatOrNilFromTuple(fedFunds, fedFundsOK),
 		},
 	}
 	if err := f.persist(ctx, "macro", "/macro/regime", "macro", payload); err != nil {
