@@ -73,6 +73,7 @@ services:
         condition: service_healthy
     networks:
       - marketlens_internal
+      - marketlens_edge
 
   postgres:
     image: postgres:16-alpine
