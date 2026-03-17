@@ -31,6 +31,16 @@ from pymongo import MongoClient
 import psycopg2
 from psycopg2.extras import Json
 
+UNIQUE_IDENTIFIER_FIELDS = (
+    "bse_code",
+    "figi",
+    "isin",
+    "cusip",
+    "bloomberg_ticker",
+    "reuters_ticker",
+    "sedol",
+)
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Migrate MarketLens Mongo data into PostgreSQL.")
@@ -152,6 +162,26 @@ def iter_collection(coll, batch_size: int) -> Iterable[Dict[str, Any]]:
         yield doc
 
 
+def dedupe_identifier_uniques(cur, instrument_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = dict(fields)
+    for col in UNIQUE_IDENTIFIER_FIELDS:
+        val = cleaned.get(col)
+        if val is None:
+            continue
+        v = str(val).strip()
+        if not v:
+            cleaned[col] = None
+            continue
+        q = f"SELECT instrument_id FROM instrument_identifiers WHERE {col} = %s LIMIT 1"
+        cur.execute(q, (v,))
+        row = cur.fetchone()
+        if row and row[0] != instrument_id:
+            cleaned[col] = None
+        else:
+            cleaned[col] = v
+    return cleaned
+
+
 def migrate_exchanges(cur, mdb, batch_size: int) -> int:
     coll = mdb["exchanges"]
     n = 0
@@ -266,18 +296,29 @@ def migrate_identifiers(cur, mdb, batch_size: int) -> int:
         instrument_id = (d.get("instrument_id") or "").strip()
         if not instrument_id:
             continue
+        fields = {
+            "exchange_ticker": d.get("exchange_ticker"),
+            "bse_code": d.get("bse_code"),
+            "bloomberg_ticker": d.get("bloomberg_ticker"),
+            "cusip": d.get("cusip"),
+            "figi": d.get("figi"),
+            "isin": d.get("isin"),
+            "reuters_ticker": d.get("reuters_ticker"),
+            "sedol": d.get("sedol"),
+        }
+        fields = dedupe_identifier_uniques(cur, instrument_id, fields)
         cur.execute(
             sql,
             (
                 instrument_id,
-                d.get("exchange_ticker"),
-                d.get("bse_code"),
-                d.get("bloomberg_ticker"),
-                d.get("cusip"),
-                d.get("figi"),
-                d.get("isin"),
-                d.get("reuters_ticker"),
-                d.get("sedol"),
+                fields["exchange_ticker"],
+                fields["bse_code"],
+                fields["bloomberg_ticker"],
+                fields["cusip"],
+                fields["figi"],
+                fields["isin"],
+                fields["reuters_ticker"],
+                fields["sedol"],
                 to_dt(d.get("updated_at")),
             ),
         )
