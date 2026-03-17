@@ -1,4 +1,5 @@
 import { apiGet } from "@/lib/api/client";
+import type { SearchResponse } from "@/lib/types/api";
 
 export const endpoints = {
   health: () => apiGet<string>("/health"),
@@ -13,5 +14,7 @@ export const endpoints = {
   portfolioRisk: (symbols = "AAPL,MSFT,NVDA") =>
     apiGet<unknown>("/v1/portfolio/risk", { symbols }),
   backtestDecay: (factor = "quality") =>
-    apiGet<unknown>("/v1/backtest/decay", { factor })
+    apiGet<unknown>("/v1/backtest/decay", { factor }),
+  searchSymbols: (q: string, limit = 20) =>
+    apiGet<SearchResponse>("/v1/search", { q, limit })
 };

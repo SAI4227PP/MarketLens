@@ -18,3 +18,23 @@ export interface StreamTick {
   timestamp?: string;
   [key: string]: unknown;
 }
+
+export interface SearchSymbolResult {
+  symbol?: string;
+  name?: string;
+  type?: string;
+  exchange?: string;
+  currency?: string;
+  country?: string;
+  sector?: string;
+  industry?: string;
+  market_cap?: number;
+  [key: string]: unknown;
+}
+
+export interface SearchResponse {
+  source?: string;
+  query?: string;
+  count?: number;
+  results?: SearchSymbolResult[];
+}

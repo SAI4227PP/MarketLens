@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
+import { endpoints } from "@/lib/api/endpoints";
+import type { SearchSymbolResult } from "@/lib/types/api";
 
 const items = [
   { href: "/", label: "Overview" },
@@ -24,19 +26,41 @@ const popularStocks = [
   { name: "Oracle Corp", symbol: "ORCL", desc: "ORCL | ORCL | Common Stock" }
 ];
 
+interface SearchItem {
+  name: string;
+  symbol: string;
+  desc: string;
+}
+
 function isActive(pathname: string, href: string) {
   if (href === "/") return pathname === "/";
   return pathname === href || pathname.startsWith(`${href}/`);
+}
+
+function mapSearchResultToItem(row: SearchSymbolResult): SearchItem {
+  const symbol = String(row.symbol ?? "").trim();
+  const name = String(row.name ?? symbol ?? "").trim() || "Unnamed";
+  const exchange = String(row.exchange ?? "").trim();
+  const type = String(row.type ?? "").trim();
+  const descParts = [symbol, exchange, type].filter(Boolean);
+  return {
+    symbol: symbol || name,
+    name,
+    desc: descParts.length > 0 ? descParts.join(" | ") : "No metadata"
+  };
 }
 
 export function Sidebar() {
   const pathname = usePathname();
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [results, setResults] = useState<SearchItem[]>(popularStocks);
+  const [loading, setLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const centerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const filteredStocks = useMemo(() => {
+  const fallbackFiltered = useMemo(() => {
     const text = query.trim().toLowerCase();
     if (!text) return popularStocks;
     return popularStocks.filter((stock) => {
@@ -68,6 +92,43 @@ export function Sidebar() {
     }
   }, [searchOpen]);
 
+  useEffect(() => {
+    if (!searchOpen) return;
+
+    const q = query.trim();
+    if (!q) {
+      setLoading(false);
+      setSearchError(null);
+      setResults(popularStocks);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      setSearchError(null);
+      try {
+        const data = await endpoints.searchSymbols(q, 20);
+        if (controller.signal.aborted) return;
+        const rows = Array.isArray(data.results) ? data.results.map(mapSearchResultToItem) : [];
+        setResults(rows);
+      } catch {
+        if (controller.signal.aborted) return;
+        setSearchError("Search backend unavailable, showing local results");
+        setResults(fallbackFiltered);
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    }, 250);
+
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [query, searchOpen, fallbackFiltered]);
+
   return (
     <header className="sidebar top-nav">
       <div className="brand">MarketLens</div>
@@ -97,7 +158,7 @@ export function Sidebar() {
                 className="top-nav-search-input"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search stocks..."
+                placeholder="Search symbols..."
               />
               <button
                 type="button"
@@ -110,13 +171,18 @@ export function Sidebar() {
             </div>
 
             <div className="top-nav-search-section-title">
-              {query.trim() ? `Search results (${filteredStocks.length})` : `Popular stocks (${popularStocks.length})`}
+              {loading
+                ? "Searching..."
+                : query.trim()
+                  ? `Search results (${results.length})`
+                  : `Popular stocks (${popularStocks.length})`}
             </div>
 
             <div className="top-nav-search-list">
-              {filteredStocks.length > 0 ? (
-                filteredStocks.map((stock) => (
-                  <button key={stock.symbol} type="button" className="top-nav-search-item" onClick={() => setSearchOpen(false)}>
+              {searchError ? <div className="top-nav-search-empty">{searchError}</div> : null}
+              {results.length > 0 ? (
+                results.map((stock) => (
+                  <button key={`${stock.symbol}-${stock.name}`} type="button" className="top-nav-search-item" onClick={() => setSearchOpen(false)}>
                     <span className="top-nav-search-item-arrow" aria-hidden="true">
                       <svg viewBox="0 0 24 24" width="12" height="12" focusable="false">
                         <path d="M7 17L17 7M10 7H17V14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -152,5 +218,3 @@ export function Sidebar() {
     </header>
   );
 }
-
-

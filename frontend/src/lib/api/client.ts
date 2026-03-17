@@ -1,4 +1,4 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "https://backend.trackeatfit.me";
 
 function buildUrl(path: string, params?: Record<string, string | number | undefined>) {
   const url = new URL(path, API_BASE);
@@ -17,7 +17,6 @@ export async function apiGet<T>(
   params?: Record<string, string | number | undefined>
 ): Promise<T> {
   const res = await fetch(buildUrl(path, params), {
-    headers: { "Content-Type": "application/json" },
     cache: "no-store"
   });
 
