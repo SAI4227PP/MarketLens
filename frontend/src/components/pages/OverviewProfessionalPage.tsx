@@ -6,7 +6,7 @@ import { TradingViewWidget } from "@/components/tradingview/TradingViewWidget";
 import { TradingViewHeatmap } from "@/components/tradingview/TradingViewHeatmap";
 
 type Sector = "Financial" | "Technology" | "Services";
-type HeatmapMarket = "US" | "INDIA";
+type HeatmapMarket = "US";
 
 interface Quote {
   symbol: string;
@@ -56,7 +56,6 @@ const quotesBySector: Record<Sector, Quote[]> = {
 const topStories = [
   "CRM: Salesforce stock steady ahead of earnings season setup.",
   "US index breadth narrows as mega-cap divergence extends.",
-  "India banks lead risk-on tone after strong institutional flows.",
   "Bitcoin volatility cools while ETH/BTC spread stabilizes."
 ];
 
@@ -130,7 +129,7 @@ export function OverviewProfessionalPage() {
             <div className="overview-panel-head">
               <div className="overview-panel-title">Stock Heatmap</div>
               <div className="overview-tabs slim">
-                {(["US", "INDIA"] as HeatmapMarket[]).map((m) => (
+                {(["US"] as HeatmapMarket[]).map((m) => (
                   <button
                     key={m}
                     className={`overview-tab ${heatmapMarket === m ? "active" : ""}`}
@@ -194,3 +193,4 @@ export function OverviewProfessionalPage() {
     </div>
   );
 }
+
