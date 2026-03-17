@@ -56,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def to_text(v: Any) -> str:
+    if v is None:
+        return ""
+    return str(v).strip()
+
+
 def to_float(v: Any) -> Optional[float]:
     if v is None:
         return None
@@ -196,7 +202,7 @@ def migrate_exchanges(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        exchange_id = (d.get("exchange_id") or "").strip()
+        exchange_id = to_text(d.get("exchange_id"))
         if not exchange_id:
             continue
         cur.execute(
@@ -244,8 +250,8 @@ def migrate_instruments(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        instrument_id = (d.get("instrument_id") or "").strip()
-        symbol = (d.get("symbol") or "").strip()
+        instrument_id = to_text(d.get("instrument_id"))
+        symbol = to_text(d.get("symbol"))
         if not instrument_id or not symbol:
             continue
         cur.execute(
@@ -293,7 +299,7 @@ def migrate_identifiers(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        instrument_id = (d.get("instrument_id") or "").strip()
+        instrument_id = to_text(d.get("instrument_id"))
         if not instrument_id:
             continue
         fields = {
@@ -379,7 +385,7 @@ def migrate_fundamentals(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        instrument_id = (d.get("instrument_id") or "").strip()
+        instrument_id = to_text(d.get("instrument_id"))
         if not instrument_id:
             continue
         profile = json_sanitize(d.get("profile")) or {}
@@ -458,7 +464,7 @@ def migrate_financial_statements(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        instrument_id = (d.get("instrument_id") or "").strip()
+        instrument_id = to_text(d.get("instrument_id"))
         report_date = to_date(d.get("report_date"))
         if not instrument_id or report_date is None:
             continue
@@ -505,8 +511,8 @@ def migrate_earnings(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        instrument_id = (d.get("instrument_id") or "").strip()
-        period = (d.get("period") or "").strip()
+        instrument_id = to_text(d.get("instrument_id"))
+        period = to_text(d.get("period"))
         if not instrument_id or not period:
             continue
         cur.execute(
@@ -538,7 +544,7 @@ def migrate_ratios(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        instrument_id = (d.get("instrument_id") or "").strip()
+        instrument_id = to_text(d.get("instrument_id"))
         date = to_dt(d.get("date"))
         if not instrument_id or date is None:
             continue
@@ -575,9 +581,9 @@ def migrate_market_data(cur, mdb, batch_size: int) -> int:
       updated_at = EXCLUDED.updated_at
     """
     for d in iter_collection(coll, batch_size):
-        provider = (d.get("provider") or "").strip()
-        category = (d.get("category") or "").strip()
-        endpoint = (d.get("endpoint") or "").strip()
+        provider = to_text(d.get("provider"))
+        category = to_text(d.get("category"))
+        endpoint = to_text(d.get("endpoint"))
         if not provider or not category or not endpoint:
             continue
         payload = json_sanitize(d.get("payload"))
