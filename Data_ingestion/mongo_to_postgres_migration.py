@@ -188,9 +188,28 @@ def iter_collection(coll, batch_size: int) -> Iterable[Dict[str, Any]]:
 
 
 def normalize_report_date(doc: Dict[str, Any]) -> Optional[dt.date]:
+    def valid_year(y: Optional[int]) -> Optional[int]:
+        if y is None:
+            return None
+        if 1900 <= y <= 2100:
+            return y
+        return None
+
+    def excel_serial_to_date(v: Any) -> Optional[dt.date]:
+        n = to_int(v)
+        if n is None:
+            return None
+        # Excel serial-day date range (roughly 1954-2119).
+        if 20000 <= n <= 80000:
+            return dt.date(1899, 12, 30) + dt.timedelta(days=n)
+        return None
+
     # Prefer explicit date-like fields first.
     for key in ("report_date", "date", "fiscal_date", "period_end", "filing_date"):
         d = to_date(doc.get(key))
+        if d is not None:
+            return d
+        d = excel_serial_to_date(doc.get(key))
         if d is not None:
             return d
 
@@ -201,21 +220,26 @@ def normalize_report_date(doc: Dict[str, Any]) -> Optional[dt.date]:
 
     if year is None and len(raw) >= 4 and raw[:4].isdigit():
         year = int(raw[:4])
-    if year is None:
+    y = valid_year(year)
+    if y is None:
+        # Some feeds store Excel serial date in `year` field by mistake.
+        d = excel_serial_to_date(year)
+        if d is not None:
+            return d
         return None
 
     if quarter in (1, 2, 3, 4):
-        return dt.date(year, quarter * 3, 1)
+        return dt.date(y, quarter * 3, 1)
     if "Q1" in period:
-        return dt.date(year, 3, 1)
+        return dt.date(y, 3, 1)
     if "Q2" in period:
-        return dt.date(year, 6, 1)
+        return dt.date(y, 6, 1)
     if "Q3" in period:
-        return dt.date(year, 9, 1)
+        return dt.date(y, 9, 1)
     if "Q4" in period:
-        return dt.date(year, 12, 1)
+        return dt.date(y, 12, 1)
     # Annual / FY fallback.
-    return dt.date(year, 1, 1)
+    return dt.date(y, 1, 1)
 
 
 def dedupe_identifier_uniques(cur, instrument_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
