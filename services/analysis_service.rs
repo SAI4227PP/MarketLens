@@ -1,9 +1,18 @@
 use crate::correlation_analysis::RollingCorrelation;
 use crate::liquidity_analysis::{compute_liquidity_signal, LiquiditySignal};
 use crate::market_structure::{compute_market_structure, OrderBookSnapshot};
-use crate::momentum_engine::{MomentumEngine, MomentumSignal};
 use crate::regime_detection::{detect_regime, MarketRegime};
-use crate::volatility_engine::{RollingVolatility, VolatilitySignal};
+
+#[derive(Debug, Clone, Copy)]
+pub struct VolatilitySignal {
+    pub annualized_vol: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MomentumSignal {
+    pub mean_return: f64,
+    pub zscore: f64,
+}
 
 #[derive(Debug, Clone)]
 pub struct TickInput {
@@ -38,8 +47,6 @@ pub trait StreamConsumer {
 }
 
 pub struct AnalysisService {
-    vol_engine: RollingVolatility,
-    mom_engine: MomentumEngine,
     corr_engine: RollingCorrelation,
     last_price: Option<f64>,
 }
@@ -47,16 +54,14 @@ pub struct AnalysisService {
 impl AnalysisService {
     pub fn new(feature_window: usize) -> Self {
         Self {
-            vol_engine: RollingVolatility::new(feature_window),
-            mom_engine: MomentumEngine::new(feature_window),
             corr_engine: RollingCorrelation::new(feature_window),
             last_price: None,
         }
     }
 
     pub fn on_tick(&mut self, tick: TickInput) -> AnalysisSnapshot {
-        let volatility = self.vol_engine.update(tick.price);
-        let momentum = self.mom_engine.update(tick.price);
+        let volatility = None;
+        let momentum = None;
 
         let abs_ret = if let Some(last) = self.last_price {
             (tick.price / last).ln().abs()

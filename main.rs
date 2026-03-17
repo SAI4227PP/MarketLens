@@ -10,10 +10,6 @@ mod regime_detection;
 mod clickhouse_client;
 #[path = "data/storage/redis_cache.rs"]
 mod redis_cache;
-#[path = "features/momentum/momentum_engine.rs"]
-mod momentum_engine;
-#[path = "features/volatility/volatility_engine.rs"]
-mod volatility_engine;
 #[path = "monitoring/latency_monitor.rs"]
 mod latency_monitor;
 #[path = "services/analysis_service.rs"]
