@@ -20,7 +20,7 @@ COPY research ./research
 COPY monitoring ./monitoring
 RUN go build -trimpath -ldflags="-s -w -buildid=" -o /out/marketlens-api ./api
 
-FROM rust:1.78-alpine AS rust-builder
+FROM rust:1.86-alpine AS rust-builder
 
 WORKDIR /src
 RUN apk add --no-cache musl-dev pkgconfig
