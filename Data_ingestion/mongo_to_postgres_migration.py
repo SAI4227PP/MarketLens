@@ -187,6 +187,37 @@ def iter_collection(coll, batch_size: int) -> Iterable[Dict[str, Any]]:
         yield doc
 
 
+def normalize_report_date(doc: Dict[str, Any]) -> Optional[dt.date]:
+    # Prefer explicit date-like fields first.
+    for key in ("report_date", "date", "fiscal_date", "period_end", "filing_date"):
+        d = to_date(doc.get(key))
+        if d is not None:
+            return d
+
+    year = to_int(doc.get("year"))
+    quarter = to_int(doc.get("quarter"))
+    period = to_text(doc.get("period")).upper()
+    raw = to_text(doc.get("report_date")).upper()
+
+    if year is None and len(raw) >= 4 and raw[:4].isdigit():
+        year = int(raw[:4])
+    if year is None:
+        return None
+
+    if quarter in (1, 2, 3, 4):
+        return dt.date(year, quarter * 3, 1)
+    if "Q1" in period:
+        return dt.date(year, 3, 1)
+    if "Q2" in period:
+        return dt.date(year, 6, 1)
+    if "Q3" in period:
+        return dt.date(year, 9, 1)
+    if "Q4" in period:
+        return dt.date(year, 12, 1)
+    # Annual / FY fallback.
+    return dt.date(year, 1, 1)
+
+
 def dedupe_identifier_uniques(cur, instrument_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
     cleaned = dict(fields)
     for col in UNIQUE_IDENTIFIER_FIELDS:
@@ -484,9 +515,12 @@ def migrate_financial_statements(cur, mdb, batch_size: int) -> int:
     """
     for d in iter_collection(coll, batch_size):
         instrument_id = to_text(d.get("instrument_id"))
-        report_date = to_date(d.get("report_date"))
+        report_date = normalize_report_date(d)
         if not instrument_id or report_date is None:
             continue
+        period = to_text(d.get("period"))
+        year = to_int(d.get("year"), 0)
+        quarter = to_int(d.get("quarter"), 0)
         income = json_sanitize(d.get("income_statement")) if d.get("income_statement") is not None else []
         bal = json_sanitize(d.get("balance_sheet")) if d.get("balance_sheet") is not None else []
         cash = json_sanitize(d.get("cash_flow")) if d.get("cash_flow") is not None else []
@@ -501,9 +535,9 @@ def migrate_financial_statements(cur, mdb, batch_size: int) -> int:
             (
                 instrument_id,
                 report_date,
-                d.get("period") or "",
-                to_int(d.get("year"), 0),
-                to_int(d.get("quarter"), 0),
+                period,
+                year,
+                quarter,
                 Json(income),
                 Json(bal),
                 Json(cash),
