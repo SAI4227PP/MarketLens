@@ -100,11 +100,28 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	}
 	topicPrefix := envOrDefault("KAFKA_TOPIC_PREFIX", "market")
 	kafkaStream := streaming.NewKafkaStream(brokers, topicPrefix)
-	// Ingestor writes raw/normalized/invalid to Kafka; downstream state/cache/storage are fed by Kafka processor.
+	connectorPublishesCanonical := false
+	if strings.EqualFold(r.name, "alpaca") {
+		alpacaConn, ok := conn.(*connectors.AlpacaConnector)
+		if !ok {
+			return errors.New("alpaca runtime requires AlpacaConnector for direct connector->kafka publishing")
+		}
+		alpacaConn.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
+		alpacaConn.SetKafkaPublisher(kafkaStream.Publish)
+		connectorPublishesCanonical = true
+	}
+	// Ingestor writes connector payload (raw) to Kafka canonical topics and raw/invalid side topics.
+	// Downstream state/cache/storage are fed by Kafka processor.
 	ingestor.AddRawPublisher(func(ctx context.Context, evt connectors.MarketEvent) error {
-		return kafkaStream.PublishToChannel(ctx, evt, "raw")
+		if err := kafkaStream.PublishToChannel(ctx, evt, "raw"); err != nil {
+			return err
+		}
+		// Alpaca canonical topic publish is connector-direct only.
+		if connectorPublishesCanonical {
+			return nil
+		}
+		return kafkaStream.Publish(ctx, evt)
 	})
-	ingestor.AddPublisher(kafkaStream.Publish)
 	ingestor.AddInvalidPublisher(func(ctx context.Context, evt connectors.MarketEvent) error {
 		return kafkaStream.PublishToChannel(ctx, evt, "invalid")
 	})
@@ -165,9 +182,15 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	atomic.StoreInt64(&r.snapshotTierMedium, 0)
 	atomic.StoreInt64(&r.snapshotTierSlow, 0)
 
-	snapshotCtx, snapshotCancel := context.WithCancel(ctx)
-	r.snapshotCancel = snapshotCancel
-	go r.startSnapshotPoller(snapshotCtx, conn)
+	// Alpaca connector now publishes canonical events directly to Kafka,
+	// including snapshot events, so runtime snapshot poller is skipped.
+	if connectorPublishesCanonical {
+		r.snapshotCancel = nil
+	} else {
+		snapshotCtx, snapshotCancel := context.WithCancel(ctx)
+		r.snapshotCancel = snapshotCancel
+		go r.startSnapshotPoller(snapshotCtx, conn)
+	}
 
 	go func() {
 		if procErr := processor.Run(ctx); procErr != nil && !errors.Is(procErr, context.Canceled) {
@@ -469,12 +492,12 @@ func (r *wsRuntime) startSnapshotPoller(ctx context.Context, conn connectors.Con
 					Source:     r.name,
 					Exchange:   "XNAS",
 					Currency:   "USD",
-					EventType:  "q",
+					EventType:  "snapshot",
 					EventTime:  nowMs,
 					IngestTime: nowMs,
 					Sequence:   nowMs,
 					Price:      price,
-					Size:       snap.Volume,
+					Size:       0,
 					Bid:        snap.Bid,
 					Ask:        snap.Ask,
 					Quality:    "snapshot",
@@ -511,7 +534,7 @@ func (r *wsRuntime) publishSnapshotEvent(ctx context.Context, evt connectors.Mar
 	r.mu.Unlock()
 
 	if kafka != nil {
-		_ = kafka.PublishToChannel(ctx, evt, "snapshot")
+		_ = kafka.PublishToChannel(ctx, evt, "snapshots")
 	}
 }
 

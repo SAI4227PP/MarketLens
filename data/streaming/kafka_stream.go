@@ -36,7 +36,8 @@ func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
 			"quotes":   1002,
 			"bars":     1003,
 			"meta":     1004,
-			"snapshot": 1005,
+			"snapshots": 1005,
+			"snapshot":  1005,
 			"raw":      1006,
 			"invalid":  1007,
 		},
@@ -50,6 +51,10 @@ func (k *KafkaStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 }
 
 func (k *KafkaStream) PublishToChannel(ctx context.Context, evt connectors.MarketEvent, channel string) error {
+	return k.PublishToChannelWithKey(ctx, evt, channel, evt.Symbol)
+}
+
+func (k *KafkaStream) PublishToChannelWithKey(ctx context.Context, evt connectors.MarketEvent, channel string, key string) error {
 	evt = normalizeKafkaEvent(evt)
 	channel = normalizeChannel(channel)
 	payload, err := k.encodeAvroConfluent(channel, evt)
@@ -61,8 +66,13 @@ func (k *KafkaStream) PublishToChannel(ctx context.Context, evt connectors.Marke
 	topic := k.resolveTopic(evt, channel)
 	writer := k.writerForTopic(topic)
 
+	partitionKey := strings.ToUpper(strings.TrimSpace(key))
+	if partitionKey == "" {
+		partitionKey = evt.Symbol
+	}
+
 	msg := kafka.Message{
-		Key:   []byte(evt.Symbol),
+		Key:   []byte(partitionKey),
 		Value: payload,
 		Time:  time.Now().UTC(),
 		Headers: []kafka.Header{
@@ -101,8 +111,8 @@ func (k *KafkaStream) resolveTopic(evt connectors.MarketEvent, channel string) s
 
 // CanonicalTopicsForSource returns the standard topics for a market data source.
 // Example:
-// - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.snapshot,  market.alpaca.bars,  market.alpaca.meta
-// - nse     -> market.nse.trades,     market.nse.quotes,     market.nse.snapshot,     market.nse.bars,     market.nse.meta
+// - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.snapshots,  market.alpaca.bars,  market.alpaca.meta
+// - nse     -> market.nse.trades,     market.nse.quotes,     market.nse.snapshots,     market.nse.bars,     market.nse.meta
 // Note:
 // - SEC filing events are published by SEC engine to a dedicated topic:
 //   market.sec.filings (not part of this 4-topic market-data mapping).
@@ -114,7 +124,7 @@ func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
 	return []string{
 		fmt.Sprintf("%s.%s.trades", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.quotes", k.TopicPrefix, src),
-		fmt.Sprintf("%s.%s.snapshot", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.snapshots", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.bars", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.meta", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.raw", k.TopicPrefix, src),
@@ -150,8 +160,9 @@ func eventTypeTopic(eventType string) string {
 	// Topic mapping:
 	// - market.<source>.trades: t, c, x
 	// - market.<source>.quotes: q, l
-	// - market.<source>.bars:   b, u, d
-	// - market.<source>.meta:   s and unknown fallback
+	// - market.<source>.snapshots: snapshot
+	// - market.<source>.bars:     b, u, d
+	// - market.<source>.meta:     s, system and unknown fallback
 	switch eventType {
 	case "t":
 		return "trades"
@@ -163,6 +174,8 @@ func eventTypeTopic(eventType string) string {
 		return "quotes"
 	case "l":
 		return "quotes" // LULD merged into quotes
+	case "snapshot":
+		return "snapshots"
 	case "b":
 		return "bars"
 	case "u":
@@ -171,6 +184,10 @@ func eventTypeTopic(eventType string) string {
 		return "bars" // daily-bars merged into bars
 	case "s":
 		return "meta" // statuses/halts/notices
+	case "system":
+		return "meta" // connector/system health messages
+	case "system_disconnect":
+		return "meta" // explicit disconnect health events
 	default:
 		return "meta"
 	}
@@ -186,23 +203,7 @@ func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketE
 		schemaID = k.schemaIDs["meta"]
 	}
 
-	record := map[string]any{
-		"instrument_id": evt.InstrumentID,
-		"symbol":       evt.Symbol,
-		"exchange":     evt.Exchange,
-		"source":       evt.Source,
-		"currency":     evt.Currency,
-		"event_type":   evt.EventType,
-		"event_time":   evt.EventTime,
-		"ingest_time":  evt.IngestTime,
-		"sequence":     evt.Sequence,
-		"price":        evt.Price,
-		"size":         evt.Size,
-		"bid":          evt.Bid,
-		"ask":          evt.Ask,
-		"quality":      evt.Quality,
-		"schema_ver":   int32(1),
-	}
+	record := buildKafkaRecordByChannel(channel, evt)
 
 	binaryPayload, err := codec.BinaryFromNative(nil, record)
 	if err != nil {
@@ -215,6 +216,46 @@ func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketE
 	binary.BigEndian.PutUint32(wire[1:5], uint32(schemaID))
 	copy(wire[5:], binaryPayload)
 	return wire, nil
+}
+
+func buildKafkaRecordByChannel(channel string, evt connectors.MarketEvent) map[string]any {
+	base := map[string]any{
+		"instrument_id": evt.InstrumentID,
+		"symbol":        evt.Symbol,
+		"exchange":      evt.Exchange,
+		"source":        evt.Source,
+		"currency":      evt.Currency,
+		"event_type":    evt.EventType,
+		"event_time":    evt.EventTime,
+		"ingest_time":   evt.IngestTime,
+		"sequence":      evt.Sequence,
+		"is_synthetic":  evt.IsSynthetic,
+		"quality":       evt.Quality,
+		"schema_ver":    int32(1),
+	}
+
+	switch normalizeChannel(channel) {
+	case "trades":
+		base["price"] = evt.Price
+		base["size"] = evt.Size
+		return base
+	case "quotes":
+		base["bid"] = evt.Bid
+		base["ask"] = evt.Ask
+		return base
+	case "snapshots":
+		base["is_synthetic"] = true
+		base["price"] = evt.Price
+		base["bid"] = evt.Bid
+		base["ask"] = evt.Ask
+		return base
+	default:
+		base["price"] = evt.Price
+		base["size"] = evt.Size
+		base["bid"] = evt.Bid
+		base["ask"] = evt.Ask
+		return base
+	}
 }
 
 func (k *KafkaStream) codecForChannel(channel string) (*goavro.Codec, error) {
@@ -235,8 +276,76 @@ func (k *KafkaStream) codecForChannel(channel string) (*goavro.Codec, error) {
 }
 
 func schemaForChannel(channel string) string {
-	_ = channel
-	return `{
+	switch normalizeChannel(channel) {
+	case "trades":
+		return `{
+	  "type":"record",
+	  "name":"MarketTradeEventV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"instrument_id","type":["null","string"],"default":null},
+	    {"name":"symbol","type":"string"},
+	    {"name":"exchange","type":"string"},
+	    {"name":"source","type":"string"},
+	    {"name":"currency","type":"string"},
+	    {"name":"event_type","type":"string"},
+	    {"name":"event_time","type":"long"},
+	    {"name":"ingest_time","type":"long"},
+	    {"name":"sequence","type":"long"},
+	    {"name":"price","type":"double"},
+	    {"name":"size","type":"double"},
+	    {"name":"is_synthetic","type":"boolean"},
+	    {"name":"quality","type":"string"},
+	    {"name":"schema_ver","type":"int"}
+	  ]
+	}`
+	case "quotes":
+		return `{
+	  "type":"record",
+	  "name":"MarketQuoteEventV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"instrument_id","type":["null","string"],"default":null},
+	    {"name":"symbol","type":"string"},
+	    {"name":"exchange","type":"string"},
+	    {"name":"source","type":"string"},
+	    {"name":"currency","type":"string"},
+	    {"name":"event_type","type":"string"},
+	    {"name":"event_time","type":"long"},
+	    {"name":"ingest_time","type":"long"},
+	    {"name":"sequence","type":"long"},
+	    {"name":"bid","type":"double"},
+	    {"name":"ask","type":"double"},
+	    {"name":"is_synthetic","type":"boolean"},
+	    {"name":"quality","type":"string"},
+	    {"name":"schema_ver","type":"int"}
+	  ]
+	}`
+	case "snapshots":
+		return `{
+	  "type":"record",
+	  "name":"MarketSnapshotEventV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"instrument_id","type":["null","string"],"default":null},
+	    {"name":"symbol","type":"string"},
+	    {"name":"exchange","type":"string"},
+	    {"name":"source","type":"string"},
+	    {"name":"currency","type":"string"},
+	    {"name":"event_type","type":"string"},
+	    {"name":"event_time","type":"long"},
+	    {"name":"ingest_time","type":"long"},
+	    {"name":"sequence","type":"long"},
+	    {"name":"price","type":"double"},
+	    {"name":"bid","type":"double"},
+	    {"name":"ask","type":"double"},
+	    {"name":"is_synthetic","type":"boolean"},
+	    {"name":"quality","type":"string"},
+	    {"name":"schema_ver","type":"int"}
+	  ]
+	}`
+	default:
+		return `{
 	  "type":"record",
 	  "name":"MarketEventV1",
 	  "namespace":"marketlens.avro",
@@ -254,16 +363,20 @@ func schemaForChannel(channel string) string {
 	    {"name":"size","type":"double"},
 	    {"name":"bid","type":"double"},
 	    {"name":"ask","type":"double"},
+	    {"name":"is_synthetic","type":"boolean"},
 	    {"name":"quality","type":"string"},
 	    {"name":"schema_ver","type":"int"}
 	  ]
 	}`
+	}
 }
 
 func normalizeChannel(channel string) string {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
-	case "trades", "quotes", "bars", "meta", "snapshot", "raw", "invalid":
+	case "trades", "quotes", "bars", "meta", "snapshots", "raw", "invalid":
 		return strings.ToLower(strings.TrimSpace(channel))
+	case "snapshot":
+		return "snapshots"
 	default:
 		return "meta"
 	}

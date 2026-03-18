@@ -35,7 +35,7 @@ func NormalizeAlpaca(in connectors.MarketEvent, maxStalenessMs int64) (connector
 		if out.Bid <= 0 || out.Ask <= 0 || out.Bid >= out.Ask {
 			return connectors.MarketEvent{}, ErrInvalidEvent
 		}
-	case "t", "b", "u", "d", "s", "x", "c":
+	case "t", "b", "u", "d", "s", "x", "c", "system", "snapshot":
 		// Accepted channels for current Alpaca connector mapping.
 	default:
 		return connectors.MarketEvent{}, ErrInvalidEvent
@@ -52,6 +52,7 @@ func normalizeCommon(in connectors.MarketEvent, maxStalenessMs int64) (connector
 	requiresPrice := map[string]bool{
 		"t": true, // trades
 		"q": true, // quotes (normalized to mid-price)
+		"snapshot": true, // polled snapshots
 		"b": true, // bars
 		"u": true, // updated bars
 		"d": true, // daily bars

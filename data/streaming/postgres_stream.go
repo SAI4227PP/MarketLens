@@ -175,6 +175,9 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	if symbol == "" || source == "" || eventType == "" {
 		return nil
 	}
+	if evt.IsSynthetic {
+		return nil
+	}
 
     // Quant-grade path: persist only computed price bars.
     if eventType == "q" {

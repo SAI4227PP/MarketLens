@@ -63,7 +63,7 @@ func NewKafkaMarketProcessor(
 		groupID = "marketlens_stream_processor_" + src
 	}
 
-	channels := []string{"trades", "quotes", "bars", "meta", "snapshot"}
+	channels := []string{"trades", "quotes", "bars", "meta", "snapshots"}
 	readers := make([]*kafka.Reader, 0, len(channels))
 	for _, channel := range channels {
 		topic := fmt.Sprintf("%s.%s.%s", topicPrefix, src, channel)
@@ -218,6 +218,7 @@ func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connect
 		Size:         asFloat64(record["size"]),
 		Bid:          asFloat64(record["bid"]),
 		Ask:          asFloat64(record["ask"]),
+		IsSynthetic:  asBool(record["is_synthetic"]),
 		Quality:      asString(record["quality"]),
 	}
 	if evt.EventType == "" {
@@ -351,8 +352,10 @@ func defaultEventTypeForChannel(channel string) string {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
 	case "trades":
 		return "t"
-	case "quotes", "snapshot":
+	case "quotes":
 		return "q"
+	case "snapshots", "snapshot":
+		return "snapshot"
 	case "bars":
 		return "b"
 	default:
@@ -417,6 +420,18 @@ func asFloat64(v any) float64 {
 	return 0
 }
 
+func asBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case map[string]any:
+		if raw, ok := t["boolean"]; ok {
+			return asBool(raw)
+		}
+	}
+	return false
+}
+
 func validateMarketEvent(evt connectors.MarketEvent) error {
 	if strings.TrimSpace(evt.Symbol) == "" {
 		return errors.New("invalid event: missing symbol")
@@ -429,6 +444,9 @@ func validateMarketEvent(evt connectors.MarketEvent) error {
 	}
 	if evt.EventTime <= 0 {
 		return errors.New("invalid event: missing event time")
+	}
+	if evt.IsSynthetic && strings.ToLower(strings.TrimSpace(evt.EventType)) == "t" {
+		return errors.New("invalid event: synthetic trade not allowed")
 	}
 	if evt.Size < 0 {
 		return errors.New("invalid event: negative size")
