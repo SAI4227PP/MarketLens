@@ -7,7 +7,15 @@ interface StockPageProps {
 
 export async function generateMetadata({ params }: StockPageProps): Promise<Metadata> {
   const { symbol } = await params;
-  const value = String(symbol ?? "").toUpperCase();
+  const raw = String(symbol ?? "").trim();
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  })();
+  const value = decoded.toUpperCase();
   return {
     title: `${value} | Stock Fundamentals`,
     description: `Complete fundamentals page for ${value}.`
@@ -16,6 +24,14 @@ export async function generateMetadata({ params }: StockPageProps): Promise<Meta
 
 export default async function StockPage({ params }: StockPageProps) {
   const { symbol } = await params;
-  const normalized = String(symbol ?? "").trim().toUpperCase();
+  const raw = String(symbol ?? "").trim();
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  })();
+  const normalized = decoded.toUpperCase();
   return <StockFundamentalsPage symbol={normalized} />;
 }
