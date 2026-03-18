@@ -1,13 +1,12 @@
 # Search Engine Professional Guide
 
 ## 1. Scope
-This document describes the Bloomberg-style symbol lookup engine in `MarketLens`.
+This document describes the symbol/instrument lookup engine in `MarketLens`.
 
 Primary implementation:
-- `data/engines/search/search_engine.go`
-- `api/routes/search_routes.go`
-- `api/routes/router.go`
-- `data/storage/clickhouse_store.go`
+- [search_engine.go](c:\MarketLens\data\engines\search\search_engine.go)
+- [search_routes.go](c:\MarketLens\api\routes\search_routes.go)
+- [router.go](c:\MarketLens\api\routes\router.go)
 
 ## 2. Endpoint
 - `GET /v1/search`
@@ -16,58 +15,51 @@ Query params:
 - `q` (required)
 - `limit` (optional, default `20`, max `100`)
 
-## 3. Response Shape
+## 3. Source of Truth
+Search is currently PostgreSQL-backed (`source = "postgres"`) using security-master tables:
+- `instruments`
+- `fundamentals`
+- `instrument_identifiers`
+- `exchanges`
+
+## 4. Response Shape
 ```json
 {
-  "source": "clickhouse",
-  "query": "apple",
-  "count": 3,
+  "source": "postgres",
+  "query": "adani",
+  "count": 2,
   "results": [
     {
-      "symbol": "AAPL",
-      "name": "Apple Inc.",
-      "type": "equity",
-      "exchange": "NASDAQ",
-      "country": "US",
-      "sector": "Technology",
-      "industry": "Consumer Electronics",
-      "market_cap": 2860000000000
+      "symbol": "ADANIPORTS",
+      "name": "Adani Ports and Special Economic Zone Limited",
+      "type": "Equity",
+      "exchange": "XNSE",
+      "country": "IN",
+      "market_cap": 3253190246376,
+      "instrument": {
+        "instrument_id": "XNSE:ADANIPORTS",
+        "symbol": "ADANIPORTS",
+        "exchange": "XNSE"
+      },
+      "instrument_identifiers": {
+        "instrument_id": "XNSE:ADANIPORTS"
+      },
+      "exchange_record": {
+        "exchange_id": "XNSE",
+        "name": "NSE",
+        "mic": "XNSE"
+      }
     }
   ]
 }
 ```
 
-## 4. ClickHouse Schema
-Created in `ClickHouseRecordStore.Setup()`:
-- Universal master tables:
-  - `instruments`
-  - `fundamentals`
-  - `instrument_identifiers`
-
-Legacy compatibility:
-- Fully migrated to universal master tables (`instruments`, `fundamentals`, `instrument_identifiers`).
-
-Search indexes:
-- `idx_instruments_symbol` on `instruments.symbol`
-- `idx_instruments_symbol_active` on `instruments(symbol, active)`
-- `idx_instruments_active_search` on `instruments(symbol, popularity_score DESC)` with `active = TRUE`
-- `idx_instruments_sync` on `instruments(instrument_id, updated_at DESC)` for incremental sync paths
-- `idx_identifier_instrument_id` on `instrument_identifiers.instrument_id`
-- exchange and active indexes on `instruments` for universe filtering
-
 ## 5. Query Behavior
-Primary query path uses universal master join and filters to active instruments:
-- `active = 1`
-
-The engine performs case-insensitive substring search over:
+Filters to active instruments and performs case-insensitive search over:
 - `symbol`
-- `name`
-- exact identifier matches:
-  - `exchange_ticker`, `bloomberg_ticker`, `cusip`, `figi`, `isin`, `reuters_ticker`, `sedol`, `instrument_id`
-
-Predicate:
-- `symbol ILIKE concat('%', {q:String}, '%')`
-- `OR name ILIKE concat('%', {q:String}, '%')`
+- company name (`fundamentals.name` fallback `instruments.name`)
+- exact identifier matches (`exchange_ticker`, `bloomberg_ticker`, `cusip`, `figi`, `isin`, `reuters_ticker`, `sedol`)
+- exact `instrument_id`
 
 Ranking priority:
 1. exact symbol match
@@ -76,15 +68,13 @@ Ranking priority:
 4. larger market cap
 5. symbol alphabetical
 
-## 6. Example Requests
-```http
-GET /v1/search?q=apple
-GET /v1/search?q=nvda
-GET /v1/search?q=btc&limit=10
-GET /v1/search?q=tesla
-```
+## 6. Fundamentals Integration Contract
+For fundamentals pages/APIs:
+- resolve `instrument_id` from `/v1/search` results (`instrument.instrument_id` preferred)
+- call fundamentals endpoints with `instrument_id`
+- `symbol` remains supported as server-side fallback
 
 ## 7. Environment Variables
-- `SEARCH_CLICKHOUSE_ENDPOINT` (fallback `FINNHUB_CLICKHOUSE_ENDPOINT`)
-- `SEARCH_CLICKHOUSE_DATABASE` (fallback `MARKET_DATA_CLICKHOUSE_DATABASE`, then `FINNHUB_CLICKHOUSE_DATABASE`)
+- `MARKET_DATA_POSTGRES_DSN`
 - `SEARCH_TIMEOUT_SECONDS`
+- `SEARCH_CLICKHOUSE_ENDPOINT` and `SEARCH_CLICKHOUSE_DATABASE` remain in config, but active search path is Postgres-first

@@ -34,8 +34,15 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	if !isCacheableEventType(eventType) {
 		return nil
 	}
+	if evt.IsSynthetic {
+		return nil
+	}
+	price := evt.Price
+	if eventType == "q" && price <= 0 && evt.Bid > 0 && evt.Ask > 0 && evt.Ask > evt.Bid {
+		price = (evt.Bid + evt.Ask) / 2.0
+	}
 	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
-	if symbol == "" || evt.Price <= 0 {
+	if symbol == "" || price <= 0 {
 		return nil
 	}
 	source := strings.ToLower(strings.TrimSpace(evt.Source))
@@ -53,7 +60,7 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 		"event_time":  evt.EventTime,
 		"ingest_time": evt.IngestTime,
 		"sequence":    evt.Sequence,
-		"price":       strconv.FormatFloat(evt.Price, 'f', -1, 64),
+		"price":       strconv.FormatFloat(price, 'f', -1, 64),
 		"size":        strconv.FormatFloat(evt.Size, 'f', -1, 64),
 		"bid":         strconv.FormatFloat(evt.Bid, 'f', -1, 64),
 		"ask":         strconv.FormatFloat(evt.Ask, 'f', -1, 64),

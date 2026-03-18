@@ -22,13 +22,7 @@ func getSearchEngine() (*searchengine.SearchEngine, error) {
 		cfg := searchengine.SearchEngineConfig{
 			ClickHouseEndpoint: envOrDefault("SEARCH_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
 			ClickHouseDatabase: envOrDefault("SEARCH_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
-			PostgresDSN: envOrDefault(
-				"SEARCH_POSTGRES_DSN",
-				envOrDefault(
-					"MARKET_DATA_POSTGRES_DSN",
-					envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
-				),
-			),
+			PostgresDSN: envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			RequestTimeout: durationSecondsEnvOrDefault("SEARCH_TIMEOUT_SECONDS", 10),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" && strings.TrimSpace(cfg.PostgresDSN) == "" {

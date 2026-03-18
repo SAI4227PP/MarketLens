@@ -16,5 +16,13 @@ export const endpoints = {
   backtestDecay: (factor = "quality") =>
     apiGet<unknown>("/v1/backtest/decay", { factor }),
   searchSymbols: (q: string, limit = 20) =>
-    apiGet<SearchResponse>("/v1/search", { q, limit })
+    apiGet<SearchResponse>("/v1/search", { q, limit }),
+  secCompanyProfile: (instrumentId: string) =>
+    apiGet<unknown>("/v1/company-profile", { instrument_id: instrumentId }),
+  secFinancials: (instrumentId: string, page = 1, limit = 100) =>
+    apiGet<unknown>("/v1/financials-reported", { instrument_id: instrumentId, page, limit }),
+  secRatios: (instrumentId: string, page = 1, limit = 100) =>
+    apiGet<unknown>("/v1/ratios", { instrument_id: instrumentId, page, limit }),
+  secEarnings: (instrumentId: string, page = 1, limit = 100) =>
+    apiGet<unknown>("/v1/earnings", { instrument_id: instrumentId, page, limit })
 };

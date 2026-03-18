@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { endpoints } from "@/lib/api/endpoints";
@@ -52,6 +52,7 @@ function mapSearchResultToItem(row: SearchSymbolResult): SearchItem {
 
 export function Sidebar() {
   const pathname = usePathname();
+  const router = useRouter();
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchItem[]>(popularStocks);
@@ -182,7 +183,18 @@ export function Sidebar() {
               {searchError ? <div className="top-nav-search-empty">{searchError}</div> : null}
               {results.length > 0 ? (
                 results.map((stock) => (
-                  <button key={`${stock.symbol}-${stock.name}`} type="button" className="top-nav-search-item" onClick={() => setSearchOpen(false)}>
+                  <button
+                    key={`${stock.symbol}-${stock.name}`}
+                    type="button"
+                    className="top-nav-search-item"
+                    onClick={() => {
+                      const symbol = stock.symbol.trim().toUpperCase();
+                      if (symbol) {
+                        router.push(`/stocks/${encodeURIComponent(symbol)}`);
+                      }
+                      setSearchOpen(false);
+                    }}
+                  >
                     <span className="top-nav-search-item-arrow" aria-hidden="true">
                       <svg viewBox="0 0 24 24" width="12" height="12" focusable="false">
                         <path d="M7 17L17 7M10 7H17V14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -218,3 +230,5 @@ export function Sidebar() {
     </header>
   );
 }
+
+
