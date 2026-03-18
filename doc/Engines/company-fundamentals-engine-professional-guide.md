@@ -50,12 +50,21 @@ ClickHouse-backed endpoints:
 - `/v1/stocks/screener` -> `fundamental_factors` (latest row per symbol)
 
 ## 5. Query Contracts
+Identifier contract for fundamentals routes:
+- preferred: `instrument_id` (for example `XNSE:ADANIPORTS`)
+- fallback: `symbol` (for example `ADANIPORTS`)
+
+Backend matching in Postgres supports both:
+- exact `instrument_id`
+- symbol part from `instrument_id` via `split_part(instrument_id, ':', 2)`
+
 ### 5.1 Company Profile
 Endpoint:
-- `GET /v1/company-profile?symbol=ADANIPORTS`
+- `GET /v1/company-profile?instrument_id=XNSE:ADANIPORTS`
+- fallback: `GET /v1/company-profile?symbol=ADANIPORTS`
 
 Required params:
-- `symbol`
+- `instrument_id` or `symbol`
 
 Response shape (example):
 ```json
@@ -70,6 +79,7 @@ Response shape (example):
   "sharesOutstanding": 2160000000,
   "marketCapitalization": 2650000000000,
   "country": "IN",
+  "instrument_id": "XNSE:ADANIPORTS",
   "profile": {},
   "updated_at": "2026-03-18T08:30:11.302Z"
 }
@@ -77,11 +87,12 @@ Response shape (example):
 
 ### 5.2 Financials Reported
 Endpoint:
-- `GET /v1/financials-reported?symbol=ADANIPORTS&page=1&limit=100`
+- `GET /v1/financials-reported?instrument_id=XNSE:ADANIPORTS&page=1&limit=100`
+- fallback: `GET /v1/financials-reported?symbol=ADANIPORTS&page=1&limit=100`
 - optional date window: `from=YYYY-MM-DD&to=YYYY-MM-DD`
 
 Required params:
-- `symbol`
+- `instrument_id` or `symbol`
 
 Optional params:
 - `from`
@@ -91,10 +102,11 @@ Optional params:
 
 ### 5.3 Metric
 Endpoint:
-- `GET /v1/metric?symbol=ADANIPORTS`
+- `GET /v1/metric?instrument_id=XNSE:ADANIPORTS`
+- fallback: `GET /v1/metric?symbol=ADANIPORTS`
 
 Required params:
-- `symbol`
+- `instrument_id` or `symbol`
 
 Optional params:
 - `page` (default `1`)
@@ -105,10 +117,11 @@ Behavior:
 
 ### 5.4 Ratios
 Endpoint:
-- `GET /v1/ratios?symbol=ADANIPORTS&page=1&limit=100`
+- `GET /v1/ratios?instrument_id=XNSE:ADANIPORTS&page=1&limit=100`
+- fallback: `GET /v1/ratios?symbol=ADANIPORTS&page=1&limit=100`
 
 Required params:
-- `symbol`
+- `instrument_id` or `symbol`
 
 Optional params:
 - `page`
@@ -116,10 +129,11 @@ Optional params:
 
 ### 5.5 Earnings
 Endpoint:
-- `GET /v1/earnings?symbol=ADANIPORTS&page=1&limit=100`
+- `GET /v1/earnings?instrument_id=XNSE:ADANIPORTS&page=1&limit=100`
+- fallback: `GET /v1/earnings?symbol=ADANIPORTS&page=1&limit=100`
 
 Required params:
-- `symbol`
+- `instrument_id` or `symbol`
 
 Optional params:
 - `page`
@@ -127,10 +141,11 @@ Optional params:
 
 ### 5.6 Fundamentals Time Series
 Endpoint:
-- `GET /v1/fundamentals/timeseries?symbol=ADANIPORTS&concept=Revenues&limit=40`
+- `GET /v1/fundamentals/timeseries?instrument_id=XNSE:ADANIPORTS&concept=Revenues&limit=40`
+- fallback: `GET /v1/fundamentals/timeseries?symbol=ADANIPORTS&concept=Revenues&limit=40`
 
 Required params:
-- `symbol`
+- `instrument_id` or `symbol`
 - `concept`
 
 Optional params:

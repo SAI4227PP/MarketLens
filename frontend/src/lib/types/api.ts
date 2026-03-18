@@ -29,6 +29,16 @@ export interface SearchSymbolResult {
   sector?: string;
   industry?: string;
   market_cap?: number;
+  instrument?: {
+    instrument_id?: string;
+    symbol?: string;
+    exchange?: string;
+    [key: string]: unknown;
+  };
+  instrument_identifiers?: {
+    instrument_id?: string;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 

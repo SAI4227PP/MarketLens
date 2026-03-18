@@ -189,7 +189,7 @@ func SECFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	symbol, err := requireQuery(r, "symbol")
+	instrumentID, err := requireFundamentalsQueryID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -199,7 +199,7 @@ func SECFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
 	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
-		return e.FinancialsReported(ctx, symbol, from, to, page, limit)
+		return e.FinancialsReported(ctx, instrumentID, from, to, page, limit)
 	})
 }
 
@@ -207,7 +207,7 @@ func SECMetricHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	symbol, err := requireQuery(r, "symbol")
+	instrumentID, err := requireFundamentalsQueryID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -215,7 +215,7 @@ func SECMetricHandler(w http.ResponseWriter, r *http.Request) {
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 1)
 	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
-		return e.Metric(ctx, symbol, page, limit)
+		return e.Metric(ctx, instrumentID, page, limit)
 	})
 }
 
@@ -223,7 +223,7 @@ func SECEarningsHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	symbol, err := requireQuery(r, "symbol")
+	instrumentID, err := requireFundamentalsQueryID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -231,7 +231,7 @@ func SECEarningsHandler(w http.ResponseWriter, r *http.Request) {
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
 	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
-		return e.Earnings(ctx, symbol, page, limit)
+		return e.Earnings(ctx, instrumentID, page, limit)
 	})
 }
 
@@ -239,13 +239,13 @@ func SECCompanyProfileHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	symbol, err := requireQuery(r, "symbol")
+	instrumentID, err := requireFundamentalsQueryID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
-		return e.CompanyProfile(ctx, symbol)
+		return e.CompanyProfile(ctx, instrumentID)
 	})
 }
 
@@ -253,7 +253,7 @@ func SECRatiosHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	symbol, err := requireQuery(r, "symbol")
+	instrumentID, err := requireFundamentalsQueryID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -261,7 +261,7 @@ func SECRatiosHandler(w http.ResponseWriter, r *http.Request) {
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
 	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
-		return e.Ratios(ctx, symbol, page, limit)
+		return e.Ratios(ctx, instrumentID, page, limit)
 	})
 }
 
@@ -269,7 +269,7 @@ func SECFundamentalsTimeseriesHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	symbol, err := requireQuery(r, "symbol")
+	instrumentID, err := requireFundamentalsQueryID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -281,8 +281,15 @@ func SECFundamentalsTimeseriesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 40)
 	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
-		return e.FundamentalTimeseries(ctx, symbol, concept, limit)
+		return e.FundamentalTimeseries(ctx, instrumentID, concept, limit)
 	})
+}
+
+func requireFundamentalsQueryID(r *http.Request) (string, error) {
+	if id := strings.TrimSpace(r.URL.Query().Get("instrument_id")); id != "" {
+		return id, nil
+	}
+	return requireQuery(r, "symbol")
 }
 
 func SECInsiderTransactionsHandler(w http.ResponseWriter, r *http.Request) {

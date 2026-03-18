@@ -17,12 +17,12 @@ export const endpoints = {
     apiGet<unknown>("/v1/backtest/decay", { factor }),
   searchSymbols: (q: string, limit = 20) =>
     apiGet<SearchResponse>("/v1/search", { q, limit }),
-  secCompanyProfile: (symbol: string) =>
-    apiGet<unknown>("/v1/company-profile", { symbol }),
-  secFinancials: (symbol: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/financials-reported", { symbol, page, limit }),
-  secRatios: (symbol: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/ratios", { symbol, page, limit }),
-  secEarnings: (symbol: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/earnings", { symbol, page, limit })
+  secCompanyProfile: (instrumentId: string) =>
+    apiGet<unknown>("/v1/company-profile", { instrument_id: instrumentId }),
+  secFinancials: (instrumentId: string, page = 1, limit = 100) =>
+    apiGet<unknown>("/v1/financials-reported", { instrument_id: instrumentId, page, limit }),
+  secRatios: (instrumentId: string, page = 1, limit = 100) =>
+    apiGet<unknown>("/v1/ratios", { instrument_id: instrumentId, page, limit }),
+  secEarnings: (instrumentId: string, page = 1, limit = 100) =>
+    apiGet<unknown>("/v1/earnings", { instrument_id: instrumentId, page, limit })
 };

@@ -6,10 +6,12 @@ import { Topbar } from "@/components/layout/Topbar";
 import { Panel } from "@/components/ui/Panel";
 import { JsonPreview } from "@/components/ui/JsonPreview";
 import { endpoints } from "@/lib/api/endpoints";
+import type { SearchSymbolResult } from "@/lib/types/api";
 
 interface StockFundamentalsPageProps {
   symbol: string;
 }
+
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -42,6 +44,30 @@ function readNextPage(payload: unknown): number | null {
   return null;
 }
 
+function normalizeUpper(value: string | undefined): string {
+  return typeof value === "string" ? value.trim().toUpperCase() : "";
+}
+
+function resolveInstrumentId(results: SearchSymbolResult[], symbol: string): string | null {
+  const candidates = results
+    .map((item) => {
+      const instrumentId = item.instrument?.instrument_id ?? item.instrument_identifiers?.instrument_id;
+      const itemSymbol = normalizeUpper(item.instrument?.symbol) || normalizeUpper(item.symbol);
+      return {
+        instrumentId,
+        itemSymbol
+      };
+    })
+    .filter((item): item is { instrumentId: string; itemSymbol: string } => Boolean(item.instrumentId));
+
+  if (candidates.length === 0) return null;
+
+  const exact = candidates.filter((item) => item.itemSymbol === symbol);
+  if (exact.length > 0) return exact[0].instrumentId;
+
+  return candidates[0].instrumentId;
+}
+
 async function fetchAllPages(
   fetchPage: (page: number) => Promise<unknown>,
   selectRows: (payload: unknown) => Record<string, unknown>[]
@@ -72,6 +98,7 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
   const [financialPages, setFinancialPages] = useState<unknown[]>([]);
   const [ratioPages, setRatioPages] = useState<unknown[]>([]);
   const [earningsPages, setEarningsPages] = useState<unknown[]>([]);
+  const [resolvedInstrumentId, setResolvedInstrumentId] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -84,23 +111,29 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
       setLoading(true);
       setError("");
       try {
-        const profilePromise = endpoints.secCompanyProfile(normalized);
+        const searchData = await endpoints.searchSymbols(normalized, 20);
+        const instrumentId = resolveInstrumentId(searchData.results ?? [], normalized);
+        if (!instrumentId) {
+          throw new Error(`No instrument_id found for ${normalized}`);
+        }
+
+        const profilePromise = endpoints.secCompanyProfile(instrumentId);
         const financialPromise = fetchAllPages(
-          (page) => endpoints.secFinancials(normalized, page, 100),
+          (page) => endpoints.secFinancials(instrumentId, page, 100),
           (payload) => {
             const rec = asRecord(payload);
             return asRows(rec?.records ?? rec?.data);
           }
         );
         const ratiosPromise = fetchAllPages(
-          (page) => endpoints.secRatios(normalized, page, 100),
+          (page) => endpoints.secRatios(instrumentId, page, 100),
           (payload) => {
             const rec = asRecord(payload);
             return asRows(rec?.data);
           }
         );
         const earningsPromise = fetchAllPages(
-          (page) => endpoints.secEarnings(normalized, page, 100),
+          (page) => endpoints.secEarnings(instrumentId, page, 100),
           (payload) => {
             const rec = asRecord(payload);
             return asRows(rec?.data);
@@ -115,6 +148,7 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
         ]);
 
         if (cancelled) return;
+        setResolvedInstrumentId(instrumentId);
         setProfile(profileData);
         setFinancials(financialData.items);
         setRatios(ratioData.items);
@@ -158,8 +192,8 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
           <div className="market-brief-value">{formatMetric(profileRec.exchange)}</div>
         </div>
         <div className="market-brief-item">
-          <div className="market-brief-label">Market Cap</div>
-          <div className="market-brief-value">{formatMetric(profileRec.marketCapitalization)}</div>
+          <div className="market-brief-label">Instrument ID</div>
+          <div className="market-brief-value">{formatMetric(resolvedInstrumentId)}</div>
         </div>
         <div className="market-brief-item">
           <div className="market-brief-label">Total Records</div>
