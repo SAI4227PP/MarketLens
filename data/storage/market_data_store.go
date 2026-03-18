@@ -290,6 +290,10 @@ LIMIT 1;
 }
 
 func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symbol, from, to string, limit int) ([]map[string]any, bool, error) {
+	return p.FetchFinancialStatementsPage(ctx, symbol, from, to, limit, 0)
+}
+
+func (p *PostgresRecordStore) FetchFinancialStatementsPage(ctx context.Context, symbol, from, to string, limit, offset int) ([]map[string]any, bool, error) {
 	if p == nil || p.pool == nil {
 		return nil, false, errors.New("postgres store is not configured")
 	}
@@ -300,8 +304,11 @@ func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symb
 	if limit <= 0 {
 		limit = 20
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	var (
 		params []any
@@ -326,6 +333,7 @@ func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symb
 		conds = append(conds, fmt.Sprintf("report_date <= $%d", len(params)))
 	}
 	params = append(params, limit)
+	params = append(params, offset)
 
 	query := fmt.Sprintf(`
 SELECT
@@ -341,7 +349,7 @@ SELECT
 FROM financial_statements
 WHERE %s
 ORDER BY report_date DESC NULLS LAST, updated_at DESC
-LIMIT $%d`, strings.Join(conds, " AND "), len(params))
+LIMIT $%d OFFSET $%d`, strings.Join(conds, " AND "), len(params)-1, len(params))
 
 	rows, err := p.pool.Query(ctx, query, params...)
 	if err != nil {
@@ -408,6 +416,10 @@ LIMIT $%d`, strings.Join(conds, " AND "), len(params))
 }
 
 func (p *PostgresRecordStore) FetchEarnings(ctx context.Context, symbol string, limit int) ([]map[string]any, bool, error) {
+	return p.FetchEarningsPage(ctx, symbol, limit, 0)
+}
+
+func (p *PostgresRecordStore) FetchEarningsPage(ctx context.Context, symbol string, limit, offset int) ([]map[string]any, bool, error) {
 	if p == nil || p.pool == nil {
 		return nil, false, errors.New("postgres store is not configured")
 	}
@@ -418,8 +430,11 @@ func (p *PostgresRecordStore) FetchEarnings(ctx context.Context, symbol string, 
 	if limit <= 0 {
 		limit = 40
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	const query = `
 SELECT instrument_id, period, actual_eps, estimate_eps, surprise, surprise_percent, updated_at
@@ -427,9 +442,9 @@ FROM earnings
 WHERE upper(instrument_id) = upper($1)
    OR upper(split_part(instrument_id, ':', 2)) = upper($1)
 ORDER BY updated_at DESC, period DESC
-LIMIT $2;
+LIMIT $2 OFFSET $3;
 `
-	rows, err := p.pool.Query(ctx, query, symbol, limit)
+	rows, err := p.pool.Query(ctx, query, symbol, limit, offset)
 	if err != nil {
 		return nil, false, err
 	}
@@ -447,10 +462,6 @@ LIMIT $2;
 		)
 		if err := rows.Scan(&instrumentID, &period, &actualEPS, &estimateEPS, &surprise, &surprisePercent, &updatedAt); err != nil {
 			return nil, false, err
-		}
-		if actualEPS == nil {
-			// Schema requires actual_eps; skip incomplete rows.
-			continue
 		}
 		row := map[string]any{
 			"instrument_id":    instrumentID,
@@ -473,6 +484,14 @@ LIMIT $2;
 }
 
 func (p *PostgresRecordStore) FetchRatiosLatest(ctx context.Context, symbol string) (map[string]any, bool, error) {
+	rows, ok, err := p.FetchRatios(ctx, symbol, 1, 0)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return rows[0], true, nil
+}
+
+func (p *PostgresRecordStore) FetchRatios(ctx context.Context, symbol string, limit, offset int) ([]map[string]any, bool, error) {
 	if p == nil || p.pool == nil {
 		return nil, false, errors.New("postgres store is not configured")
 	}
@@ -480,43 +499,64 @@ func (p *PostgresRecordStore) FetchRatiosLatest(ctx context.Context, symbol stri
 	if symbol == "" {
 		return nil, false, errors.New("symbol is required")
 	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	const query = `
 SELECT instrument_id, date, metrics, updated_at
 FROM ratios
 WHERE upper(instrument_id) = upper($1)
    OR upper(split_part(instrument_id, ':', 2)) = upper($1)
 ORDER BY date DESC NULLS LAST, updated_at DESC
-LIMIT 1;
+LIMIT $2 OFFSET $3;
 `
-	var (
-		instrumentID string
-		date         *time.Time
-		metricsRaw   []byte
-		updatedAt    time.Time
-	)
-	err := p.pool.QueryRow(ctx, query, symbol).Scan(&instrumentID, &date, &metricsRaw, &updatedAt)
+	rows, err := p.pool.Query(ctx, query, symbol, limit, offset)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, nil
-		}
 		return nil, false, err
 	}
-	metrics := map[string]any{}
-	if len(metricsRaw) > 0 {
-		_ = json.Unmarshal(metricsRaw, &metrics)
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			instrumentID string
+			date         *time.Time
+			metricsRaw   []byte
+			updatedAt    time.Time
+		)
+		if err := rows.Scan(&instrumentID, &date, &metricsRaw, &updatedAt); err != nil {
+			return nil, false, err
+		}
+		metrics := map[string]any{}
+		if len(metricsRaw) > 0 {
+			_ = json.Unmarshal(metricsRaw, &metrics)
+		}
+		var dateStr any = nil
+		if date != nil {
+			dateStr = date.Format(time.RFC3339Nano)
+		}
+		row := map[string]any{
+			"instrument_id": instrumentID,
+			"date":          dateStr,
+			"metrics":       metrics,
+			"updated_at":    updatedAt.UTC().Format(time.RFC3339Nano),
+		}
+		if date != nil {
+			row["date"] = date.Format(time.RFC3339Nano)
+		}
+		out = append(out, row)
 	}
-	var dateStr any = nil
-	if date != nil {
-		dateStr = date.Format(time.RFC3339Nano)
+	if rows.Err() != nil {
+		return nil, false, rows.Err()
 	}
-	out := map[string]any{
-		"instrument_id": instrumentID,
-		"date":          dateStr,
-		"metrics":       metrics,
-		"updated_at":    updatedAt.UTC().Format(time.RFC3339Nano),
-	}
-	if date != nil {
-		out["date"] = date.Format(time.RFC3339Nano)
+	if len(out) == 0 {
+		return nil, false, nil
 	}
 	return out, true, nil
 }
@@ -552,3 +592,6 @@ func hashPayload(payload []byte) string {
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
 }
+
+
+

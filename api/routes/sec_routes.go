@@ -127,8 +127,10 @@ func SECFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	from := r.URL.Query().Get("from")
 	to := r.URL.Query().Get("to")
+	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
+	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchFinancialsReportedFromStore(ctx, symbol, from, to)
+		return e.FetchFinancialsReportedFromStorePaged(ctx, symbol, from, to, page, limit)
 	})
 }
 
@@ -155,9 +157,10 @@ func SECEarningsHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 50)
+	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
+	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchEarningsFromStore(ctx, symbol, limit)
+		return e.FetchEarningsFromStorePaged(ctx, symbol, page, limit)
 	})
 }
 
@@ -184,8 +187,10 @@ func SECRatiosHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
+	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
 	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchStockMetricFromStore(ctx, symbol)
+		return e.FetchStockMetricFromStorePaged(ctx, symbol, page, limit)
 	})
 }
 
@@ -409,3 +414,6 @@ func (j *secUniverseLoaderRuntime) status() map[string]any {
 		"summary":        j.summary,
 	}
 }
+
+
+

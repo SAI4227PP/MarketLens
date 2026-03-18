@@ -356,10 +356,11 @@ func NewSECFinancialEngineWithConfig(cfg SECFinancialEngineConfig) *SECFinancial
 		if err := pgStore.Setup(context.Background()); err != nil {
 			initErr = fmt.Errorf("sec postgres setup failed: %w", err)
 		} else {
-			if err := chStore.Setup(context.Background()); err != nil {
-				initErr = fmt.Errorf("sec clickhouse setup failed: %w", err)
-			} else {
+			if err := chStore.Setup(context.Background()); err == nil {
 				composed = storage.NewCompositeStore(redisStore, pgStore, chStore)
+			} else {
+				// Keep SEC persistence live on Postgres even when ClickHouse is unavailable.
+				composed = storage.NewCompositeStore(redisStore, pgStore)
 			}
 		}
 	} else {
@@ -443,23 +444,37 @@ func (s *SECFinancialEngine) FetchFinancialsReported(ctx context.Context, symbol
 }
 
 func (s *SECFinancialEngine) FetchFinancialsReportedFromStore(ctx context.Context, symbol, from, to string) (map[string]any, error) {
+	return s.FetchFinancialsReportedFromStorePaged(ctx, symbol, from, to, 1, 100)
+}
+
+func (s *SECFinancialEngine) FetchFinancialsReportedFromStorePaged(ctx context.Context, symbol, from, to string, page, limit int) (map[string]any, error) {
 	if s == nil {
 		return nil, errors.New("sec engine is not configured")
 	}
+	if s.pgStore == nil {
+		return nil, errors.New("postgres store is not configured")
+	}
 	symbol = normalizeSymbol(symbol)
-	if s.pgStore != nil {
-		if rows, ok, err := s.pgStore.FetchFinancialStatements(ctx, symbol, from, to, 50); err != nil {
-			return nil, err
-		} else if ok {
-			return buildFinancialsReportedPayload("store", symbol, rows), nil
-		}
-	}
-	if rows, ok, err := s.fetchFinancialStatementsFromClickHouse(ctx, symbol, from, to, 50); err != nil {
+	page, limit, offset := sanitizePagination(page, limit, 100, 1000)
+	rows, ok, err := s.pgStore.FetchFinancialStatementsPage(ctx, symbol, from, to, limit+1, offset)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		return buildFinancialsReportedPayload("clickhouse", symbol, rows), nil
 	}
-	return nil, errors.New("financial statements not found")
+	if !ok {
+		return nil, errors.New("financial statements not found")
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	payload := buildFinancialsReportedPayload("postgres", symbol, rows)
+	payload["pagination"] = map[string]any{
+		"page":      page,
+		"limit":     limit,
+		"has_more":  hasMore,
+		"next_page": nextPageOrNil(page, hasMore),
+	}
+	return payload, nil
 }
 
 func (s *SECFinancialEngine) FetchCompanyProfile(ctx context.Context, symbol string) (map[string]any, error) {
@@ -517,19 +532,50 @@ func (s *SECFinancialEngine) FetchCompanyProfileFromStore(ctx context.Context, s
 	if s == nil {
 		return nil, errors.New("sec engine is not configured")
 	}
-	if s.pgStore != nil {
-		if row, ok, err := s.pgStore.FetchFundamentalsProfile(ctx, symbol); err != nil {
-			return nil, err
-		} else if ok {
-			return row, nil
-		}
+	if s.pgStore == nil {
+		return nil, errors.New("postgres store is not configured")
 	}
-	if row, ok, err := s.fetchFundamentalsProfileFromClickHouse(ctx, symbol); err != nil {
+	symbol = normalizeSymbol(symbol)
+	row, ok, err := s.pgStore.FetchFundamentalsProfile(ctx, symbol)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		return row, nil
 	}
-	return nil, errors.New("company profile not found")
+	if !ok {
+		return nil, errors.New("company profile not found")
+	}
+
+	currency := asString(row["currency"])
+	if strings.TrimSpace(currency) == "" {
+		currency = secCurrency
+	}
+	ticker := asString(row["ticker"])
+	if strings.TrimSpace(ticker) == "" {
+		ticker = symbol
+	}
+
+	payload := map[string]any{
+		"schema_version":       1,
+		"source":               "postgres",
+		"provider":             "marketlens",
+		"currency":             currency,
+		"ingest_time":          row["updated_at"],
+		"ticker":               ticker,
+		"name":                 row["name"],
+		"exchange":             row["exchange"],
+		"sharesOutstanding":    toFloat(row["shares_outstanding"]),
+		"marketCapitalization": toFloat(row["market_cap"]),
+		"weburl":               row["website"],
+		"logo":                 row["logo"],
+		"ipoDate":              row["ipo_date"],
+		"finnhubIndustry":      row["sector"],
+		"gsector":              row["sector"],
+		"instrument_id":        row["instrument_id"],
+		"country":              row["country"],
+		"profile":              row["profile"],
+		"updated_at":           row["updated_at"],
+		"record":               row,
+	}
+	return payload, nil
 }
 
 func (s *SECFinancialEngine) fetchFundamentalsProfileFromClickHouse(ctx context.Context, symbol string) (map[string]any, bool, error) {
@@ -597,23 +643,70 @@ func (s *SECFinancialEngine) FetchStockMetric(ctx context.Context, symbol string
 }
 
 func (s *SECFinancialEngine) FetchStockMetricFromStore(ctx context.Context, symbol string) (map[string]any, error) {
+	return s.FetchStockMetricFromStorePaged(ctx, symbol, 1, 1)
+}
+
+func (s *SECFinancialEngine) FetchStockMetricFromStorePaged(ctx context.Context, symbol string, page, limit int) (map[string]any, error) {
 	if s == nil {
 		return nil, errors.New("sec engine is not configured")
 	}
+	if s.pgStore == nil {
+		return nil, errors.New("postgres store is not configured")
+	}
 	symbol = normalizeSymbol(symbol)
-	if s.pgStore != nil {
-		if row, ok, err := s.pgStore.FetchRatiosLatest(ctx, symbol); err != nil {
-			return nil, err
-		} else if ok {
-			return row, nil
-		}
-	}
-	if row, ok, err := s.fetchRatiosFromClickHouse(ctx, symbol); err != nil {
+	page, limit, offset := sanitizePagination(page, limit, 100, 1000)
+	rows, ok, err := s.pgStore.FetchRatios(ctx, symbol, limit+1, offset)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		return row, nil
 	}
-	return nil, errors.New("metrics not found")
+	if !ok {
+		return nil, errors.New("metrics not found")
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	data := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		metric, _ := row["metrics"].(map[string]any)
+		if metric == nil {
+			metric = map[string]any{}
+		}
+		data = append(data, map[string]any{
+			"instrument_id": row["instrument_id"],
+			"date":          row["date"],
+			"metric":        metric,
+			"metrics":       metric,
+			"updated_at":    row["updated_at"],
+			"record":        row,
+		})
+	}
+
+	first := data[0]
+	payload := map[string]any{
+		"schema_version": 1,
+		"source":         "postgres",
+		"provider":       "marketlens",
+		"currency":       secCurrency,
+		"ingest_time":    first["updated_at"],
+		"symbol":         symbol,
+		"instrument_id":  first["instrument_id"],
+		"date":           first["date"],
+		"metric":         first["metric"],
+		"metrics":        first["metrics"],
+		"updated_at":     first["updated_at"],
+		"record":         first["record"],
+		"data":           data,
+		"count":          len(data),
+		"pagination": map[string]any{
+			"page":      page,
+			"limit":     limit,
+			"has_more":  hasMore,
+			"next_page": nextPageOrNil(page, hasMore),
+		},
+	}
+	return payload, nil
 }
 
 func (s *SECFinancialEngine) FetchBasicFinancials(ctx context.Context, symbol string) (map[string]any, error) {
@@ -659,23 +752,57 @@ func (s *SECFinancialEngine) FetchBasicFinancialsFromStore(ctx context.Context, 
 }
 
 func (s *SECFinancialEngine) FetchEarningsFromStore(ctx context.Context, symbol string, limit int) ([]map[string]any, error) {
+	payload, err := s.FetchEarningsFromStorePaged(ctx, symbol, 1, limit)
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := payload["data"].([]map[string]any)
+	if rows == nil {
+		return []map[string]any{}, nil
+	}
+	return rows, nil
+}
+
+func (s *SECFinancialEngine) FetchEarningsFromStorePaged(ctx context.Context, symbol string, page, limit int) (map[string]any, error) {
 	if s == nil {
 		return nil, errors.New("sec engine is not configured")
 	}
+	if s.pgStore == nil {
+		return nil, errors.New("postgres store is not configured")
+	}
 	symbol = normalizeSymbol(symbol)
-	if s.pgStore != nil {
-		if rows, ok, err := s.pgStore.FetchEarnings(ctx, symbol, limit); err != nil {
-			return nil, err
-		} else if ok {
-			return buildEarningsRows(rows), nil
-		}
-	}
-	if rows, ok, err := s.fetchEarningsFromClickHouse(ctx, symbol, limit); err != nil {
+	page, limit, offset := sanitizePagination(page, limit, 100, 1000)
+	rows, ok, err := s.pgStore.FetchEarningsPage(ctx, symbol, limit+1, offset)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		return buildEarningsRows(rows), nil
 	}
-	return nil, errors.New("earnings not found")
+	if !ok {
+		return nil, errors.New("earnings not found")
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	data := buildEarningsRows(rows)
+	payload := map[string]any{
+		"schema_version": 1,
+		"source":         "postgres",
+		"provider":       "marketlens",
+		"currency":       secCurrency,
+		"symbol":         symbol,
+		"data":           data,
+		"count":          len(data),
+		"pagination": map[string]any{
+			"page":      page,
+			"limit":     limit,
+			"has_more":  hasMore,
+			"next_page": nextPageOrNil(page, hasMore),
+		},
+	}
+	if len(data) > 0 {
+		payload["ingest_time"] = data[0]["updated_at"]
+	}
+	return payload, nil
 }
 
 func buildFinancialsReportedPayload(source, symbol string, rows []map[string]any) map[string]any {
@@ -704,23 +831,27 @@ func buildFinancialsReportedPayload(source, symbol string, rows []map[string]any
 		})
 	}
 	out["data"] = data
+	out["records"] = rows
+	out["count"] = len(rows)
 	return out
 }
 
 func buildEarningsRows(rows []map[string]any) []map[string]any {
 	data := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		if row["actual_eps"] == nil {
-			continue
-		}
 		data = append(data, map[string]any{
 			"instrument_id":    row["instrument_id"],
 			"period":           row["period"],
+			"endDate":          row["period"],
+			"actual":           row["actual_eps"],
+			"estimate":         row["estimate_eps"],
+			"surprise":         row["surprise"],
+			"surprisePercent":  row["surprise_percent"],
 			"actual_eps":       row["actual_eps"],
 			"estimate_eps":     row["estimate_eps"],
-			"surprise":         row["surprise"],
 			"surprise_percent": row["surprise_percent"],
 			"updated_at":       row["updated_at"],
+			"record":           row,
 		})
 	}
 	return data
@@ -2259,6 +2390,29 @@ func latestDate(values ...string) string {
 	return best
 }
 
+func sanitizePagination(page, limit, defaultLimit, maxLimit int) (int, int, int) {
+	if page <= 0 {
+		page = 1
+	}
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if maxLimit > 0 && limit > maxLimit {
+		limit = maxLimit
+	}
+	offset := (page - 1) * limit
+	if offset < 0 {
+		offset = 0
+	}
+	return page, limit, offset
+}
+
+func nextPageOrNil(page int, hasMore bool) any {
+	if !hasMore {
+		return nil
+	}
+	return page + 1
+}
 func safeRatio(numerator, denominator float64) float64 {
 	if denominator == 0 {
 		return 0
@@ -4211,3 +4365,8 @@ func gzipDecompressBytes(data []byte) ([]byte, error) {
 	defer zr.Close()
 	return io.ReadAll(zr)
 }
+
+
+
+
+
