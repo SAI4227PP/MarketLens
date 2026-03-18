@@ -27,15 +27,7 @@ var (
 	marketWSRedisByConn = map[string]*streaming.RedisStream{}
 )
 
-func MarketStreamWSHandler(w http.ResponseWriter, r *http.Request) {
-	if !methodRequired(w, r, http.MethodGet) {
-		return
-	}
-	if !isWebSocketUpgradeRequest(r) {
-		writeError(w, http.StatusBadRequest, "websocket upgrade required")
-		return
-	}
-
+func MarketStreamWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	provider := parseMarketProvider(r.URL.Query().Get("provider"))
 	streamMode := parseMarketStreamMode(r.URL.Query().Get("stream"))
 	interval := parseMarketInterval(r.URL.Query().Get("interval"))
@@ -64,36 +56,6 @@ func MarketStreamWSHandler(w http.ResponseWriter, r *http.Request) {
 	default:
 		streamTicks(ctx, conn, redisStream, provider, source, includeSnapshot, snapshotLimit)
 	}
-}
-
-func isWebSocketUpgradeRequest(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if !headerContainsToken(r.Header, "Connection", "upgrade") {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
-		return false
-	}
-	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) == "" {
-		return false
-	}
-	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) == "" {
-		return false
-	}
-	return true
-}
-
-func headerContainsToken(h http.Header, key string, want string) bool {
-	for _, v := range h.Values(key) {
-		for _, token := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), want) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func streamTicks(
