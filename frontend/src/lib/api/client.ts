@@ -1,5 +1,17 @@
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "https://backend.trackeatfit.me";
 
+export class ApiError extends Error {
+  status: number;
+  body: string;
+
+  constructor(status: number, body: string, message?: string) {
+    super(message ?? `Request failed ${status}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
 function buildUrl(path: string, params?: Record<string, string | number | undefined>) {
   const url = new URL(path, API_BASE);
   if (params) {
@@ -22,7 +34,7 @@ export async function apiGet<T>(
 
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Request failed ${res.status}: ${text.slice(0, 200)}`);
+    throw new ApiError(res.status, text, `Request failed ${res.status}: ${text.slice(0, 200)}`);
   }
 
   try {

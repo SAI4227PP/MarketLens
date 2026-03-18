@@ -87,6 +87,9 @@ func (e *Engine) CompanyProfile(ctx context.Context, symbol string) (map[string]
 	if !ok {
 		return nil, errors.New("company profile not found")
 	}
+	if isETFFundamentalsRow(row) {
+		return row, nil
+	}
 
 	currency := asString(row["currency"])
 	if strings.TrimSpace(currency) == "" {
@@ -644,4 +647,19 @@ func toFloat(v any) float64 {
 
 func formatFloatParam(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func isETFFundamentalsRow(row map[string]any) bool {
+	if row == nil {
+		return false
+	}
+	if cls, ok := row["etf_classification"].(map[string]any); ok {
+		if isETF, ok := cls["is_etf"].(bool); ok && isETF {
+			return true
+		}
+	}
+	if row["etf_market"] != nil {
+		return true
+	}
+	return false
 }

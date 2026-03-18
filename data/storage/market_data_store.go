@@ -197,6 +197,7 @@ func (p *PostgresRecordStore) FetchFundamentalsProfile(ctx context.Context, symb
 
 	const query = `
 SELECT
+    id,
     instrument_id,
     COALESCE(name, '') AS name,
     COALESCE(ticker, '') AS ticker,
@@ -211,7 +212,23 @@ SELECT
     COALESCE(shares_outstanding, 0) AS shares_outstanding,
     COALESCE(market_cap, 0) AS market_cap,
     profile,
-    updated_at
+    updated_at,
+    index_market,
+    index_range,
+    index_performance,
+    index_liquidity,
+    index_market_cap,
+    index_proximity,
+    advance_decline,
+    index_constituents,
+    etf_market,
+    etf_range,
+    etf_tracking,
+    etf_liquidity,
+    etf_classification,
+    bond_market,
+    bond_liquidity,
+    bond_specification
 FROM fundamentals
 WHERE upper(ticker) = upper($1)
    OR upper(instrument_id) = upper($1)
@@ -220,6 +237,7 @@ ORDER BY updated_at DESC
 LIMIT 1;
 `
 	var (
+		id               int64
 		instrumentID     string
 		name             string
 		ticker           string
@@ -235,8 +253,25 @@ LIMIT 1;
 		marketCap        float64
 		profileRaw       []byte
 		updatedAt        time.Time
+		indexMarketRaw   []byte
+		indexRangeRaw    []byte
+		indexPerfRaw     []byte
+		indexLiqRaw      []byte
+		indexMCapRaw     []byte
+		indexProxRaw     []byte
+		advDeclRaw       []byte
+		constituentsRaw  []byte
+		etfMarketRaw     []byte
+		etfRangeRaw      []byte
+		etfTrackingRaw   []byte
+		etfLiquidityRaw  []byte
+		etfClassRaw      []byte
+		bondMarketRaw    []byte
+		bondLiquidityRaw []byte
+		bondSpecRaw      []byte
 	)
 	err := p.pool.QueryRow(ctx, query, symbol).Scan(
+		&id,
 		&instrumentID,
 		&name,
 		&ticker,
@@ -252,6 +287,22 @@ LIMIT 1;
 		&marketCap,
 		&profileRaw,
 		&updatedAt,
+		&indexMarketRaw,
+		&indexRangeRaw,
+		&indexPerfRaw,
+		&indexLiqRaw,
+		&indexMCapRaw,
+		&indexProxRaw,
+		&advDeclRaw,
+		&constituentsRaw,
+		&etfMarketRaw,
+		&etfRangeRaw,
+		&etfTrackingRaw,
+		&etfLiquidityRaw,
+		&etfClassRaw,
+		&bondMarketRaw,
+		&bondLiquidityRaw,
+		&bondSpecRaw,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -259,10 +310,17 @@ LIMIT 1;
 		}
 		return nil, false, err
 	}
-	profile := map[string]any{}
-	if len(profileRaw) > 0 {
-		_ = json.Unmarshal(profileRaw, &profile)
+	decodeJSON := func(raw []byte) any {
+		if len(raw) == 0 {
+			return nil
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil
+		}
+		return v
 	}
+	profile := decodeJSON(profileRaw)
 
 	var ipoDateStr any = nil
 	if ipoDate != nil {
@@ -270,6 +328,7 @@ LIMIT 1;
 	}
 
 	out := map[string]any{
+		"id":                 id,
 		"instrument_id":      instrumentID,
 		"name":               name,
 		"ticker":             ticker,
@@ -285,6 +344,22 @@ LIMIT 1;
 		"market_cap":         marketCap,
 		"profile":            profile,
 		"updated_at":         updatedAt.UTC().Format(time.RFC3339Nano),
+		"index_market":       decodeJSON(indexMarketRaw),
+		"index_range":        decodeJSON(indexRangeRaw),
+		"index_performance":  decodeJSON(indexPerfRaw),
+		"index_liquidity":    decodeJSON(indexLiqRaw),
+		"index_market_cap":   decodeJSON(indexMCapRaw),
+		"index_proximity":    decodeJSON(indexProxRaw),
+		"advance_decline":    decodeJSON(advDeclRaw),
+		"index_constituents": decodeJSON(constituentsRaw),
+		"etf_market":         decodeJSON(etfMarketRaw),
+		"etf_range":          decodeJSON(etfRangeRaw),
+		"etf_tracking":       decodeJSON(etfTrackingRaw),
+		"etf_liquidity":      decodeJSON(etfLiquidityRaw),
+		"etf_classification": decodeJSON(etfClassRaw),
+		"bond_market":        decodeJSON(bondMarketRaw),
+		"bond_liquidity":     decodeJSON(bondLiquidityRaw),
+		"bond_specification": decodeJSON(bondSpecRaw),
 	}
 	return out, true, nil
 }

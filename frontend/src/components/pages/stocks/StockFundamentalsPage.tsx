@@ -6,6 +6,7 @@ import { Topbar } from "@/components/layout/Topbar";
 import { Panel } from "@/components/ui/Panel";
 import { JsonPreview } from "@/components/ui/JsonPreview";
 import { endpoints } from "@/lib/api/endpoints";
+import { ApiError } from "@/lib/api/client";
 import type { SearchSymbolResult } from "@/lib/types/api";
 
 interface StockFundamentalsPageProps {
@@ -48,7 +49,7 @@ function normalizeUpper(value: string | undefined): string {
   return typeof value === "string" ? value.trim().toUpperCase() : "";
 }
 
-function resolveInstrumentId(results: SearchSymbolResult[], symbol: string): string | null {
+function resolveInstrumentCandidates(results: SearchSymbolResult[], symbol: string): string[] {
   const candidates = results
     .map((item) => {
       const instrumentId = item.instrument?.instrument_id ?? item.instrument_identifiers?.instrument_id;
@@ -60,12 +61,19 @@ function resolveInstrumentId(results: SearchSymbolResult[], symbol: string): str
     })
     .filter((item): item is { instrumentId: string; itemSymbol: string } => Boolean(item.instrumentId));
 
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) return [];
 
   const exact = candidates.filter((item) => item.itemSymbol === symbol);
-  if (exact.length > 0) return exact[0].instrumentId;
-
-  return candidates[0].instrumentId;
+  const ordered = [...exact, ...candidates.filter((item) => item.itemSymbol !== symbol)];
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const c of ordered) {
+    if (!seen.has(c.instrumentId)) {
+      seen.add(c.instrumentId);
+      unique.push(c.instrumentId);
+    }
+  }
+  return unique;
 }
 
 async function fetchAllPages(
@@ -112,27 +120,56 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
       setError("");
       try {
         const searchData = await endpoints.searchSymbols(normalized, 20);
-        const instrumentId = resolveInstrumentId(searchData.results ?? [], normalized);
-        if (!instrumentId) {
+        const candidates = resolveInstrumentCandidates(searchData.results ?? [], normalized);
+        if (candidates.length === 0) {
           throw new Error(`No instrument_id found for ${normalized}`);
         }
 
-        const profilePromise = endpoints.secCompanyProfile(instrumentId);
-        const financialPromise = fetchAllPages(
+        let instrumentId = "";
+        let profileData: unknown = null;
+        for (const candidate of candidates) {
+          try {
+            profileData = await endpoints.secCompanyProfile(candidate);
+            instrumentId = candidate;
+            break;
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) continue;
+            throw err;
+          }
+        }
+        if (!instrumentId) {
+          throw new Error(`No fundamentals data found for ${normalized} across available listings.`);
+        }
+
+        const fetchOptionalPages = async (
+          fetchPage: (page: number) => Promise<unknown>,
+          selectRows: (payload: unknown) => Record<string, unknown>[]
+        ): Promise<{ items: Record<string, unknown>[]; pages: unknown[] }> => {
+          try {
+            return await fetchAllPages(fetchPage, selectRows);
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) {
+              return { items: [], pages: [] };
+            }
+            throw err;
+          }
+        };
+
+        const financialPromise = fetchOptionalPages(
           (page) => endpoints.secFinancials(instrumentId, page, 100),
           (payload) => {
             const rec = asRecord(payload);
             return asRows(rec?.records ?? rec?.data);
           }
         );
-        const ratiosPromise = fetchAllPages(
+        const ratiosPromise = fetchOptionalPages(
           (page) => endpoints.secRatios(instrumentId, page, 100),
           (payload) => {
             const rec = asRecord(payload);
             return asRows(rec?.data);
           }
         );
-        const earningsPromise = fetchAllPages(
+        const earningsPromise = fetchOptionalPages(
           (page) => endpoints.secEarnings(instrumentId, page, 100),
           (payload) => {
             const rec = asRecord(payload);
@@ -140,8 +177,7 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
           }
         );
 
-        const [profileData, financialData, ratioData, earningsData] = await Promise.all([
-          profilePromise,
+        const [financialData, ratioData, earningsData] = await Promise.all([
           financialPromise,
           ratiosPromise,
           earningsPromise
@@ -158,7 +194,11 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
         setEarningsPages(earningsData.pages);
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Failed to fetch fundamentals");
+        if (err instanceof ApiError && err.status === 404) {
+          setError(`No fundamentals data found for ${normalized}. Try a different exchange listing or symbol.`);
+        } else {
+          setError(err instanceof Error ? err.message : "Failed to fetch fundamentals");
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -304,4 +344,10 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
     </div>
   );
 }
+
+
+
+
+
+
 
