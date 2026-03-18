@@ -21,7 +21,7 @@ func getBacktestEngine() (*backtestengine.BacktestEngine, error) {
 	backtestEngineOnce.Do(func() {
 		cfg := backtestengine.BacktestEngineConfig{
 			ClickHouseEndpoint: envOrDefault("BACKTEST_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("BACKTEST_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("BACKTEST_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("BACKTEST_TIMEOUT_SECONDS", 15),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -60,6 +60,7 @@ func BacktestHandler(w http.ResponseWriter, r *http.Request) {
 	factor := strings.TrimSpace(r.URL.Query().Get("factor"))
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
 	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
@@ -68,7 +69,8 @@ func BacktestHandler(w http.ResponseWriter, r *http.Request) {
 	emW, emWSet := parseOptionalFloat(r.URL.Query().Get("em_w"))
 	peW, peWSet := parseOptionalFloat(r.URL.Query().Get("pe_w"))
 	useAlpha := strings.EqualFold(source, "alpha")
-	if !useAlpha && factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
+	useFeature := strings.EqualFold(source, "feature")
+	if !useAlpha && !useFeature && factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
 		writeError(w, http.StatusBadRequest, "factor or model or custom weights are required")
 		return
 	}
@@ -89,6 +91,7 @@ func BacktestHandler(w http.ResponseWriter, r *http.Request) {
 
 	req := backtestengine.BacktestRequest{
 		Source:    source,
+		FeatureName: featureName,
 		Factor:    factor,
 		Model:     model,
 		Strategy:  strategy,
@@ -120,6 +123,7 @@ func BacktestDecayHandler(w http.ResponseWriter, r *http.Request) {
 	factor := strings.TrimSpace(r.URL.Query().Get("factor"))
 	model := strings.TrimSpace(r.URL.Query().Get("model"))
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
 	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
@@ -128,7 +132,8 @@ func BacktestDecayHandler(w http.ResponseWriter, r *http.Request) {
 	emW, emWSet := parseOptionalFloat(r.URL.Query().Get("em_w"))
 	peW, peWSet := parseOptionalFloat(r.URL.Query().Get("pe_w"))
 	useAlpha := strings.EqualFold(source, "alpha")
-	if !useAlpha && factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
+	useFeature := strings.EqualFold(source, "feature")
+	if !useAlpha && !useFeature && factor == "" && model == "" && !(roeWSet || emWSet || peWSet) {
 		writeError(w, http.StatusBadRequest, "factor or model or custom weights are required")
 		return
 	}
@@ -147,6 +152,7 @@ func BacktestDecayHandler(w http.ResponseWriter, r *http.Request) {
 
 	req := backtestengine.BacktestRequest{
 		Source:    source,
+		FeatureName: featureName,
 		Factor:    factor,
 		Model:     model,
 		Strategy:  strategy,

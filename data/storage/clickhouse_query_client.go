@@ -27,7 +27,7 @@ type ClickHouseQueryClient struct {
 
 const (
 	DefaultClickHouseEndpoint = "http://localhost:8123"
-	DefaultClickHouseDatabase = "finnhub_market"
+	DefaultClickHouseDatabase = "market_data"
 )
 
 func ResolveClickHouseDefaults(endpoint, database string, timeout, defaultTimeout time.Duration) (string, string, time.Duration) {

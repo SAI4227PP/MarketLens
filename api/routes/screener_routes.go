@@ -21,7 +21,7 @@ func getScreenerEngine() (*screenerengine.ScreenerEngine, error) {
 	screenerEngineOnce.Do(func() {
 		cfg := screenerengine.ScreenerEngineConfig{
 			ClickHouseEndpoint: envOrDefault("SCREENER_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("SCREENER_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("SCREENER_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("SCREENER_TIMEOUT_SECONDS", 10),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -58,6 +58,8 @@ func ScreenerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := screenerengine.ScreenerFilter{
+		Source:      strings.TrimSpace(strings.ToLower(r.URL.Query().Get("source"))),
+		FeatureName: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("feature_name"))),
 		PELT:        queryFloatPtrKey(r, "pe_lt"),
 		ROEGT:       queryFloatPtrKey(r, "roe_gt"),
 		PBLT:        queryFloatPtrKey(r, "pb_lt"),
@@ -65,6 +67,8 @@ func ScreenerHandler(w http.ResponseWriter, r *http.Request) {
 		Sector:      strings.TrimSpace(r.URL.Query().Get("sector")),
 		Industry:    strings.TrimSpace(r.URL.Query().Get("industry")),
 		Country:     strings.TrimSpace(r.URL.Query().Get("country")),
+		Exchange:    strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Currency:    strings.TrimSpace(r.URL.Query().Get("currency")),
 		DebtToEquityLT:   queryFloatPtrKey(r, "debt_to_equity_lt"),
 		ProfitMarginGT:   queryFloatPtrKey(r, "profit_margin_gt"),
 		RevenueGrowthGT:  queryFloatPtrKey(r, "revenue_growth_gt"),

@@ -12,10 +12,12 @@ type Publisher func(context.Context, connectors.MarketEvent) error
 type Normalizer func(connectors.MarketEvent, int64) (connectors.MarketEvent, error)
 
 type WebsocketIngestor struct {
-	connector   connectors.Connector
-	maxStale    int64
-	publishers []Publisher
-	normalizers map[string]Normalizer
+	connector         connectors.Connector
+	maxStale          int64
+	publishers        []Publisher
+	rawPublishers     []Publisher
+	invalidPublishers []Publisher
+	normalizers       map[string]Normalizer
 }
 
 func NewWebsocketIngestor(c connectors.Connector, maxStaleMs int64) *WebsocketIngestor {
@@ -28,6 +30,14 @@ func NewWebsocketIngestor(c connectors.Connector, maxStaleMs int64) *WebsocketIn
 
 func (w *WebsocketIngestor) AddPublisher(p Publisher) {
 	w.publishers = append(w.publishers, p)
+}
+
+func (w *WebsocketIngestor) AddRawPublisher(p Publisher) {
+	w.rawPublishers = append(w.rawPublishers, p)
+}
+
+func (w *WebsocketIngestor) AddInvalidPublisher(p Publisher) {
+	w.invalidPublishers = append(w.invalidPublishers, p)
 }
 
 func (w *WebsocketIngestor) RegisterSourceNormalizer(source string, n Normalizer) {
@@ -44,6 +54,11 @@ func (w *WebsocketIngestor) Run(ctx context.Context, handler Handler) error {
 		if err != nil {
 			return err
 		}
+		for _, publishRaw := range w.rawPublishers {
+			if err := publishRaw(ctx, evt); err != nil {
+				return fmt.Errorf("raw publisher failed for symbol=%s event_type=%s: %w", evt.Symbol, evt.EventType, err)
+			}
+		}
 
 		normalizer := NormalizeBySource
 		if n, ok := w.normalizers[strings.ToLower(strings.TrimSpace(evt.Source))]; ok {
@@ -52,6 +67,13 @@ func (w *WebsocketIngestor) Run(ctx context.Context, handler Handler) error {
 
 		normalized, err := normalizer(evt, w.maxStale)
 		if err != nil {
+			invalid := evt
+			invalid.Quality = "invalid:" + strings.TrimSpace(err.Error())
+			for _, publishInvalid := range w.invalidPublishers {
+				if perr := publishInvalid(ctx, invalid); perr != nil {
+					return fmt.Errorf("invalid publisher failed for symbol=%s event_type=%s: %w", invalid.Symbol, invalid.EventType, perr)
+				}
+			}
 			continue
 		}
 		for _, publish := range w.publishers {

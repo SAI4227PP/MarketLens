@@ -1,146 +1,202 @@
 # MarketLens
 
-MarketLens is a multi-language quantitative market intelligence stack for ingesting live market data, computing analytics/features, and exposing operational and analytical outputs through services and APIs.
+MarketLens is a production-oriented quantitative research and analytics platform for multi-market data ingestion, factor/feature computation, alpha discovery, portfolio analytics, and risk diagnostics.
 
-## Objectives
-- Build deterministic, production-grade quant analytics.
-- Maintain low-latency, reliable data and feature pipelines.
-- Enforce strong risk, validation, and observability standards.
+## 1. Platform Scope
+MarketLens supports an end-to-end quant lifecycle:
+- ingest and normalize provider data
+- persist curated datasets in ClickHouse
+- compute factors/features with governed definitions
+- generate and evaluate alpha strategies (including graph-generated candidates)
+- evolve strategies with genetic search and lineage tracking
+- optimize and risk-test portfolios
+- expose operational analytics via API
 
-## Repository Structure
-- `api/`: API server and route handlers.
-- `services/`: orchestration/business logic layer.
-- `analysis/`: analytical modules (regime, liquidity, correlation, market structure).
-- `features/`: feature engines (momentum, volatility, orderflow, sentiment).
-- `data/connectors/`: provider connectors and interfaces.
-- `data/ingestion/`: ingestion and normalization flow.
-- `data/streaming/`: streaming transport adapters (Kafka/Redis).
-- `data/storage/`: persistence/cache integrations (ClickHouse/Redis).
-- `monitoring/`: latency/feed health monitoring.
-- `config/`: provider and analysis configuration.
-- `utils/`: shared utilities (logging, time, helpers).
-- `doc/`: engineering and implementation documentation.
+## 2. Architecture
+```text
+Market Data Connectors
+        |
+        v
+Ingestion + Normalization
+        |
+        v
+Kafka Topics (realtime + snapshot)
+        |
+        v
+Kafka Stream Processor
+        |
+        +--> Market State Engine -> /v1/ws/market/stream
+        +--> Redis latest cache
+        +--> Postgres bars (prices_intraday, prices_daily)
+        +--> ClickHouse tick sink
+        |
+        v
+ClickHouse Core Tables + Materialized Views
+        |
+        +--> Factor/Feature Layer (factor_snapshot, feature_store, rank tables)
+        |         |
+        |         +--> Alpha Engine / Alpha Research Lab
+        |                   |
+        |                   +--> Backtest Engine
+        |                   |
+        |                   +--> Strategy Registry
+        |                   |
+        |                   +--> Meta Strategy Engine
+        |
+        +--> Portfolio + Risk Engines
+        |
+        +--> API Surfaces
+```
 
-## Engineering Standard
-Implementation and release standards are defined in:
-- [Implementation Guide](c:\MarketLens\doc\implementation-guide.md)
+## 3. Repository Layout
+- `api/`: HTTP routing and engine exposure
+- `data/connectors`: market/provider connectors
+- `data/ingestion`: normalization and ingestion flow
+- `data/storage`: ClickHouse/Redis persistence and schema setup
+- `data/streaming`: streaming adapters
+- `data/engines`: quant engines (alpha, backtest, screener, risk, portfolio, feature/factor libraries, etc.)
+- `research/alphalab`: automated strategy generation/evaluation/persistence
+- `analysis/`, `features/`: additional analytics/feature modules (Rust/C++/Python)
+- `monitoring/`: operational telemetry components
+- `config/`: deployment/runtime configuration
+- `doc/`: professional engine and platform documentation
 
-This guide is mandatory for feature development, validation, and production rollout.
+## 4. Engineering Standard
+The canonical engineering standard is:
+- [Implementation Guide](doc/implementation-guide.md)
 
-Engine-specific implementation references:
-- [Engine Stack Alignment](c:\MarketLens\doc\Engines\engine-stack-alignment.md)
-- [Alpha Engine Guide](c:\MarketLens\doc\Engines\alpha-engine-professional-guide.md)
-- [Backtest Engine Guide](c:\MarketLens\doc\Engines\backtest-engine-professional-guide.md)
-- [Correlation Engine Guide](c:\MarketLens\doc\Engines\correlation-engine-professional-guide.md)
-- [FRED Engine Guide](c:\MarketLens\doc\Engines\fred-engine-professional-guide.md)
-- [Factor Library Engine Guide](c:\MarketLens\doc\Engines\factor-library-engine-professional-guide.md)
-- [Nasdaq Engine Guide](c:\MarketLens\doc\Engines\nasdaq-engine-professional-guide.md)
-- [Portfolio Engine Guide](c:\MarketLens\doc\Engines\portfolio-optimizer-engine-professional-guide.md)
-- [Risk Engine Guide](c:\MarketLens\doc\Engines\risk-engine-professional-guide.md)
-- [Screener Engine Guide](c:\MarketLens\doc\Engines\screener-engine-professional-guide.md)
-- [Search Engine Guide](c:\MarketLens\doc\Engines\search-engine-professional-guide.md)
-- [SEC Engine Guide](c:\MarketLens\doc\Engines\sec-engine-professional-guide.md)
-- [Time Series Engine Guide](c:\MarketLens\doc\Engines\timeseries-engine-professional-guide.md)
+All feature work should follow this lifecycle:
+1. Research intent and acceptance criteria
+2. Data/contract specification
+3. Risk and failure-mode design
+4. Implementation with config-driven controls
+5. Deterministic validation and performance checks
+6. Controlled rollout with rollback readiness
 
-## Quant Workflow (Required)
-1. Define hypothesis, scope, horizon, and acceptance criteria.
-2. Specify data contracts and failure modes.
-3. Implement with config-driven parameters and explicit risk gates.
-4. Validate with unit/integration/determinism/performance tests.
-5. Add observability (metrics, logs, alerts, runbook notes).
-6. Release via controlled rollout with rollback readiness.
+## 5. Core Capabilities (Current)
+- Governed factor and feature definitions with compute pipelines
+- Screener score ranking via precomputed rank tables
+- Sector and market-cap neutralization for score stability
+- Portfolio optimization and backtesting from alpha/feature sources
+- Portfolio risk analytics with factor and sector exposures
+- Alpha Research Lab with automated candidate generation and persistence
+- Genetic Alpha mode with crossover/mutation evolution loop
+- Meta Strategy selection layer for low-correlation strategy subset selection
+- Graph-based alpha discovery with runtime controls:
+  - `graph_depth`
+  - `graph_ratio`
+  - `graph_ops`
+  - `graph_budget`
+- Feature expression rolling operators:
+  - `mean_20d(x)`
+  - `vol_30d(x)`
 
-## Development Notes
-- The codebase spans Rust, Go, C++, and Python. Keep boundaries explicit and contracts stable.
-- Avoid hard-coded strategy/risk constants in code paths; place them in `config/`.
-- Preserve timestamp integrity (`event_time` vs `ingest_time`) and source provenance.
-- Treat stale/partial market data as first-class operational states.
+## 6. ClickHouse Baseline
+Default analytical database target is `market_data` (multi-exchange), with `exchange` as a first-class dimension for symbol collision safety and global factor modeling.
 
-## Contribution Expectations
-Every change should include:
-- Clear problem statement and impact scope.
-- Contract/schema implications.
-- Risk control updates (if signal or execution logic changes).
-- Test evidence for correctness and regressions.
-- Operational impact notes (new metrics/alerts/runbook updates).
+Primary datasets include:
+- factor core: `fundamental_factors`, `factor_timeseries`, `factor_snapshot`
+- rank layer: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`, `factor_rank_snapshot`
+- feature/factor governance: `feature_definitions`, `feature_store`, `factor_definitions`, `factor_library_values`
+- returns/risk support: `prices_daily`, `daily_returns`
+- research registry: `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`
+- macro/search/earnings: `macro_*`, `nasdaq_*`, `earnings_analytics`
+- security master/fundamentals: `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
 
-## Getting Started
+PostgreSQL security-master notes:
+- `instruments.exchange_id` is the canonical exchange reference (FK to `exchanges.exchange_id`).
+- `instruments.exchange` is a denormalized cache/display field.
+- `instrument_identifiers` supports US + India identifiers, including `bse_code`.
+- API/sync indexes include:
+  - `idx_instruments_symbol_active` (`symbol, active`)
+  - `idx_instruments_active_search` (`symbol, popularity_score DESC` where `active = TRUE`)
+  - `idx_instruments_sync` (`instrument_id, updated_at DESC`)
+- `market_data` uniqueness dimensions are `(provider, category, endpoint, exchange, symbol)`.
+- `market_data.payload` accepts JSON `object` or `array` and is GIN-indexed for JSON queries.
+- `fundamentals.profile` is enforced as JSON `object` and is GIN-indexed.
+- time-series pruning/scans are optimized with BRIN indexes:
+  - `idx_prices_intraday_brin` on `prices_intraday(bar_time)`
+  - `idx_prices_daily_brin` on `prices_daily(trade_date)`
+
+Scale/safety highlights:
+- `feature_store` partitioning: `(toYYYYMM(date), exchange)` for multi-exchange pruning
+- intraday-bar table ensure path is concurrency-safe
+- AlphaLab graph materialization is budget-capped (`graph_budget`)
+
+Universal book and stream-subscription policy:
+- `exchanges`, `instruments`, and `instrument_identifiers` are the canonical universe source for realtime connectors.
+- universe resolution prefers `instruments.exchange_id` (fallback `instruments.exchange`) and identifier fallback `exchange_ticker -> bse_code` for India support.
+- Alpaca/Finnhub/NSE connector startup resolves subscription symbols from this universal book only.
+- If no active symbols are resolved for the provider exchange set, connector startup fails fast.
+- Realtime websocket runtime requires Kafka brokers (`KAFKA_BROKERS`) and runs Kafka-first fanout.
+- Manual `symbols` / `include_symbols` are constrained to symbols present in the universal book.
+- Exchange alias handling supports MIC/name variants (examples: `XNAS`/`NASDAQ`, `XNYS`/`NYSE`, `XASE`/`AMEX`, `ARCX`/`ARCA`).
+
+Redis request-cache policy for repeated REST reads:
+- Connectors now use read-through Redis caching before upstream REST calls for repeated requests.
+- Provider request cache key format:
+  - `md:req:v1:finnhub:<path>?<sorted_query_params>`
+  - `md:req:v1:nse:<path>?<sorted_query_params>`
+  - `md:req:v1:coingecko:<path>?<sorted_query_params>`
+- Cache TTL is connector-scoped via `RedisTTL`.
+- Persist cache path (`market:<provider>:<category>:<endpoint>:<symbol>`) remains active for storage-layer payload durability and dedupe.
+- NSE live poll loop keeps direct fetch behavior for market freshness; cached read path is used by explicit REST fetch methods.
+
+PostgreSQL retention jobs:
+- `cleanup_old_price_partitions(retention_months default 36)` for monthly partition cleanup.
+- `cleanup_market_data(retention_days default 7)` for raw payload retention control.
+- optional future tuning (not enabled by default):
+  - `ALTER TABLE prices_intraday SET (autovacuum_vacuum_scale_factor = 0.01);`
+
+## 7. API and Engine Docs
+Endpoint contracts are maintained in engine-specific docs to avoid README drift.
+
+Recommended entry points:
+- [Engine Stack Alignment](doc/Engines/engine-stack-alignment.md)
+- [Alpha Engine Guide](doc/Engines/alpha-engine-professional-guide.md)
+- [Alpha Research Lab Guide](doc/Engines/alpha-research-lab-guide.md)
+- [Backtest Engine Guide](doc/Engines/backtest-engine-professional-guide.md)
+- [Correlation Engine Guide](doc/Engines/correlation-engine-professional-guide.md)
+- [Feature Store Guide](doc/Engines/feature-store-engine-professional-guide.md)
+- [Factor Library Guide](doc/Engines/factor-library-engine-professional-guide.md)
+- [Economic Engine Guide](doc/Engines/economic-engine-professional-guide.md)
+- [Calendar Events Engine Guide (NASDAQ + NSE)](doc/Engines/nasdaq-engine-professional-guide.md)
+- [Meta Strategy Engine Guide](doc/Engines/meta-strategy-engine-professional-guide.md)
+- [Portfolio Guide](doc/Engines/portfolio-optimizer-engine-professional-guide.md)
+- [Risk Guide](doc/Engines/risk-engine-professional-guide.md)
+- [Screener Guide](doc/Engines/screener-engine-professional-guide.md)
+- [Search Guide](doc/Engines/search-engine-professional-guide.md)
+- [SEC Engine Guide](doc/Engines/sec-engine-professional-guide.md)
+- [Time Series Guide](doc/Engines/timeseries-engine-professional-guide.md)
+- [ClickHouse Guide](doc/clickhouse-professional-guide.md)
+
+Calendar events quick examples:
+- `GET /v1/calendar-events/calendar-earnings?exchange=NSE&symbol=RELIANCE`
+- `GET /v1/calendar-events/calendar-earnings?exchange=NASDAQ&name=Apple`
+- `GET /v1/calendar-events/stock-earnings?exchange=NSE&name=Tata%20Consultancy`
+- `GET /v1/calendar-events/earnings-estimate?exchange=NASDAQ&symbol=MSFT`
+
+Notes:
+- `exchange` supports `NASDAQ` and `NSE` (`market` is also accepted as an alias).
+- `stock-earnings` and `earnings-estimate` accept either `symbol` or `name`.
+
+## 8. Local Development
 Prerequisites:
 - Go 1.22+
-- Rust (stable toolchain with `cargo`)
-- Python 3.11+ (for sentiment module workflows)
-- Docker (optional, for local infra)
+- Rust stable toolchain (`cargo`)
+- Python 3.11+
+- Docker (optional, local infra)
 
-Commands:
-- Run API: `go run ./api`
-- Run Rust analytics entrypoint: `cargo run`
-- Run tests: `go test ./... && cargo test`
-- Start local infra: `docker compose up -d`
+Common commands:
+- API server: `go run ./api`
+- Rust entrypoint: `cargo run`
+- Tests: `go test ./... && cargo test`
+- Local infra: `docker compose up -d`
 
-Rust runtime env knobs:
-- `MARKETLENS_FEATURE_WINDOW` (default `32`)
-- `MARKETLENS_BENCHMARK_RETURN` (default `0.0006`)
-- `MARKETLENS_WRITE_CLICKHOUSE` (default `false`)
-- `CLICKHOUSE_ENDPOINT` (default `http://localhost:8123`)
-- `CLICKHOUSE_DATABASE` (default `marketlens`)
-- `CLICKHOUSE_TICKS_TABLE` (default `ticks`)
+Runtime note:
+- Full multi-layer platform engines (alpha/backtest/screener/portfolio/risk/feature/factor/research) run through the Go API process.
+- `main.rs` runs the Rust analytics runtime path (analysis engines + optional ClickHouse tick sink), not the full platform orchestration.
 
-## Current Implementation Baseline
-- Rust analytics stack with:
-  - momentum and volatility engines
-  - liquidity/market structure/correlation/regime analysis
-  - orchestration service and latency monitor
-  - storage adapters for Redis and ClickHouse abstractions
-- Go stack with:
-  - connector interfaces and seeded provider connectors
-  - ingestion normalizer and websocket-style ingestion loop
-  - Redis/Kafka stream publishers
-  - API routes for market analysis and volatility snapshots
-  - feed health monitor for freshness checks
-- C++ orderflow engine:
-  - rolling VPIN-like imbalance metric
-- Python sentiment engine:
-  - lexicon-based headline sentiment scoring and aggregation
-
-## Active API Endpoints (Go)
-- Health:
-  - `/health`
-- Search and analytics:
-  - `/v1/search`
-  - `/v1/alpha/signals`
-  - `/v1/factors/definitions`
-  - `/v1/factors/compute`
-  - `/v1/timeseries` (supports `metric=`, multi-metric `metrics=roe,pe,market_cap`, and `forward_fill=true`)
-  - `/v1/correlation`
-  - `/v1/correlation/rolling` (supports `window=60`, return-based rolling correlation)
-  - `/v1/portfolio/optimize`
-  - `/v1/portfolio/backtest`
-  - `/v1/portfolio/risk`
-  - `/v1/backtest`
-  - `/v1/backtest/decay`
-  - `/v1/screener`
-  - `/v1/screener/cross-asset`
-- Macro (FRED):
-  - `/v1/fred/economic`
-  - `/v1/macro/indicators`
-  - `/v1/macro/signals`
-  - `/v1/macro/regime`
-  - `/v1/macro/hmm-regime`
-  - `/v1/macro/crash-probability`
-- Earnings (Nasdaq):
-  - `/v1/nasdaq/calendar-earnings`
-  - `/v1/nasdaq/stock-earnings`
-  - `/v1/nasdaq/earnings-estimate`
-
-## ClickHouse Baseline
-Production storage currently includes:
-- Fundamentals and factors:
-  - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
-  - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - `daily_prices`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`, `factor_rank_snapshot`
-- Earnings:
-  - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
-- Macro:
-  - `macro_data`, `macro_features_daily`, `macro_signals_daily`
-- Search:
-  - `symbol_master`
+## 9. License
+No open-source license has been granted for this repository at this time.
+All rights are reserved by the project owner until a `LICENSE` file is added.

@@ -11,10 +11,14 @@ Primary objectives:
 
 Primary implementation:
 - [alpaca_connector.go](c:\MarketLens\data\connectors\alpaca_connector.go)
+- [security_master_universe.go](c:\MarketLens\data\connectors\security_master_universe.go)
+- [universe.go](c:\MarketLens\data\connectors\universe.go)
 - [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
 - [market_normalizer.go](c:\MarketLens\data\ingestion\market_normalizer.go)
 - [websocket_ingestor.go](c:\MarketLens\data\ingestion\websocket_ingestor.go)
 - [kafka_stream.go](c:\MarketLens\data\streaming\kafka_stream.go)
+- [kafka_market_processor.go](c:\MarketLens\data\streaming\kafka_market_processor.go)
+- [ws_control.go](c:\MarketLens\api\routes\ws_control.go)
 
 ## 2. Endpoint Model
 - stream endpoint default: `wss://stream.data.alpaca.markets/v2/iex`
@@ -31,6 +35,7 @@ Configuration object: `AlpacaConfig`
 - data REST endpoint
 - trading REST endpoint
 - API key/secret
+- PostgreSQL DSN (universal-book source)
 - universe config and max symbol cap
 
 Lifecycle:
@@ -48,15 +53,23 @@ Concurrency model:
 
 ## 4. Symbol Universe Management
 Universe builder pipeline (`buildSubscriptionUniverse`):
-1. Fetch assets from trading endpoint.
-2. Filter `tradable=true` and `status=active`.
-3. Restrict exchange to `NASDAQ|NYSE`.
-4. Deduplicate and normalize symbol strings.
-5. Apply `exclude_symbols`.
-6. Enforce `MaxSymbols` cap.
+1. Load active symbols from universal book in PostgreSQL (`instruments` + `instrument_identifiers`, with `exchanges` alias mapping).
+2. Restrict to US exchange aliases (`NASDAQ/XNAS`, `NYSE/XNYS`, `AMEX/XASE`, `ARCA/ARCX`).
+3. Build provider subscription symbol list from canonical rows.
+4. Apply constrained universe controls (`symbols`, `include_symbols`, `exclude_symbols`) against universal-book symbols only.
+5. Enforce `MaxSymbols` cap.
 
-Fallback:
-- if upstream universe lookup fails to produce candidates, fallback to local default universe.
+Startup cache behavior:
+- security-master bootstrap checks Redis cache first, then local file snapshot cache, then PostgreSQL query.
+- cache key is derived from DSN + exchange aliases + `maxSymbols`.
+- TTL controlled by `SECURITY_MASTER_CACHE_TTL_SECONDS` (default `300`).
+- Redis cache address priority:
+  - `SECURITY_MASTER_CACHE_REDIS_ADDR`
+  - fallback: `REDIS_ADDR`, `ALPACA_REDIS_ADDR`, `NSE_REDIS_ADDR`
+
+Startup policy:
+- no local default-universe fallback in stream subscription path.
+- if universal book resolution is empty, startup fails fast with explicit error.
 
 ## 5. Data Plane Semantics
 Handled stream event types:
@@ -112,8 +125,11 @@ Ingest-run behavior:
 Routing convention:
 - `market.alpaca.trades` <- `t/c/x`
 - `market.alpaca.quotes` <- `q/l`
+- `market.alpaca.snapshot` <- snapshot poller (`FetchSnapshots`)
 - `market.alpaca.bars` <- `b/u/d`
 - `market.alpaca.meta` <- `s` and fallback
+- `market.alpaca.raw` <- pre-normalization connector output
+- `market.alpaca.invalid` <- dead-letter events (normalization rejects and processor decode/validation/sink failures)
 
 Encoding convention:
 - Avro `MarketEventV1`
@@ -145,16 +161,34 @@ Producer runtime characteristics:
   - publish error count
 
 ## 11. Hardening Backlog
-- add metrics instrumentation for each connector stage
 - add exponential backoff + jitter policy
-- add explicit dead-letter path for unknown event types
 - add schema-registry backed schema-id management (remove static ids)
 
 ## 12. Dataflow Diagram
 ```text
 Alpaca WebSocket
-       │
-       ▼
-Kafka
-market.alpaca.*
+       |
+       v
+Connector
+       |
+       +--> Ingestor
+               |
+               +--> Kafka topic (raw): market.alpaca.raw
+               +--> Kafka topic (normalized): market.alpaca.trades|quotes|bars|meta
+               `--> Kafka topic (invalid): market.alpaca.invalid
+
+Alpaca Snapshot Poller
+       |
+       v
+Kafka topic (snapshot): market.alpaca.snapshot
+       |
+       v
+Kafka Market Processor
+       |
+       +--> MarketStateEngine
+       |      |
+       |      +--> WS clients (/v1/ws/market/stream)
+       +--> Redis latest cache
+       +--> Postgres bars (prices_intraday/prices_daily)
+       `--> ClickHouse stream sink
 ```

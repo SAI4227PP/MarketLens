@@ -1,0 +1,232 @@
+import requests
+import urllib.parse
+from pymongo import MongoClient
+from datetime import datetime, UTC
+import time
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient(
+    "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net"
+)
+
+db = client["market_data"]
+
+instrument_collection = db["instruments"]
+profile_collection = db["fundamentals"]
+
+profile_collection.create_index("instrument_id", unique=True)
+
+# -----------------------------------
+# Load instruments
+# -----------------------------------
+
+all_instruments = list(instrument_collection.find({}))
+
+print("Total instruments loaded:", len(all_instruments))
+
+# -----------------------------------
+# Counters
+# -----------------------------------
+
+nse_count = 0
+bse_count = 0
+equity_count = 0
+bond_count = 0
+etf_count = 0
+index_count = 0
+
+for inst in all_instruments:
+
+    exchange = inst.get("exchange")
+    asset_class = inst.get("asset_class")
+
+    if exchange == "XNSE":
+        nse_count += 1
+
+    if exchange == "XBOM":
+        bse_count += 1
+
+    if asset_class == "Equity":
+        equity_count += 1
+
+    if asset_class == "Fixed Income":
+        bond_count += 1
+
+    if asset_class == "ETF":
+        etf_count += 1
+
+    if asset_class == "Index":
+        index_count += 1
+
+
+print("\nInstrument Breakdown")
+print("----------------------------")
+print("NSE instruments:", nse_count)
+print("BSE instruments:", bse_count)
+print("Equities:", equity_count)
+print("Bonds:", bond_count)
+print("ETFs:", etf_count)
+print("Indices:", index_count)
+
+# -----------------------------------
+# Filter only INDEX instruments
+# -----------------------------------
+
+indices = [
+    inst for inst in all_instruments
+    if inst.get("asset_class") == "Index"
+    and inst.get("exchange") == "XNSE"
+]
+
+print("\nIndices selected for API calls:", len(indices))
+
+# -----------------------------------
+# NSE Session
+# -----------------------------------
+
+session = requests.Session()
+
+session.headers.update({
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json"
+})
+
+session.get("https://www.nseindia.com")
+
+# -----------------------------------
+# Fetch Index API
+# -----------------------------------
+
+def fetch_index(index_name):
+
+    encoded = urllib.parse.quote(index_name)
+
+    url = f"https://www.nseindia.com/api/equity-stockIndices?index={encoded}"
+
+    try:
+
+        r = session.get(url, timeout=10)
+
+        if r.status_code != 200:
+            print("API error:", index_name, r.status_code)
+            return None
+
+        return r.json()
+
+    except:
+        return None
+
+
+# -----------------------------------
+# Process indices
+# -----------------------------------
+
+api_calls = 0
+stored = 0
+
+for inst in indices:
+
+    symbol = inst["symbol"]
+    instrument_id = inst["instrument_id"]
+
+    data = fetch_index(symbol)
+
+    api_calls += 1
+    print(f"Index API Call {api_calls}: {symbol}")
+
+    if not data:
+        continue
+
+    index_row = next(
+        (x for x in data["data"] if x["priority"] == 1),
+        None
+    )
+
+    if not index_row:
+        continue
+
+    constituents = [
+        x["symbol"]
+        for x in data["data"]
+        if x["priority"] == 0
+    ]
+
+    profile = {
+        "name": symbol,
+        "ticker": symbol.replace(" ", ""),
+        "country": "IN",
+        "currency": "INR",
+        "exchange": "XNSE",
+        "sector": "Index",
+        "industry": "Equity Market Index",
+        "index_provider": "NSE Indices",
+        "logo": None,
+        "phone": None,
+        "website": "https://www.niftyindices.com"
+    }
+
+    update_doc = {
+
+        "instrument_id": instrument_id,
+        "profile": profile,
+
+        "index_market": {
+            "last_value": index_row.get("lastPrice"),
+            "change": index_row.get("change"),
+            "percent_change": index_row.get("pChange"),
+            "open": index_row.get("open"),
+            "previous_close": index_row.get("previousClose"),
+            "day_high": index_row.get("dayHigh"),
+            "day_low": index_row.get("dayLow")
+        },
+
+        "index_range": {
+            "year_high": index_row.get("yearHigh"),
+            "year_low": index_row.get("yearLow")
+        },
+
+        "index_performance": {
+            "return_30d": index_row.get("perChange30d"),
+            "return_365d": index_row.get("perChange365d"),
+            "date_30d_ago": index_row.get("date30dAgo"),
+            "date_365d_ago": index_row.get("date365dAgo")
+        },
+
+        "index_liquidity": {
+            "total_traded_volume": index_row.get("totalTradedVolume"),
+            "total_traded_value": index_row.get("totalTradedValue")
+        },
+
+        "index_market_cap": {
+            "free_float_market_cap": index_row.get("ffmc")
+        },
+
+        "index_proximity": {
+            "distance_from_year_high_percent": index_row.get("nearWKH"),
+            "distance_from_year_low_percent": index_row.get("nearWKL")
+        },
+
+        "index_constituents": constituents,
+
+        "advance_decline": data.get("advance"),
+
+        "updated_at": datetime.now(UTC)
+    }
+
+    profile_collection.update_one(
+        {"instrument_id": instrument_id},
+        {"$set": update_doc},
+        upsert=True
+    )
+
+    stored += 1
+    print(f"Stored index {stored}: {instrument_id}")
+
+    time.sleep(0.3)
+
+print("\nFinished")
+print("Total API calls:", api_calls)
+print("Indices stored:", stored)

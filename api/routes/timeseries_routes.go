@@ -21,7 +21,7 @@ func getTimeSeriesEngine() (*timeseriesengine.TimeSeriesEngine, error) {
 	timeSeriesEngineOnce.Do(func() {
 		cfg := timeseriesengine.TimeSeriesEngineConfig{
 			ClickHouseEndpoint: envOrDefault("TIMESERIES_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("TIMESERIES_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("TIMESERIES_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("TIMESERIES_TIMEOUT_SECONDS", 10),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -59,10 +59,6 @@ func TimeSeriesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	metric := strings.TrimSpace(r.URL.Query().Get("metric"))
 	metrics := strings.TrimSpace(r.URL.Query().Get("metrics"))
-	if metric == "" && metrics == "" {
-		writeError(w, http.StatusBadRequest, "metric or metrics is required")
-		return
-	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
 	if symbols == "" {
 		symbol := strings.TrimSpace(r.URL.Query().Get("symbol"))
@@ -72,12 +68,19 @@ func TimeSeriesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	useAlpha := strings.EqualFold(source, "alpha")
+	useFeature := strings.EqualFold(source, "feature")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
+	if metric == "" && metrics == "" && (!useFeature || featureName == "") {
+		writeError(w, http.StatusBadRequest, "metric or metrics is required")
+		return
+	}
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
 	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
 	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	alphaN := intQueryOrDefault(r, "alpha_n", 20)
-	if !useAlpha && symbols == "" {
+	featureN := intQueryOrDefault(r, "feature_n", alphaN)
+	if !useAlpha && !useFeature && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbol or symbols is required")
 		return
 	}
@@ -97,6 +100,34 @@ func TimeSeriesHandler(w http.ResponseWriter, r *http.Request) {
 				return nil, err
 			}
 			symbols = resolved
+		}
+		if useFeature && symbols == "" {
+			seedFeature := featureName
+			if seedFeature == "" {
+				if metric != "" {
+					seedFeature = metric
+				} else {
+					parts := strings.Split(metrics, ",")
+					if len(parts) > 0 {
+						seedFeature = strings.TrimSpace(parts[0])
+					}
+				}
+			}
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, seedFeature, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		if useFeature {
+			if metrics != "" {
+				return e.FetchFeatureMulti(ctx, symbols, metrics, period, interval, limit, forwardFill)
+			}
+			featureMetric := metric
+			if strings.TrimSpace(featureMetric) == "" {
+				featureMetric = featureName
+			}
+			return e.FetchFeature(ctx, symbols, featureMetric, period, interval, limit, forwardFill)
 		}
 		if metrics != "" {
 			return e.FetchMulti(ctx, symbols, metrics, period, interval, limit, forwardFill)

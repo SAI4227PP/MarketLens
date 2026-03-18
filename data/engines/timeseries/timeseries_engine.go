@@ -29,7 +29,7 @@ func NewTimeSeriesEngineWithConfig(cfg TimeSeriesEngineConfig) *TimeSeriesEngine
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if strings.TrimSpace(cfg.ClickHouseDatabase) == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second
@@ -138,6 +138,72 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, t.cfg.ClickHouseDatabase)
 	return strings.Join(out, ","), nil
 }
 
+func (t *TimeSeriesEngine) ResolveSymbolsFromFeature(ctx context.Context, featureName, exchange, currency string, limit int) (string, error) {
+	f := strings.ToLower(strings.TrimSpace(featureName))
+	if f == "" {
+		return "", errors.New("feature_name is required")
+	}
+	if !isSafeFeatureName(f) {
+		return "", fmt.Errorf("invalid feature_name: %s", featureName)
+	}
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	ccy := strings.ToUpper(strings.TrimSpace(currency))
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	query := fmt.Sprintf(`WITH (SELECT max(date) FROM %s.feature_store
+	WHERE feature_name = {feature_name:String}
+	AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+	AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+) AS latest_date
+SELECT
+exchange,
+symbol
+FROM %s.feature_store
+WHERE feature_name = {feature_name:String}
+AND date = latest_date
+AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+ORDER BY feature_value DESC, symbol ASC
+LIMIT {limit:UInt32}
+FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, t.cfg.ClickHouseDatabase)
+	params := map[string]string{
+		"feature_name": f,
+		"exchange":     ex,
+		"currency":     ccy,
+		"limit":        strconv.Itoa(limit),
+	}
+	rows, err := t.clickhouseQueryJSONEachRow(ctx, query, params, limit)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", errors.New("no feature symbols found for the selected feature_name")
+	}
+	out := make([]string, 0, len(rows))
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		rex := strings.ToUpper(strings.TrimSpace(asString(row["exchange"])))
+		rsym := strings.ToUpper(strings.TrimSpace(asString(row["symbol"])))
+		if rex == "" || rsym == "" || !isSafeSymbol(rex) || !isSafeSymbol(rsym) {
+			continue
+		}
+		label := rex + ":" + rsym
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	if len(out) == 0 {
+		return "", errors.New("no valid feature symbols found after filtering")
+	}
+	return strings.Join(out, ","), nil
+}
+
 func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period, interval string, limit int, forwardFill bool) (map[string]any, error) {
 	symbols, exchange, currency, err := parseTimeSeriesUniverse(rawSymbols)
 	if len(symbols) == 0 {
@@ -199,6 +265,83 @@ func (t *TimeSeriesEngine) Fetch(ctx context.Context, rawSymbols, metric, period
 		"source":      "clickhouse",
 		"symbols":     symbols,
 		"metric":      m,
+		"exchange":    exchange,
+		"currency":    currency,
+		"period":      resolvedPeriod,
+		"interval":    resolvedInterval,
+		"forwardFill": forwardFill,
+		"seriesCount": len(series),
+		"totalPoints": totalPoints,
+		"series":      series,
+	}, nil
+}
+
+func (t *TimeSeriesEngine) FetchFeature(ctx context.Context, rawSymbols, featureName, period, interval string, limit int, forwardFill bool) (map[string]any, error) {
+	symbols, exchange, currency, err := parseTimeSeriesUniverse(rawSymbols)
+	if len(symbols) == 0 {
+		return nil, errors.New("symbol or symbols is required")
+	}
+	feature := strings.ToLower(strings.TrimSpace(featureName))
+	if feature == "" {
+		return nil, errors.New("feature_name is required")
+	}
+	if !isSafeFeatureName(feature) {
+		return nil, fmt.Errorf("invalid feature_name: %s", featureName)
+	}
+	resolvedInterval, err := resolveInterval(interval)
+	if err != nil {
+		return nil, err
+	}
+	if resolvedInterval == "1m" || resolvedInterval == "5m" || resolvedInterval == "1h" {
+		return nil, fmt.Errorf("interval %s is supported only for source=factor/price", resolvedInterval)
+	}
+	fromDate, resolvedPeriod := resolvePeriod(period)
+	if limit <= 0 {
+		limit = 5000
+	}
+	if limit > 50000 {
+		limit = 50000
+	}
+	grouped, err := t.fetchFeatureSeries(ctx, symbols, exchange, currency, feature, fromDate, resolvedInterval, limit, forwardFill)
+	if err != nil {
+		return nil, err
+	}
+	if forwardFill && resolvedInterval != "1d" {
+		grouped = applyForwardFill(grouped, symbols, fromDate, resolvedInterval)
+	}
+	if len(symbols) == 1 {
+		sym := symbols[0]
+		data := grouped[sym]
+		return map[string]any{
+			"source":      "clickhouse",
+			"sourceMode":  "feature_store",
+			"symbol":      sym,
+			"metric":      feature,
+			"exchange":    exchange,
+			"currency":    currency,
+			"period":      resolvedPeriod,
+			"interval":    resolvedInterval,
+			"forwardFill": forwardFill,
+			"count":       len(data),
+			"data":        data,
+		}, nil
+	}
+	series := make([]map[string]any, 0, len(symbols))
+	totalPoints := 0
+	for _, sym := range symbols {
+		data := grouped[sym]
+		totalPoints += len(data)
+		series = append(series, map[string]any{
+			"symbol": sym,
+			"count":  len(data),
+			"data":   data,
+		})
+	}
+	return map[string]any{
+		"source":      "clickhouse",
+		"sourceMode":  "feature_store",
+		"symbols":     symbols,
+		"metric":      feature,
 		"exchange":    exchange,
 		"currency":    currency,
 		"period":      resolvedPeriod,
@@ -330,6 +473,102 @@ func (t *TimeSeriesEngine) FetchMulti(ctx context.Context, rawSymbols, rawMetric
 	}, nil
 }
 
+func (t *TimeSeriesEngine) FetchFeatureMulti(ctx context.Context, rawSymbols, rawFeatures, period, interval string, limit int, forwardFill bool) (map[string]any, error) {
+	symbols, exchange, currency, err := parseTimeSeriesUniverse(rawSymbols)
+	if len(symbols) == 0 {
+		return nil, errors.New("symbol or symbols is required")
+	}
+	features := normalizeFeatureNames(rawFeatures)
+	if len(features) == 0 {
+		return nil, errors.New("features is required")
+	}
+	resolvedInterval, err := resolveInterval(interval)
+	if err != nil {
+		return nil, err
+	}
+	if resolvedInterval == "1m" || resolvedInterval == "5m" || resolvedInterval == "1h" {
+		return nil, fmt.Errorf("interval %s is supported only for source=factor/price", resolvedInterval)
+	}
+	fromDate, resolvedPeriod := resolvePeriod(period)
+	if limit <= 0 {
+		limit = 5000
+	}
+	if limit > 50000 {
+		limit = 50000
+	}
+	seriesByFeature := make(map[string]map[string][]map[string]any, len(features))
+	for _, feature := range features {
+		grouped, fetchErr := t.fetchFeatureSeries(ctx, symbols, exchange, currency, feature, fromDate, resolvedInterval, limit, forwardFill)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		if forwardFill && resolvedInterval != "1d" {
+			grouped = applyForwardFill(grouped, symbols, fromDate, resolvedInterval)
+		}
+		seriesByFeature[feature] = grouped
+	}
+	if len(symbols) == 1 {
+		sym := symbols[0]
+		featureSeries := make(map[string]any, len(features))
+		counts := make(map[string]int, len(features))
+		totalPoints := 0
+		for _, feature := range features {
+			data := seriesByFeature[feature][sym]
+			featureSeries[feature] = data
+			counts[feature] = len(data)
+			totalPoints += len(data)
+		}
+		return map[string]any{
+			"source":      "clickhouse",
+			"sourceMode":  "feature_store",
+			"symbol":      sym,
+			"metrics":     features,
+			"exchange":    exchange,
+			"currency":    currency,
+			"period":      resolvedPeriod,
+			"interval":    resolvedInterval,
+			"forwardFill": forwardFill,
+			"counts":      counts,
+			"totalPoints": totalPoints,
+			"series":      featureSeries,
+		}, nil
+	}
+	outSeries := make([]map[string]any, 0, len(symbols))
+	grandTotalPoints := 0
+	for _, sym := range symbols {
+		featureSeries := make(map[string]any, len(features))
+		counts := make(map[string]int, len(features))
+		totalPoints := 0
+		for _, feature := range features {
+			data := seriesByFeature[feature][sym]
+			featureSeries[feature] = data
+			counts[feature] = len(data)
+			totalPoints += len(data)
+		}
+		grandTotalPoints += totalPoints
+		outSeries = append(outSeries, map[string]any{
+			"symbol":      sym,
+			"counts":      counts,
+			"totalPoints": totalPoints,
+			"series":      featureSeries,
+		})
+	}
+	return map[string]any{
+		"source":      "clickhouse",
+		"sourceMode":  "feature_store",
+		"symbols":     symbols,
+		"metrics":     features,
+		"exchange":    exchange,
+		"currency":    currency,
+		"period":      resolvedPeriod,
+		"interval":    resolvedInterval,
+		"forwardFill": forwardFill,
+		"seriesCount": len(outSeries),
+		"totalPoints": grandTotalPoints,
+		"series":      outSeries,
+	}, nil
+}
+
 func (t *TimeSeriesEngine) fetchMetricGrouped(ctx context.Context, symbols []string, exchange, currency string, metric string, fromDate time.Time, interval string, limit int, forwardFill bool) (map[string][]map[string]any, error) {
 	var (
 		rows []map[string]any
@@ -397,7 +636,7 @@ joined AS (
 		g.d AS d,
 		p.close_price AS value
 	FROM grid g
-	LEFT JOIN %s.daily_prices p
+	LEFT JOIN %s.prices_daily p
 		ON p.symbol = g.symbol AND p.d = g.d
 		AND p.exchange = {exchange:String}
 		AND p.currency = {currency:String}
@@ -467,7 +706,7 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 symbol,
 toString(toStartOfWeek(d)) AS date,
 argMax(close_price, d) AS value
-FROM %s.daily_prices
+FROM %s.prices_daily
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
 AND exchange = {exchange:String}
@@ -481,7 +720,7 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 symbol,
 toString(toStartOfMonth(d)) AS date,
 argMax(close_price, d) AS value
-FROM %s.daily_prices
+FROM %s.prices_daily
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
 AND exchange = {exchange:String}
@@ -495,7 +734,7 @@ FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
 symbol,
 toString(d) AS date,
 close_price AS value
-FROM %s.daily_prices
+FROM %s.prices_daily
 PREWHERE symbol IN (%s)
 WHERE d >= {from_date:Date}
 AND exchange = {exchange:String}
@@ -632,6 +871,151 @@ FORMAT JSONEachRow`, column, t.cfg.ClickHouseDatabase, symbolInClause)
 	return t.clickhouseQueryJSONEachRow(ctx, query, params, expectedRowsForSymbols(limit, len(symbols)))
 }
 
+func (t *TimeSeriesEngine) fetchFeatureSeries(ctx context.Context, symbols []string, exchange, currency, featureName string, fromDate time.Time, interval string, limit int, forwardFill bool) (map[string][]map[string]any, error) {
+	symbolInClause, symbolParams := buildSymbolParams(symbols)
+	params := map[string]string{
+		"from_date":    fromDate.Format("2006-01-02"),
+		"limit":        strconv.FormatInt(int64(limit), 10),
+		"exchange":     exchange,
+		"currency":     currency,
+		"feature_name": featureName,
+	}
+	for k, v := range symbolParams {
+		params[k] = v
+	}
+	var query string
+	if forwardFill && interval == "1d" {
+		query = fmt.Sprintf(`WITH
+syms AS (
+	SELECT arrayJoin(array(%s)) AS symbol
+),
+cal AS (
+	SELECT toDate({from_date:Date}) + number AS d
+	FROM numbers(dateDiff('day', toDate({from_date:Date}), today()) + 1)
+),
+grid AS (
+	SELECT s.symbol AS symbol, c.d AS d
+	FROM syms s
+	CROSS JOIN cal c
+),
+base AS (
+	SELECT
+		symbol,
+		date AS d,
+		argMax(feature_value, ts) AS value
+	FROM %s.feature_store
+	PREWHERE symbol IN (%s)
+	WHERE date >= {from_date:Date}
+	AND feature_name = {feature_name:String}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
+	GROUP BY symbol, date
+),
+joined AS (
+	SELECT
+		g.symbol AS symbol,
+		g.d AS d,
+		b.value AS value
+	FROM grid g
+	LEFT JOIN base b
+		ON b.symbol = g.symbol AND b.d = g.d
+)
+SELECT
+	symbol,
+	toString(d) AS date,
+	value
+FROM (
+	SELECT
+		symbol,
+		d,
+		anyLast(value) OVER (PARTITION BY symbol ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS value
+	FROM joined
+)
+WHERE value IS NOT NULL
+ORDER BY symbol ASC, d ASC
+LIMIT {limit:UInt32} BY symbol
+FORMAT JSONEachRow`, symbolInClause, t.cfg.ClickHouseDatabase, symbolInClause)
+	} else {
+		switch interval {
+		case "1w":
+			query = fmt.Sprintf(`SELECT
+symbol,
+toString(toStartOfWeek(date)) AS date,
+argMax(feature_value, date) AS value
+FROM (
+	SELECT
+		symbol,
+		date,
+		argMax(feature_value, ts) AS feature_value
+	FROM %s.feature_store
+	PREWHERE symbol IN (%s)
+	WHERE date >= {from_date:Date}
+	AND feature_name = {feature_name:String}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
+	GROUP BY symbol, date
+)
+GROUP BY symbol, toStartOfWeek(date)
+ORDER BY symbol ASC, toStartOfWeek(date) ASC
+LIMIT {limit:UInt32} BY symbol
+FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
+		case "1mo":
+			query = fmt.Sprintf(`SELECT
+symbol,
+toString(toStartOfMonth(date)) AS date,
+argMax(feature_value, date) AS value
+FROM (
+	SELECT
+		symbol,
+		date,
+		argMax(feature_value, ts) AS feature_value
+	FROM %s.feature_store
+	PREWHERE symbol IN (%s)
+	WHERE date >= {from_date:Date}
+	AND feature_name = {feature_name:String}
+	AND exchange = {exchange:String}
+	AND currency = {currency:String}
+	GROUP BY symbol, date
+)
+GROUP BY symbol, toStartOfMonth(date)
+ORDER BY symbol ASC, toStartOfMonth(date) ASC
+LIMIT {limit:UInt32} BY symbol
+FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
+		default:
+			query = fmt.Sprintf(`SELECT
+symbol,
+toString(date) AS date,
+argMax(feature_value, ts) AS value
+FROM %s.feature_store
+PREWHERE symbol IN (%s)
+WHERE date >= {from_date:Date}
+AND feature_name = {feature_name:String}
+AND exchange = {exchange:String}
+AND currency = {currency:String}
+GROUP BY symbol, date
+ORDER BY symbol ASC, date ASC
+LIMIT {limit:UInt32} BY symbol
+FORMAT JSONEachRow`, t.cfg.ClickHouseDatabase, symbolInClause)
+		}
+	}
+	rows, err := t.clickhouseQueryJSONEachRow(ctx, query, params, expectedRowsForSymbols(limit, len(symbols)))
+	if err != nil {
+		return nil, err
+	}
+	grouped := make(map[string][]map[string]any, len(symbols))
+	for _, row := range rows {
+		sym := asString(row["symbol"])
+		if sym == "" {
+			continue
+		}
+		grouped[sym] = append(grouped[sym], map[string]any{
+			"date":  asString(row["date"]),
+			"value": row["value"],
+		})
+	}
+	return grouped, nil
+}
+
 func (t *TimeSeriesEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(t.cfg.ClickHouseEndpoint, "/")
 	if endpoint == "" {
@@ -750,6 +1134,19 @@ func isSafeSymbol(s string) bool {
 	return true
 }
 
+func isSafeFeatureName(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func metricColumn(metric string) (string, bool) {
 	m := strings.ToLower(strings.TrimSpace(metric))
 	allowed := map[string]string{
@@ -797,6 +1194,27 @@ func normalizeMetrics(raw string) []string {
 		}
 		seen[m] = struct{}{}
 		out = append(out, m)
+	}
+	return out
+}
+
+func normalizeFeatureNames(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		f := strings.ToLower(strings.TrimSpace(p))
+		if !isSafeFeatureName(f) {
+			continue
+		}
+		if _, ok := seen[f]; ok {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
 	}
 	return out
 }

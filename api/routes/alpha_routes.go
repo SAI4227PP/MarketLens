@@ -20,7 +20,7 @@ func getAlphaEngine() (*alphaengine.AlphaEngine, error) {
 	alphaEngineOnce.Do(func() {
 		cfg := alphaengine.AlphaEngineConfig{
 			ClickHouseEndpoint: envOrDefault("ALPHA_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("ALPHA_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("ALPHA_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("ALPHA_TIMEOUT_SECONDS", 15),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -57,14 +57,18 @@ func AlphaSignalsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := alphaengine.AlphaSignalRequest{
-		Strategy: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("strategy"))),
-		Horizon:  strings.TrimSpace(strings.ToLower(r.URL.Query().Get("horizon"))),
-		Exchange: strings.TrimSpace(r.URL.Query().Get("exchange")),
-		Currency: strings.TrimSpace(r.URL.Query().Get("currency")),
-		Sector:   strings.TrimSpace(r.URL.Query().Get("sector")),
-		LongN:    intQueryOrDefault(r, "long_n", 20),
-		ShortN:   intQueryOrDefault(r, "short_n", 20),
-		Persist:  parseBool(r.URL.Query().Get("persist")),
+		Source:      strings.TrimSpace(strings.ToLower(r.URL.Query().Get("source"))),
+		FeatureName: strings.TrimSpace(strings.ToLower(r.URL.Query().Get("feature_name"))),
+		Strategy:    strings.TrimSpace(strings.ToLower(r.URL.Query().Get("strategy"))),
+		Horizon:     strings.TrimSpace(strings.ToLower(r.URL.Query().Get("horizon"))),
+		RunID:       strings.TrimSpace(r.URL.Query().Get("run_id")),
+		ApplyHealth: parseBool(r.URL.Query().Get("apply_health")),
+		Exchange:    strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Currency:    strings.TrimSpace(r.URL.Query().Get("currency")),
+		Sector:      strings.TrimSpace(r.URL.Query().Get("sector")),
+		LongN:       intQueryOrDefault(r, "long_n", 20),
+		ShortN:      intQueryOrDefault(r, "short_n", 20),
+		Persist:     parseBool(r.URL.Query().Get("persist")),
 	}
 	withAlphaEngine(w, r, func(ctx context.Context, e *alphaengine.AlphaEngine) (any, error) {
 		return e.GenerateSignals(ctx, req)

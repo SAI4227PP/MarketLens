@@ -22,7 +22,7 @@ func getFactorLibraryEngine() (*factorlibengine.FactorLibraryEngine, error) {
 	factorLibraryEngineOnce.Do(func() {
 		cfg := factorlibengine.FactorLibraryConfig{
 			ClickHouseEndpoint: envOrDefault("FACTORLIB_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("FACTORLIB_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("FACTORLIB_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("FACTORLIB_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -92,6 +92,21 @@ func FactorComputeHandler(w http.ResponseWriter, r *http.Request) {
 		ToDate:     strings.TrimSpace(r.URL.Query().Get("to_date")),
 		Exchange:   strings.TrimSpace(r.URL.Query().Get("exchange")),
 		Currency:   strings.TrimSpace(r.URL.Query().Get("currency")),
+	}
+	withFactorLibraryEngine(w, r, func(ctx context.Context, e *factorlibengine.FactorLibraryEngine) (any, error) {
+		return e.ComputeFactor(ctx, req)
+	})
+}
+
+func FactorComputeAllHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodPost) {
+		return
+	}
+	req := factorlibengine.FactorComputeRequest{
+		FromDate: strings.TrimSpace(r.URL.Query().Get("from_date")),
+		ToDate:   strings.TrimSpace(r.URL.Query().Get("to_date")),
+		Exchange: strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Currency: strings.TrimSpace(r.URL.Query().Get("currency")),
 	}
 	withFactorLibraryEngine(w, r, func(ctx context.Context, e *factorlibengine.FactorLibraryEngine) (any, error) {
 		return e.ComputeFactor(ctx, req)

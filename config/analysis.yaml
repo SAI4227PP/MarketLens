@@ -33,9 +33,9 @@ storage:
     addr: "localhost:6379"
     ttl_seconds: 21600
   postgres:
-    finnhub_dsn: "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"
-    coingecko_dsn: "postgres://marketlens:marketlens@localhost:5432/coingecko_market?sslmode=disable"
+    finnhub_dsn: "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
+    coingecko_dsn: "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
   clickhouse:
-    finnhub_database: "finnhub_market"
-    coingecko_database: "coingecko_market"
+    finnhub_database: "market_data"
+    coingecko_database: "market_data"
     rest_table: "rest_data"
