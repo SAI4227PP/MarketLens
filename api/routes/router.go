@@ -15,12 +15,10 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/ws/alpaca/start", AlpacaStartHandler)
 	mux.HandleFunc("/v1/ws/alpaca/stop", AlpacaStopHandler)
 	mux.HandleFunc("/v1/ws/alpaca/status", AlpacaStatusHandler)
-	mux.HandleFunc("/v1/ws/finnhub/start", FinnhubStartHandler)
-	mux.HandleFunc("/v1/ws/finnhub/stop", FinnhubStopHandler)
-	mux.HandleFunc("/v1/ws/finnhub/status", FinnhubStatusHandler)
 	mux.HandleFunc("/v1/ws/nse/start", NSEStartHandler)
 	mux.HandleFunc("/v1/ws/nse/stop", NSEStopHandler)
 	mux.HandleFunc("/v1/ws/nse/status", NSEStatusHandler)
+	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWSHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)
@@ -58,9 +56,9 @@ func RegisterRoutes(mux *http.ServeMux) {
 
 	// SEC professional fundamentals engine endpoints.
 	mux.HandleFunc("/v1/sec/financials-reported", SECFinancialsReportedHandler)
-	mux.HandleFunc("/v1/sec/metric", SECMetricHandler)
 	mux.HandleFunc("/v1/sec/company-profile", SECCompanyProfileHandler)
-	mux.HandleFunc("/v1/sec/basic-financials", SECBasicFinancialsHandler)
+	mux.HandleFunc("/v1/sec/ratios", SECRatiosHandler)
+	mux.HandleFunc("/v1/sec/earnings", SECEarningsHandler)
 	mux.HandleFunc("/v1/sec/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
 	mux.HandleFunc("/v1/sec/insider-transactions", SECInsiderTransactionsHandler)
 	mux.HandleFunc("/v1/sec/insider-sentiment", SECInsiderSentimentHandler)
@@ -70,20 +68,20 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/sec/universe/load/stop", SECUniverseLoadStopHandler)
 	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
 
-	// Nasdaq earnings engine endpoints.
-	mux.HandleFunc("/v1/nasdaq/calendar-earnings", NasdaqCalendarEarningsHandler)
-	mux.HandleFunc("/v1/nasdaq/stock-earnings", NasdaqStockEarningsHandler)
-	mux.HandleFunc("/v1/nasdaq/earnings-estimate", NasdaqEarningsEstimateHandler)
+	// Calendar events engine endpoints.
+	mux.HandleFunc("/v1/calendar-events/calendar-earnings", NasdaqCalendarEarningsHandler)
+	mux.HandleFunc("/v1/calendar-events/stock-earnings", NasdaqStockEarningsHandler)
+	mux.HandleFunc("/v1/calendar-events/earnings-estimate", NasdaqEarningsEstimateHandler)
 
-	// FRED macro-economic data endpoint.
-	mux.HandleFunc("/v1/fred/economic", FREDEconomicHandler)
+	// Economic macro data endpoint.
+	mux.HandleFunc("/v1/economic", EconomicHandler)
 	mux.HandleFunc("/v1/macro/indicators", MacroIndicatorsHandler)
 	mux.HandleFunc("/v1/macro/signals", MacroSignalsHandler)
 	mux.HandleFunc("/v1/macro/regime", MacroRegimeHandler)
 	mux.HandleFunc("/v1/macro/hmm-regime", MacroHMMRegimeHandler)
 	mux.HandleFunc("/v1/macro/crash-probability", MacroCrashProbabilityHandler)
 
-	// Quant screener endpoints.
+	// Quant screener endpoints.  // done
 	mux.HandleFunc("/v1/screener", ScreenerHandler)
 	mux.HandleFunc("/v1/screener/cross-asset", CrossAssetScreenerHandler)
 	// Alpha signal generation endpoint.
@@ -91,8 +89,12 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Factor library endpoints.
 	mux.HandleFunc("/v1/factors/definitions", FactorDefinitionsHandler)
 	mux.HandleFunc("/v1/factors/compute", FactorComputeHandler)
+	mux.HandleFunc("/v1/factors/compute-all", FactorComputeAllHandler)
+	// Feature store endpoints.
+	mux.HandleFunc("/v1/features", FeatureStoreHandler)
+	mux.HandleFunc("/v1/features/compute-all", FeatureComputeAllHandler)
 
-	// Asset symbol search endpoint.
+	// Asset symbol search endpoint.  // done
 	mux.HandleFunc("/v1/search", SearchHandler)
 
 	// Time-series analytics endpoint.
@@ -108,10 +110,23 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/portfolio/backtest", PortfolioBacktestHandler)
 	// Portfolio risk model engine endpoint.
 	mux.HandleFunc("/v1/portfolio/risk", PortfolioRiskHandler)
+	// Risk graph engine endpoint.
+	mux.HandleFunc("/v1/portfolio/risk-graph", PortfolioRiskGraphHandler)
 	// Factor backtest engine endpoint.
 	mux.HandleFunc("/v1/backtest", BacktestHandler)
 	// Factor decay analysis endpoint.
 	mux.HandleFunc("/v1/backtest/decay", BacktestDecayHandler)
+	// Alpha research lab endpoints.
+	mux.HandleFunc("/v1/research/alpha-lab/run", AlphaLabRunHandler)
+	mux.HandleFunc("/v1/research/alpha-lab/strategies", AlphaLabStrategiesHandler)
+	// Meta strategy selection endpoint.
+	mux.HandleFunc("/v1/research/meta-strategy/select", MetaStrategySelectHandler)
+	// Meta strategy ensemble optimizer endpoint.
+	mux.HandleFunc("/v1/research/meta-strategy/optimize", MetaStrategyOptimizeHandler)
+	// Alpha decay monitoring endpoint for strategy health.
+	mux.HandleFunc("/v1/research/strategy-health", StrategyHealthHandler)
+	// Feature/factor automation status endpoint.
+	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

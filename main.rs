@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 #[path = "analysis/correlation_analysis.rs"]
 mod correlation_analysis;
 #[path = "analysis/liquidity_analysis.rs"]
@@ -10,10 +12,6 @@ mod regime_detection;
 mod clickhouse_client;
 #[path = "data/storage/redis_cache.rs"]
 mod redis_cache;
-#[path = "features/momentum/momentum_engine.rs"]
-mod momentum_engine;
-#[path = "features/volatility/volatility_engine.rs"]
-mod volatility_engine;
 #[path = "monitoring/latency_monitor.rs"]
 mod latency_monitor;
 #[path = "services/analysis_service.rs"]
@@ -59,6 +57,7 @@ fn main() {
             feature_window, write_clickhouse
         ),
     );
+    log_runtime_coverage(write_clickhouse);
 
     let ticks = bootstrap_ticks(benchmark_return);
     for tick in ticks {
@@ -90,7 +89,9 @@ fn main() {
             let write = ch.insert_tick(
                 &ClickhouseTick {
                     symbol: tick.symbol.clone(),
+                    exchange: "XNAS".to_string(),
                     source: "rust_analytics".to_string(),
+                    currency: "USD".to_string(),
                     event_type: event_type.to_string(),
                     event_time: now_ms,
                     ingest_time: now_ms,
@@ -200,4 +201,30 @@ fn env_f64(key: &str, default: f64) -> f64 {
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .unwrap_or(default)
+}
+
+fn log_runtime_coverage(write_clickhouse: bool) {
+    log(
+        LogLevel::Info,
+        "main",
+        "rust runtime engines: volatility,momentum,liquidity,market_structure,correlation,regime,latency_monitor",
+    );
+    if write_clickhouse {
+        log(
+            LogLevel::Info,
+            "main",
+            "rust runtime sink: clickhouse tick insert enabled",
+        );
+    } else {
+        log(
+            LogLevel::Info,
+            "main",
+            "rust runtime sink: clickhouse tick insert disabled",
+        );
+    }
+    log(
+        LogLevel::Info,
+        "main",
+        "full platform engines (alpha/backtest/screener/portfolio/risk/feature/factor/research) run via Go API process: `go run ./api`",
+    );
 }

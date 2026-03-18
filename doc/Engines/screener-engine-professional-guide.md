@@ -31,6 +31,7 @@ Screener Engine
         v
 ClickHouse
   - factor_snapshot
+  - feature_store (feature-source mode)
   - factor_rank_intraday (latest bucket for intraday score mode)
   - factor_rank_daily (latest date for daily score mode)
   - factor_rank_sector (latest date for sector strategy)
@@ -50,6 +51,8 @@ Registered screener endpoints:
 Engine method: `ScreenFundamentals`
 
 Query params:
+- `source` (`manual` default, `feature`)
+- `feature_name` (required for `source=feature`; lowercase snake_case)
 - `pe_lt`
 - `roe_gt`
 - `pb_lt`
@@ -57,6 +60,8 @@ Query params:
 - `sector`
 - `industry`
 - `country`
+- `exchange` (optional source filter)
+- `currency` (optional source filter)
 - `debt_to_equity_lt`
 - `profit_margin_gt`
 - `revenue_growth_gt`
@@ -69,7 +74,17 @@ Query params:
 
 Data source:
 - `factor_snapshot`
-- materialized from `fundamental_factors` + latest `earnings_analytics`
+- materialized from universal master + financials:
+  - `instruments` (active universe)
+  - `fundamentals`
+  - latest `ratios` (`argMax(metrics, date)`)
+  - latest `earnings` (`argMax(surprise_percent, updated_at)`)
+
+Feature source mode (`source=feature`):
+- reads latest `feature_store` date for selected `feature_name` with optional `exchange/currency` filters
+- joins `factor_snapshot` on `(exchange, currency, symbol, date)` to return fundamental columns
+- default ordering in feature mode: `feature_value DESC, roe DESC, pe ASC, market_cap DESC`
+- response includes `sourceMode: "feature_store"`
 
 Default ordering:
 - `roe DESC, pe ASC, market_cap DESC`
@@ -78,8 +93,10 @@ Score mode:
 - when `sort_by=score`, query uses pre-ranked tables:
 - default: `factor_rank_intraday` at latest `bucket`
 - `strategy=daily`: `factor_rank_daily` at latest `date`
-- score is precomputed by MV using:
-- `score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
+- score is precomputed by MV from raw weighted score with neutralization:
+- `raw_score = 0.3*roe + 0.2*profit_margin + 0.2*revenue_growth + 0.2*ifNull(earnings_momentum,0) - 0.1*pe`
+- `sector_neutral = raw_score - avg(raw_score) OVER (PARTITION BY exchange,currency,time_anchor,sector)`
+- `score = sector_neutral - avg(sector_neutral) OVER (PARTITION BY exchange,currency,time_anchor,market_cap_decile)`
 - order: `score DESC, roe DESC, pe ASC, market_cap DESC`
 
 Sector strategy:
@@ -200,6 +217,11 @@ Sample response (`sort_by=score`):
 }
 ```
 
+Sample request (`source=feature`):
+```http
+GET /v1/screener?source=feature&feature_name=quality_score&exchange=NASDAQ&currency=USD&limit=50
+```
+
 ### 3.2 Cross-asset screener
 Engine method: `ScreenCrossAsset`
 
@@ -317,10 +339,11 @@ GET /v1/screener?limit=2&offset=2
 ## 5. ClickHouse Performance Design
 ### 5.1 Fundamental factors acceleration
 Applied in `ClickHouseRecordStore.Setup()`:
-- `factor_snapshot` table + `mv_factor_snapshot` materialized view (pre-joined fundamentals + earnings momentum)
+- `factor_snapshot` table + `mv_factor_snapshot` materialized view (computed from universal master + latest ratios/earnings)
 - `factor_rank_intraday` table + `mv_factor_rank_intraday` materialized view (precomputed score in 5-minute buckets)
 - `factor_rank_daily` table + `mv_factor_rank_daily` materialized view
 - `factor_rank_sector` table + `mv_factor_rank_sector` materialized view
+- `feature_store` fed by `mv_feature_store_from_factor_snapshot` for feature-source screener mode
 - data skipping indexes:
 - `idx_pe` on `pe`
 - `idx_roe` on `roe`
@@ -373,13 +396,14 @@ GET /v1/screener?strategy=momentum
 GET /v1/screener?strategy=balanced&sort_by=score
 GET /v1/screener?strategy=daily&sort_by=score
 GET /v1/screener?strategy=sector&sector=Technology&sort_by=score
+GET /v1/screener?source=feature&feature_name=quality_score&exchange=NASDAQ&currency=USD&sort_by=score
 GET /v1/screener?sector=technology&roe_gt=20&market_cap_gt=1000000000
 GET /v1/screener/cross-asset?macro_regime=expansion
 ```
 
 ## 8. Environment Variables
 - `SCREENER_CLICKHOUSE_ENDPOINT` (fallback `FINNHUB_CLICKHOUSE_ENDPOINT`)
-- `SCREENER_CLICKHOUSE_DATABASE` (fallback `FINNHUB_CLICKHOUSE_DATABASE`)
+- `SCREENER_CLICKHOUSE_DATABASE` (fallback `MARKET_DATA_CLICKHOUSE_DATABASE`, then `FINNHUB_CLICKHOUSE_DATABASE`)
 - `SCREENER_TIMEOUT_SECONDS`
 
 ## 9. Operational Notes

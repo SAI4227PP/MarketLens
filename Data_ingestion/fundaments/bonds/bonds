@@ -1,0 +1,203 @@
+import re
+from pymongo import MongoClient
+from datetime import datetime, UTC
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient(
+    "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net"
+)
+
+db = client["market_data"]
+
+instrument_collection = db["instruments"]
+profile_collection = db["fundamentals"]
+
+profile_collection.create_index("instrument_id", unique=True)
+
+# -----------------------------------
+# Month mapping
+# -----------------------------------
+
+MONTHS = {
+    "JAN": "01",
+    "FEB": "02",
+    "MAR": "03",
+    "APR": "04",
+    "MAY": "05",
+    "JUN": "06",
+    "JUL": "07",
+    "AUG": "08",
+    "SEP": "09",
+    "OCT": "10",
+    "NOV": "11",
+    "DEC": "12",
+}
+
+# -----------------------------------
+# Extract maturity date
+# Example GS15JUN32C
+# -----------------------------------
+
+def extract_maturity(symbol):
+
+    m = re.search(r"GS(\d{2})([A-Z]{3})(\d{2})", symbol)
+
+    if not m:
+        return None
+
+    day = m.group(1)
+    month = MONTHS.get(m.group(2))
+    year = "20" + m.group(3)
+
+    if not month:
+        return None
+
+    return f"{year}-{month}-{day}"
+
+# -----------------------------------
+# Extract coupon
+# -----------------------------------
+
+def extract_coupon(name):
+
+    if not name:
+        return None
+
+    m = re.search(r"(\d+\.\d+)%", name)
+
+    if m:
+        return float(m.group(1))
+
+    return None
+
+# -----------------------------------
+# Detect bond type
+# -----------------------------------
+
+def detect_bond_type(symbol):
+
+    if symbol.startswith("GS"):
+        return "Government Security"
+
+    if symbol.startswith(("364T", "182T", "91T")):
+        return "Treasury Bill"
+
+    if symbol.endswith("-SG"):
+        return "State Development Loan"
+
+    return "Bond"
+
+# -----------------------------------
+# Calculate tenor
+# -----------------------------------
+
+def calculate_tenor(maturity):
+
+    if not maturity:
+        return None
+
+    try:
+        mdate = datetime.fromisoformat(maturity)
+        today = datetime.now()
+
+        years = (mdate - today).days / 365
+
+        return round(years, 2)
+
+    except:
+        return None
+
+# -----------------------------------
+# Process bonds
+# -----------------------------------
+
+cursor = instrument_collection.find({
+    "asset_class": "Fixed Income"
+})
+
+updated = 0
+
+for inst in cursor:
+
+    instrument_id = inst["instrument_id"]
+    symbol = inst.get("symbol")
+    name = inst.get("name")
+
+    maturity_date = extract_maturity(symbol)
+    coupon = extract_coupon(name)
+    bond_type = detect_bond_type(symbol)
+    tenor = calculate_tenor(maturity_date)
+
+    # -----------------------------------
+    # Bond specification
+    # -----------------------------------
+
+    bond_spec = {
+        "issuer": "Government of India",
+        "coupon_rate": coupon,
+        "coupon_type": "Fixed",
+        "interest_frequency": "Semi-Annual",
+        "maturity_date": maturity_date,
+        "tenor_years": tenor,
+        "face_value": 100
+    }
+
+    # -----------------------------------
+    # Market placeholder
+    # -----------------------------------
+
+    bond_market = {
+        "clean_price": None,
+        "dirty_price": None,
+        "yield_to_maturity": None,
+        "accrued_interest": None
+    }
+
+    # -----------------------------------
+    # Liquidity placeholder
+    # -----------------------------------
+
+    bond_liquidity = {
+        "issue_size": None,
+        "outstanding_amount": None
+    }
+
+    # -----------------------------------
+    # Profile
+    # -----------------------------------
+
+    profile = {
+        "name": name,
+        "ticker": symbol,
+        "country": "IN",
+        "currency": "INR",
+        "exchange": inst.get("exchange"),
+        "sector": "Government",
+        "industry": bond_type,
+        "logo": None,
+        "phone": None,
+        "website": None
+    }
+
+    doc = {
+        "instrument_id": instrument_id,
+        "profile": profile,
+        "bond_specification": bond_spec,
+        "bond_market": bond_market,
+        "bond_liquidity": bond_liquidity,
+        "updated_at": datetime.now(UTC)
+    }
+
+    profile_collection.update_one(
+        {"instrument_id": instrument_id},
+        {"$set": doc},
+        upsert=True
+    )
+
+    updated += 1
+    print("Updated:", instrument_id)
+
+print("\nTotal bonds processed:", updated)

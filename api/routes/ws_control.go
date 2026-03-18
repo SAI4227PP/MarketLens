@@ -9,6 +9,7 @@ import (
 	"marketlens/data/streaming"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 	"gopkg.in/yaml.v3"
 	"strings"
@@ -26,16 +27,36 @@ type wsRuntime struct {
 	cancel    context.CancelFunc
 	connector connectors.Connector
 	kafka     *streaming.KafkaStream
+	processor *streaming.KafkaMarketProcessor
 	redis     *streaming.RedisStream
 	clickhouse *streaming.ClickHouseStream
 	postgres  *streaming.PostgresStream
+	marketState *streaming.MarketStateEngine
+	snapshotCancel context.CancelFunc
+	snapshotBatches int64
+	snapshotEvents int64
+	snapshotErrors int64
+	snapshotLagMs int64
+	snapshotTierFast int64
+	snapshotTierMedium int64
+	snapshotTierSlow int64
 }
 
 var (
 	alpacaWSRuntime  = &wsRuntime{name: "alpaca"}
-	finnhubWSRuntime = &wsRuntime{name: "finnhub"}
 	nseWSRuntime     = &wsRuntime{name: "nse"}
 )
+
+func wsRuntimeForProvider(source string) *wsRuntime {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "alpaca":
+		return alpacaWSRuntime
+	case "nse":
+		return nseWSRuntime
+	default:
+		return nil
+	}
+}
 
 type nseFileConfig struct {
 	NSE struct {
@@ -74,13 +95,22 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	ingestor := ingestion.NewWebsocketIngestor(conn, maxStale)
 
 	brokers := kafkaBrokersFromEnv()
-	var kafkaStream *streaming.KafkaStream
-	if len(brokers) > 0 {
-		kafkaStream = streaming.NewKafkaStream(brokers, envOrDefault("KAFKA_TOPIC_PREFIX", "market"))
-		ingestor.AddPublisher(kafkaStream.Publish)
+	if len(brokers) == 0 {
+		return errors.New("KAFKA_BROKERS is required for websocket market pipeline")
 	}
+	topicPrefix := envOrDefault("KAFKA_TOPIC_PREFIX", "market")
+	kafkaStream := streaming.NewKafkaStream(brokers, topicPrefix)
+	// Ingestor writes raw/normalized/invalid to Kafka; downstream state/cache/storage are fed by Kafka processor.
+	ingestor.AddRawPublisher(func(ctx context.Context, evt connectors.MarketEvent) error {
+		return kafkaStream.PublishToChannel(ctx, evt, "raw")
+	})
+	ingestor.AddPublisher(kafkaStream.Publish)
+	ingestor.AddInvalidPublisher(func(ctx context.Context, evt connectors.MarketEvent) error {
+		return kafkaStream.PublishToChannel(ctx, evt, "invalid")
+	})
+
+	marketState := streaming.NewMarketStateEngine(intEnvOrDefault("MARKET_STATE_MAX_SYMBOLS", 50000))
 	redisStream := streaming.NewRedisStream(redisAddrForSource(r.name), redisLatestPriceKeyForSource(r.name))
-	ingestor.AddPublisher(redisStream.Publish)
 	pgStream, err := streaming.NewPostgresStream(context.Background(), postgresDSNForSource(r.name))
 	if err != nil {
 		return err
@@ -88,7 +118,6 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	if err := pgStream.Setup(context.Background()); err != nil {
 		return err
 	}
-	ingestor.AddPublisher(pgStream.Publish)
 
 	chStream := streaming.NewClickHouseStream(
 		envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
@@ -98,7 +127,19 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	if err := chStream.Setup(context.Background()); err != nil {
 		return err
 	}
-	ingestor.AddPublisher(chStream.Publish)
+	processor, err := streaming.NewKafkaMarketProcessor(
+		brokers,
+		topicPrefix,
+		r.name,
+		envOrDefault("KAFKA_STREAM_PROCESSOR_GROUP", "marketlens_stream_processor"),
+		marketState,
+		redisStream,
+		chStream,
+		pgStream,
+	)
+	if err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var secEngine *secengine.SECFinancialEngine
@@ -111,9 +152,31 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 	r.cancel = cancel
 	r.connector = conn
 	r.kafka = kafkaStream
+	r.processor = processor
+	r.marketState = marketState
 	r.redis = redisStream
 	r.clickhouse = chStream
 	r.postgres = pgStream
+	atomic.StoreInt64(&r.snapshotBatches, 0)
+	atomic.StoreInt64(&r.snapshotEvents, 0)
+	atomic.StoreInt64(&r.snapshotErrors, 0)
+	atomic.StoreInt64(&r.snapshotLagMs, 0)
+	atomic.StoreInt64(&r.snapshotTierFast, 0)
+	atomic.StoreInt64(&r.snapshotTierMedium, 0)
+	atomic.StoreInt64(&r.snapshotTierSlow, 0)
+
+	snapshotCtx, snapshotCancel := context.WithCancel(ctx)
+	r.snapshotCancel = snapshotCancel
+	go r.startSnapshotPoller(snapshotCtx, conn)
+
+	go func() {
+		if procErr := processor.Run(ctx); procErr != nil && !errors.Is(procErr, context.Canceled) {
+			r.mu.Lock()
+			r.lastError = "kafka stream processor failed: " + procErr.Error()
+			r.mu.Unlock()
+			cancel()
+		}
+	}()
 
 	go func() {
 		err := ingestor.Run(ctx, func(evt connectors.MarketEvent) {
@@ -137,6 +200,12 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 		if r.kafka != nil {
 			_ = r.kafka.Close()
 		}
+		if r.processor != nil {
+			_ = r.processor.Close()
+		}
+		if r.snapshotCancel != nil {
+			r.snapshotCancel()
+		}
 		if r.redis != nil {
 			_ = r.redis.Close()
 		}
@@ -150,9 +219,12 @@ func (r *wsRuntime) start(newConnector func() (connectors.Connector, error)) err
 		r.cancel = nil
 		r.connector = nil
 		r.kafka = nil
+		r.processor = nil
+		r.marketState = nil
 		r.redis = nil
 		r.clickhouse = nil
 		r.postgres = nil
+		r.snapshotCancel = nil
 	}()
 
 	return nil
@@ -171,6 +243,12 @@ func (r *wsRuntime) stop() {
 	if r.kafka != nil {
 		_ = r.kafka.Close()
 	}
+	if r.processor != nil {
+		_ = r.processor.Close()
+	}
+	if r.snapshotCancel != nil {
+		r.snapshotCancel()
+	}
 	if r.redis != nil {
 		_ = r.redis.Close()
 	}
@@ -184,9 +262,12 @@ func (r *wsRuntime) stop() {
 	r.cancel = nil
 	r.connector = nil
 	r.kafka = nil
+	r.processor = nil
+	r.marketState = nil
 	r.redis = nil
 	r.clickhouse = nil
 	r.postgres = nil
+	r.snapshotCancel = nil
 }
 
 func (r *wsRuntime) status() map[string]any {
@@ -213,6 +294,224 @@ func (r *wsRuntime) status() map[string]any {
 		"kafka_topics":   topics,
 		"sec_filings_topic": envOrDefault("SEC_FILINGS_TOPIC", "market.sec.filings"),
 		"redis_latest_price_key": redisKey,
+		"kafka_stream_processor_enabled": r.processor != nil,
+		"market_state_enabled": r.marketState != nil,
+		"snapshot_metrics": map[string]int64{
+			"batches_total": atomic.LoadInt64(&r.snapshotBatches),
+			"events_total":  atomic.LoadInt64(&r.snapshotEvents),
+			"errors_total":  atomic.LoadInt64(&r.snapshotErrors),
+			"lag_ms":        atomic.LoadInt64(&r.snapshotLagMs),
+			"tier_fast_symbols":   atomic.LoadInt64(&r.snapshotTierFast),
+			"tier_medium_symbols": atomic.LoadInt64(&r.snapshotTierMedium),
+			"tier_slow_symbols":   atomic.LoadInt64(&r.snapshotTierSlow),
+		},
+		"connector_metrics": runtimeConnectorMetrics(r.connector),
+		"processor_metrics": runtimeProcessorMetrics(r.processor),
+	}
+}
+
+func (r *wsRuntime) startSnapshotPoller(ctx context.Context, conn connectors.Connector) {
+	batchSize := intEnvOrDefault("SNAPSHOT_BATCH_SIZE", 50)
+	if batchSize <= 0 {
+		batchSize = 50
+	}
+	if batchSize > 50 {
+		batchSize = 50
+	}
+	maxReqPerMin := intEnvOrDefault("SNAPSHOT_MAX_REQUESTS_PER_MIN", 180)
+	if maxReqPerMin <= 0 {
+		maxReqPerMin = 180
+	}
+	minReqGap := time.Minute / time.Duration(maxReqPerMin)
+
+	fastCount := intEnvOrDefault("SNAPSHOT_TIER_FAST_SYMBOLS", 200)
+	mediumCount := intEnvOrDefault("SNAPSHOT_TIER_MEDIUM_SYMBOLS", 2000)
+	if fastCount < 0 {
+		fastCount = 0
+	}
+	if mediumCount < 0 {
+		mediumCount = 0
+	}
+	fastInterval := durationSecondsEnvOrDefault("SNAPSHOT_TIER_FAST_INTERVAL_SECONDS", 5)
+	mediumInterval := durationSecondsEnvOrDefault("SNAPSHOT_TIER_MEDIUM_INTERVAL_SECONDS", 30)
+	slowInterval := durationSecondsEnvOrDefault("SNAPSHOT_TIER_SLOW_INTERVAL_SECONDS", 60)
+	if fastInterval <= 0 {
+		fastInterval = 5 * time.Second
+	}
+	if mediumInterval <= 0 {
+		mediumInterval = 30 * time.Second
+	}
+	if slowInterval <= 0 {
+		slowInterval = 60 * time.Second
+	}
+
+	alpacaConn, ok := conn.(*connectors.AlpacaConnector)
+	if !ok {
+		return
+	}
+	snapshotSymbols, err := alpacaConn.SnapshotUniverse(ctx)
+	if err != nil || len(snapshotSymbols) == 0 {
+		return
+	}
+
+	type snapshotTier struct {
+		symbols  []string
+		interval time.Duration
+		step     time.Duration
+		nextDue  time.Time
+		cursor   int
+	}
+
+	buildTier := func(symbols []string, interval time.Duration, now time.Time) *snapshotTier {
+		if len(symbols) == 0 {
+			return nil
+		}
+		batches := (len(symbols) + batchSize - 1) / batchSize
+		if batches <= 0 {
+			batches = 1
+		}
+		step := interval / time.Duration(batches)
+		if step <= 0 {
+			step = time.Second
+		}
+		return &snapshotTier{
+			symbols:  symbols,
+			interval: interval,
+			step:     step,
+			nextDue:  now,
+		}
+	}
+
+	now := time.Now().UTC()
+	fastEnd := fastCount
+	if fastEnd > len(snapshotSymbols) {
+		fastEnd = len(snapshotSymbols)
+	}
+	mediumEnd := fastEnd + mediumCount
+	if mediumEnd > len(snapshotSymbols) {
+		mediumEnd = len(snapshotSymbols)
+	}
+
+	tiers := []*snapshotTier{
+		buildTier(snapshotSymbols[:fastEnd], fastInterval, now),
+		buildTier(snapshotSymbols[fastEnd:mediumEnd], mediumInterval, now),
+		buildTier(snapshotSymbols[mediumEnd:], slowInterval, now),
+	}
+	atomic.StoreInt64(&r.snapshotTierFast, int64(fastEnd))
+	atomic.StoreInt64(&r.snapshotTierMedium, int64(mediumEnd-fastEnd))
+	atomic.StoreInt64(&r.snapshotTierSlow, int64(len(snapshotSymbols)-mediumEnd))
+	filtered := make([]*snapshotTier, 0, len(tiers))
+	for _, tier := range tiers {
+		if tier != nil && len(tier.symbols) > 0 {
+			filtered = append(filtered, tier)
+		}
+	}
+	if len(filtered) == 0 {
+		return
+	}
+	tiers = filtered
+
+	nextRequestAt := now
+	for {
+		if !sleepWithContext(ctx, time.Until(nextRequestAt)) {
+			return
+		}
+		now = time.Now().UTC()
+
+		var (
+			selected  *snapshotTier
+			soonest   time.Time
+			hasSoonest bool
+		)
+		for _, tier := range tiers {
+			if !hasSoonest || tier.nextDue.Before(soonest) {
+				soonest = tier.nextDue
+				hasSoonest = true
+			}
+			if !tier.nextDue.After(now) && (selected == nil || tier.nextDue.Before(selected.nextDue)) {
+				selected = tier
+			}
+		}
+		if selected == nil {
+			nextRequestAt = soonest
+			continue
+		}
+		if now.After(selected.nextDue) {
+			atomic.StoreInt64(&r.snapshotLagMs, now.Sub(selected.nextDue).Milliseconds())
+		} else {
+			atomic.StoreInt64(&r.snapshotLagMs, 0)
+		}
+
+		start := selected.cursor
+		end := start + batchSize
+		if end > len(selected.symbols) {
+			end = len(selected.symbols)
+		}
+		batch := selected.symbols[start:end]
+		if len(batch) == 0 {
+			selected.cursor = 0
+			selected.nextDue = now.Add(selected.step)
+			continue
+		}
+
+		snapshots, fetchErr := alpacaConn.FetchSnapshots(ctx, batch)
+		if fetchErr == nil {
+			atomic.AddInt64(&r.snapshotBatches, 1)
+			nowMs := time.Now().UTC().UnixMilli()
+			atomic.AddInt64(&r.snapshotEvents, int64(len(snapshots)))
+			for symbol, snap := range snapshots {
+				price := snap.LatestPrice
+				if price <= 0 && snap.Bid > 0 && snap.Ask > 0 && snap.Ask > snap.Bid {
+					price = (snap.Bid + snap.Ask) / 2.0
+				}
+				evt := connectors.MarketEvent{
+					Symbol:     strings.ToUpper(strings.TrimSpace(symbol)),
+					Source:     r.name,
+					Exchange:   "XNAS",
+					Currency:   "USD",
+					EventType:  "q",
+					EventTime:  nowMs,
+					IngestTime: nowMs,
+					Sequence:   nowMs,
+					Price:      price,
+					Size:       snap.Volume,
+					Bid:        snap.Bid,
+					Ask:        snap.Ask,
+					Quality:    "snapshot",
+				}
+				r.publishSnapshotEvent(ctx, evt)
+			}
+		} else {
+			atomic.AddInt64(&r.snapshotErrors, 1)
+		}
+
+		if end >= len(selected.symbols) {
+			selected.cursor = 0
+		} else {
+			selected.cursor = end
+		}
+		selected.nextDue = now.Add(selected.step)
+
+		now = time.Now().UTC()
+		nextRequestAt = now.Add(minReqGap)
+		if hasSoonest && soonest.After(nextRequestAt) {
+			nextRequestAt = soonest
+		}
+		for _, tier := range tiers {
+			if tier.nextDue.Before(nextRequestAt) {
+				nextRequestAt = tier.nextDue
+			}
+		}
+	}
+}
+
+func (r *wsRuntime) publishSnapshotEvent(ctx context.Context, evt connectors.MarketEvent) {
+	r.mu.Lock()
+	kafka := r.kafka
+	r.mu.Unlock()
+
+	if kafka != nil {
+		_ = kafka.PublishToChannel(ctx, evt, "snapshot")
 	}
 }
 
@@ -232,8 +531,10 @@ func AlpacaStartHandler(w http.ResponseWriter, r *http.Request) {
 			TradingRESTEndpoint: envOrDefault("ALPACA_TRADING_REST_ENDPOINT", "https://api.alpaca.markets"),
 			APIKey:              key,
 			APISecret:           secret,
+			PostgresDSN:         envOrDefault("ALPACA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+			RealtimeSymbols:     intEnvOrDefault("ALPACA_WS_TOP_SYMBOLS", 30),
 			Universe:            connectors.UniverseConfig{SymbolMode: "all"},
-			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", 50),
+			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", 300),
 		}), nil
 	})
 	if err != nil {
@@ -262,45 +563,30 @@ func FinnhubStartHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodPost) {
 		return
 	}
-	err := finnhubWSRuntime.start(func() (connectors.Connector, error) {
-		token := os.Getenv("FINNHUB_API_TOKEN")
-		if token == "" {
-			return nil, errors.New("FINNHUB_API_TOKEN is not set")
-		}
-		return connectors.NewFinnhubConnectorWithConfig(connectors.FinnhubConfig{
-			StreamEndpoint: envOrDefault("FINNHUB_WS_ENDPOINT", "wss://ws.finnhub.io"),
-			RESTEndpoint:   envOrDefault("FINNHUB_REST_ENDPOINT", "https://finnhub.io/api/v1"),
-			APIToken:       token,
-			Universe:       connectors.UniverseConfig{SymbolMode: "all"},
-			MaxSymbols:     intEnvOrDefault("FINNHUB_MAX_SYMBOLS", 50),
-			RedisAddr:      envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379"),
-			RedisTTL:       durationSecondsEnvOrDefault("FINNHUB_REDIS_TTL_SECONDS", 21600),
-			PostgresDSN:    envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"),
-			ClickHouseEndpoint:  envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
-			ClickHouseDatabase:  envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market"),
-			ClickHouseRestTable: envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data"),
-		}), nil
-	})
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started", "provider": "finnhub"})
+	writeError(w, http.StatusGone, "finnhub realtime websocket is disabled; use /v1/ws/alpaca/start")
 }
 
 func FinnhubStopHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodPost) {
 		return
 	}
-	finnhubWSRuntime.stop()
-	writeJSON(w, http.StatusOK, map[string]any{"status": "stopped", "provider": "finnhub"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "disabled",
+		"provider": "finnhub",
+		"message":  "finnhub realtime websocket is disabled; alpaca is the realtime source",
+	})
 }
 
 func FinnhubStatusHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	writeJSON(w, http.StatusOK, finnhubWSRuntime.status())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider": "finnhub",
+		"running":  false,
+		"disabled": true,
+		"message":  "finnhub realtime websocket is disabled; alpaca is the realtime source",
+	})
 }
 
 func NSEStartHandler(w http.ResponseWriter, r *http.Request) {
@@ -354,10 +640,8 @@ func kafkaBrokersFromEnv() []string {
 
 func redisAddrForSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "finnhub":
-		return envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379")
 	case "alpaca":
-		return envOrDefault("ALPACA_REDIS_ADDR", envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379"))
+		return envOrDefault("ALPACA_REDIS_ADDR", "localhost:6379")
 	case "nse":
 		return envOrDefault("NSE_REDIS_ADDR", "localhost:6379")
 	default:
@@ -369,8 +653,6 @@ func redisLatestPriceKeyForSource(source string) string {
 	// Canonical latest-price hash key shared across providers by default.
 	canonical := envOrDefault("REDIS_LATEST_PRICE_KEY", envOrDefault("REDIS_STREAM_KEY", "market.price.latest"))
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "finnhub":
-		return envOrDefault("FINNHUB_REDIS_LATEST_PRICE_KEY", envOrDefault("FINNHUB_REDIS_STREAM_KEY", canonical))
 	case "alpaca":
 		return envOrDefault("ALPACA_REDIS_LATEST_PRICE_KEY", envOrDefault("ALPACA_REDIS_STREAM_KEY", canonical))
 	case "nse":
@@ -382,14 +664,12 @@ func redisLatestPriceKeyForSource(source string) string {
 
 func postgresDSNForSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "finnhub":
-		return envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable")
 	case "nse":
-		return envOrDefault("NSE_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/nse_market?sslmode=disable")
+		return envOrDefault("NSE_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	case "alpaca":
-		return envOrDefault("ALPACA_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable"))
+		return envOrDefault("ALPACA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	default:
-		return envOrDefault("POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/finnhub_market?sslmode=disable")
+		return envOrDefault("POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	}
 }
 
@@ -399,9 +679,9 @@ func loadNSEConfig(path string) (connectors.NSEConfig, error) {
 		MaxSymbols:          50,
 		RedisAddr:           "localhost:6379",
 		RedisTTL:            6 * time.Hour,
-		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/nse_market?sslmode=disable",
+		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable",
 		ClickHouseEndpoint:  "http://localhost:8123",
-		ClickHouseDatabase:  "nse_market",
+		ClickHouseDatabase:  "market_data",
 		ClickHouseRestTable: "rest_data",
 		PollInterval:        5 * time.Second,
 		Universe:            connectors.UniverseConfig{SymbolMode: "all"},
@@ -461,4 +741,33 @@ func loadNSEConfig(path string) (connectors.NSEConfig, error) {
 	cfg.ClickHouseRestTable = envOrDefault("NSE_CLICKHOUSE_REST_TABLE", cfg.ClickHouseRestTable)
 
 	return cfg, nil
+}
+
+func runtimeConnectorMetrics(conn connectors.Connector) map[string]int64 {
+	if conn == nil {
+		return map[string]int64{}
+	}
+	withMetrics, ok := conn.(interface{ Metrics() map[string]int64 })
+	if !ok {
+		return map[string]int64{}
+	}
+	return withMetrics.Metrics()
+}
+
+func runtimeProcessorMetrics(processor *streaming.KafkaMarketProcessor) map[string]int64 {
+	if processor == nil {
+		return map[string]int64{}
+	}
+	return processor.Metrics()
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }

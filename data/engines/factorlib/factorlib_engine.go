@@ -69,6 +69,12 @@ func (f *FactorLibraryEngine) UpsertDefinition(ctx context.Context, def FactorDe
 	if err := validateFormula(cfg.Formula); err != nil {
 		return nil, err
 	}
+	if err := f.queryClient.Execute(ctx, fmt.Sprintf(`ALTER TABLE %s.factor_definitions DELETE
+WHERE factor_name = {factor_name:String}`, f.cfg.ClickHouseDatabase), map[string]string{
+		"factor_name": cfg.FactorName,
+	}, nil); err != nil {
+		return nil, err
+	}
 	q := fmt.Sprintf(`INSERT INTO %s.factor_definitions
 (
 factor_name, formula, frequency, category, source_table, enabled, normalize, neutralize, lookback_window, created_at, updated_at
@@ -119,6 +125,7 @@ lookback_window,
 toString(created_at) AS created_at,
 toString(updated_at) AS updated_at
 FROM %s.factor_definitions
+FINAL
 WHERE %s
 ORDER BY updated_at DESC, factor_name ASC
 FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase, where)
@@ -137,7 +144,7 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase, where)
 func (f *FactorLibraryEngine) ComputeFactor(ctx context.Context, req FactorComputeRequest) (map[string]any, error) {
 	factorName := strings.ToLower(strings.TrimSpace(req.FactorName))
 	if factorName == "" {
-		return nil, errors.New("factor_name is required")
+		return f.computeAllEnabled(ctx, req)
 	}
 	def, err := f.loadEnabledDefinition(ctx, factorName)
 	if err != nil {
@@ -316,6 +323,58 @@ FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
 	}, nil
 }
 
+func (f *FactorLibraryEngine) computeAllEnabled(ctx context.Context, req FactorComputeRequest) (map[string]any, error) {
+	q := fmt.Sprintf(`SELECT factor_name
+FROM %s.factor_definitions
+FINAL
+WHERE enabled = 1
+ORDER BY updated_at DESC, factor_name ASC
+FORMAT JSONEachRow`, f.cfg.ClickHouseDatabase)
+	rows, err := f.queryClient.QueryJSONEachRow(ctx, q, nil, 256)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("no enabled factor definitions found")
+	}
+	results := make([]map[string]any, 0, len(rows))
+	failed := 0
+	for _, row := range rows {
+		name := strings.ToLower(strings.TrimSpace(asString(row["factor_name"])))
+		if name == "" {
+			continue
+		}
+		out, runErr := f.ComputeFactor(ctx, FactorComputeRequest{
+			FactorName: name,
+			FromDate:   req.FromDate,
+			ToDate:     req.ToDate,
+			Exchange:   req.Exchange,
+			Currency:   req.Currency,
+		})
+		if runErr != nil {
+			failed++
+			results = append(results, map[string]any{
+				"factor_name": name,
+				"status":      "failed",
+				"error":       runErr.Error(),
+			})
+			continue
+		}
+		results = append(results, map[string]any{
+			"factor_name": name,
+			"status":      "computed",
+			"result":      out,
+		})
+	}
+	return map[string]any{
+		"source":  "clickhouse",
+		"mode":    "batch",
+		"count":   len(results),
+		"failed":  failed,
+		"results": results,
+	}, nil
+}
+
 func (f *FactorLibraryEngine) loadEnabledDefinition(ctx context.Context, factorName string) (FactorDefinition, error) {
 	q := fmt.Sprintf(`SELECT
 factor_name,
@@ -328,6 +387,7 @@ normalize,
 neutralize,
 lookback_window
 FROM %s.factor_definitions
+FINAL
 WHERE factor_name = {factor_name:String}
 AND enabled = 1
 ORDER BY updated_at DESC

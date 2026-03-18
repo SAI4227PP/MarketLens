@@ -50,18 +50,6 @@ func (d *DailyFundamentalIngestor) ingestOne(ctx context.Context, symbol string)
 	if symbol == "" {
 		return nil
 	}
-	if _, err := d.engine.FetchCompanyProfile(ctx, symbol); err != nil {
-		return err
-	}
-	if _, err := d.engine.FetchFinancialsReported(ctx, symbol, "", ""); err != nil {
-		return err
-	}
-	if _, err := d.engine.FetchStockMetric(ctx, symbol); err != nil {
-		return err
-	}
-	if _, err := d.engine.FetchBasicFinancials(ctx, symbol); err != nil {
-		return err
-	}
 	return nil
 }
 

@@ -59,7 +59,7 @@ impl ClickhouseClient {
             .unwrap_or_else(|_| Client::new());
         Self {
             endpoint: "http://localhost:8123".trim_end_matches('/').to_string(),
-            database: "marketlens".to_string(),
+            database: "market_data".to_string(),
             table: "ticks".to_string(),
             client,
         }
@@ -73,7 +73,7 @@ impl ClickhouseClient {
             .unwrap_or_else(|_| Client::new());
         Self {
             endpoint: normalize_endpoint(endpoint),
-            database: normalize_identifier_or_default(database, "marketlens"),
+            database: normalize_identifier_or_default(database, "market_data"),
             table: normalize_identifier_or_default(table, "ticks"),
             client,
         }
@@ -184,7 +184,7 @@ SETTINGS index_granularity = 8192",
 
     pub fn insert_tick(&self, tick: &ClickhouseTick, table: Option<&str>) -> Result<(), String> {
         let target = normalize_identifier_or_default(table.unwrap_or(&self.table), &self.table);
-        self.ensure_tick_table(Some(target))?;
+        self.ensure_tick_table(Some(&target))?;
         let query = format!(
             "INSERT INTO {}.{} (symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality) FORMAT Values",
             self.database, target
@@ -210,7 +210,7 @@ SETTINGS index_granularity = 8192",
 
     pub fn insert_rest_record(&self, record: &RestRecord, rest_table: Option<&str>) -> Result<(), String> {
         let target = normalize_identifier_or_default(rest_table.unwrap_or("rest_data"), "rest_data");
-        self.ensure_rest_table(Some(target))?;
+        self.ensure_rest_table(Some(&target))?;
         let query = format!(
             "INSERT INTO {}.{} (provider, category, endpoint, exchange, currency, symbol, payload, payload_hash, fetched_at) FORMAT Values",
             self.database, target
@@ -261,7 +261,7 @@ SETTINGS index_granularity = 8192",
             currency: "USD".to_string(),
             event_type: row.metric.clone(),
             event_time,
-            event_time,
+            ingest_time: event_time,
             sequence: 0,
             price: row.value,
             size: row.size,

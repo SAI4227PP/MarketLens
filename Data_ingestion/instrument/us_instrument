@@ -1,0 +1,233 @@
+import pandas as pd
+import requests
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime
+from io import StringIO
+
+# -----------------------------------
+# URLs
+# -----------------------------------
+
+NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient("mongodb+srv://APA:Mohan2004@cluster0.0kmyjl5.mongodb.net/")
+db = client["market_data"]
+
+instrument_collection = db["instruments"]
+identifier_collection = db["instrument_identifiers"]
+exchange_collection = db["exchanges"]
+
+instrument_collection.create_index("instrument_id", unique=True)
+identifier_collection.create_index("instrument_id", unique=True)
+exchange_collection.create_index("exchange_id", unique=True)
+
+# -----------------------------------
+# Exchanges
+# -----------------------------------
+
+exchanges = [
+    {"exchange_id": "XNAS", "name": "NASDAQ", "country": "US", "mic": "XNAS", "timezone": "America/New_York"},
+    {"exchange_id": "XNYS", "name": "NYSE", "country": "US", "mic": "XNYS", "timezone": "America/New_York"},
+    {"exchange_id": "XASE", "name": "NYSE American", "country": "US", "mic": "XASE", "timezone": "America/New_York"},
+    {"exchange_id": "ARCX", "name": "NYSE Arca", "country": "US", "mic": "ARCX", "timezone": "America/New_York"}
+]
+
+for ex in exchanges:
+    exchange_collection.update_one(
+        {"exchange_id": ex["exchange_id"]},
+        {"$set": ex},
+        upsert=True
+    )
+
+# -----------------------------------
+# Exchange mapping
+# -----------------------------------
+
+exchange_map = {
+    "N": "XNYS",
+    "A": "XASE",
+    "P": "ARCX",
+    "Z": "ARCX",
+    "V": "XNYS"
+}
+
+# -----------------------------------
+# Helpers
+# -----------------------------------
+
+def safe_lower(x):
+    if pd.isna(x):
+        return ""
+    return str(x).lower()
+
+
+def clean_name(name):
+    if pd.isna(name):
+        return ""
+
+    name = str(name)
+
+    if " - " in name:
+        name = name.split(" - ")[0]
+
+    return name.strip()
+
+
+def is_valid(name):
+
+    bad = ["warrant", "unit", "right", "preferred", "notes"]
+
+    name_lower = safe_lower(name)
+
+    for b in bad:
+        if b in name_lower:
+            return False
+
+    return True
+
+
+def classify(name, etf_flag):
+
+    name_lower = safe_lower(name)
+
+    if etf_flag == "Y":
+        return "ETF", "ETF"
+
+    if "depositary" in name_lower or "adr" in name_lower or "ads" in name_lower:
+        return "Equity", "ADR"
+
+    if "acquisition" in name_lower:
+        return "Equity", "SPAC"
+
+    return "Equity", "Common Stock"
+
+
+# -----------------------------------
+# Download
+# -----------------------------------
+
+def download(url):
+
+    print("Downloading:", url)
+
+    r = requests.get(url)
+    r.raise_for_status()
+
+    df = pd.read_csv(StringIO(r.text), sep="|")
+
+    # remove footer
+    df = df[~df.iloc[:, 0].astype(str).str.contains("File Creation Time", na=False)]
+
+    return df
+
+
+# -----------------------------------
+# Create Mongo operations
+# -----------------------------------
+
+def create_operations(df, exchange_default):
+
+    instrument_ops = []
+    identifier_ops = []
+
+    for _, row in df.iterrows():
+
+        if row.get("Test Issue") == "Y":
+            continue
+
+        symbol = row.get("Symbol") or row.get("ACT Symbol")
+
+        if pd.isna(symbol):
+            continue
+
+        name = row.get("Security Name")
+        etf_flag = row.get("ETF", "N")
+
+        if not is_valid(name):
+            continue
+
+        exchange = exchange_default
+
+        if "Exchange" in row:
+            exchange = exchange_map.get(row["Exchange"], exchange_default)
+
+        instrument_id = f"{exchange}:{symbol}"
+
+        asset_class, security_type = classify(name, etf_flag)
+
+        company_name = clean_name(name)
+
+        instrument_doc = {
+            "instrument_id": instrument_id,
+            "symbol": symbol,
+            "name": company_name,
+            "exchange": exchange,
+            "market": "US",
+            "country": "US",
+            "asset_class": asset_class,
+            "security_type": security_type,
+            "active": True,
+            "updated_at": datetime.utcnow()
+        }
+
+        identifier_doc = {
+            "instrument_id": instrument_id,
+            "exchange_ticker": symbol,
+            "updated_at": datetime.utcnow()
+        }
+
+        instrument_ops.append(
+            UpdateOne(
+                {"instrument_id": instrument_id},
+                {"$set": instrument_doc,
+                 "$setOnInsert": {"created_at": datetime.utcnow()}},
+                upsert=True
+            )
+        )
+
+        identifier_ops.append(
+            UpdateOne(
+                {"instrument_id": instrument_id},
+                {"$set": identifier_doc},
+                upsert=True
+            )
+        )
+
+    return instrument_ops, identifier_ops
+
+
+# -----------------------------------
+# Run pipeline
+# -----------------------------------
+
+print("Starting ingestion...")
+
+nasdaq_df = download(NASDAQ_LISTED_URL)
+other_df = download(OTHER_LISTED_URL)
+
+inst_ops = []
+ident_ops = []
+
+i, j = create_operations(nasdaq_df, "XNAS")
+inst_ops += i
+ident_ops += j
+
+i, j = create_operations(other_df, "XNYS")
+inst_ops += i
+ident_ops += j
+
+print("Writing to MongoDB...")
+
+if inst_ops:
+    instrument_collection.bulk_write(inst_ops)
+
+if ident_ops:
+    identifier_collection.bulk_write(ident_ops)
+
+print("Done")
+print("Total instruments:", len(inst_ops))

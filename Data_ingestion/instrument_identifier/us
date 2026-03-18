@@ -1,0 +1,176 @@
+import requests
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, UTC
+import time
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient("mongodb+srv://APA:Mohan2004@cluster0.0kmyjl5.mongodb.net/")
+db = client["market_data"]
+
+identifier_collection = db["instrument_identifiers"]
+
+# -----------------------------------
+# OpenFIGI API
+# -----------------------------------
+
+OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
+
+HEADERS = {
+    "Content-Type": "application/json"
+    # Optional (recommended):
+    # "X-OPENFIGI-APIKEY": "YOUR_API_KEY"
+}
+
+# OpenFIGI limit without API key
+BATCH_SIZE = 10
+
+# -----------------------------------
+# Find instruments missing FIGI
+# -----------------------------------
+
+cursor = identifier_collection.find(
+    {"figi": None},
+    {"instrument_id": 1, "exchange_ticker": 1}
+)
+
+symbols = [
+    {
+        "instrument_id": doc["instrument_id"],
+        "symbol": doc["exchange_ticker"]
+    }
+    for doc in cursor
+]
+
+print("Total symbols needing identifiers:", len(symbols))
+
+# -----------------------------------
+# Logging counters
+# -----------------------------------
+
+matched_count = 0
+missing_count = 0
+error_count = 0
+
+# -----------------------------------
+# Helper
+# -----------------------------------
+
+def chunk(lst, size):
+    for i in range(0, len(lst), size):
+        yield lst[i:i+size]
+
+# -----------------------------------
+# Query OpenFIGI
+# -----------------------------------
+
+def query_figi(batch):
+
+    payload = []
+
+    for item in batch:
+
+        payload.append({
+            "idType": "TICKER",
+            "idValue": item["symbol"],
+            "exchCode": "US"
+        })
+
+    try:
+
+        r = requests.post(OPENFIGI_URL, json=payload, headers=HEADERS)
+
+        if r.status_code != 200:
+            print("API ERROR:", r.text)
+            return None
+
+        return r.json()
+
+    except Exception as e:
+        print("REQUEST FAILED:", e)
+        return None
+
+# -----------------------------------
+# Process batches
+# -----------------------------------
+
+batch_number = 0
+
+for batch in chunk(symbols, BATCH_SIZE):
+
+    batch_number += 1
+    print(f"\nProcessing batch {batch_number}...")
+
+    result = query_figi(batch)
+
+    if not result:
+        error_count += len(batch)
+        time.sleep(1)
+        continue
+
+    updates = []
+
+    for i in range(len(batch)):
+
+        item = batch[i]
+
+        figi = None
+        isin = None
+
+        if i < len(result):
+
+            response = result[i]
+
+            if "data" in response and len(response["data"]) > 0:
+
+                data = response["data"][0]
+
+                figi = data.get("figi")
+                isin = data.get("isin")
+
+        if figi:
+            print(f"MATCHED: {item['symbol']} -> {figi}")
+            matched_count += 1
+        else:
+            print(f"NO MATCH: {item['symbol']}")
+            missing_count += 1
+
+        update_fields = {
+            "bloomberg_ticker": f"{item['symbol']} US Equity",
+            "reuters_ticker": f"{item['symbol']}.O",
+            "updated_at": datetime.now(UTC)
+        }
+
+        if figi:
+            update_fields["figi"] = figi
+
+        if isin:
+            update_fields["isin"] = isin
+
+        updates.append(
+            UpdateOne(
+                {"instrument_id": item["instrument_id"]},
+                {"$set": update_fields}
+            )
+        )
+
+    if updates:
+        identifier_collection.bulk_write(updates)
+
+    print(f"Batch {batch_number} complete")
+
+    # OpenFIGI rate limit safety
+    time.sleep(0.6)
+
+# -----------------------------------
+# Final summary
+# -----------------------------------
+
+print("\n========== SUMMARY ==========")
+print("Matched identifiers :", matched_count)
+print("Missing identifiers :", missing_count)
+print("API / request errors:", error_count)
+print("Total processed     :", matched_count + missing_count)
+print("Identifier enrichment complete")

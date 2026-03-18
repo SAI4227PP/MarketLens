@@ -23,9 +23,9 @@ func getCoinGeckoRESTConnector() (*connectors.CoinGeckoConnector, error) {
 			APIKey:       os.Getenv("COINGECKO_API_KEY"),
 			RedisAddr:    envOrDefault("COINGECKO_REDIS_ADDR", "localhost:6379"),
 			RedisTTL:     durationSecondsEnvOrDefault("COINGECKO_REDIS_TTL_SECONDS", 21600),
-			PostgresDSN:  envOrDefault("COINGECKO_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/coingecko_market?sslmode=disable"),
+			PostgresDSN:  envOrDefault("COINGECKO_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			ClickHouseEndpoint:  envOrDefault("COINGECKO_CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
-			ClickHouseDatabase:  envOrDefault("COINGECKO_CLICKHOUSE_DATABASE", "coingecko_market"),
+			ClickHouseDatabase:  envOrDefault("COINGECKO_CLICKHOUSE_DATABASE", "market_data"),
 			ClickHouseRestTable: envOrDefault("COINGECKO_CLICKHOUSE_REST_TABLE", "rest_data"),
 		}
 		coingeckoRESTConn = connectors.NewCoinGeckoConnectorWithConfig(cfg)

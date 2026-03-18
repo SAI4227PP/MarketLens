@@ -1,0 +1,167 @@
+import pandas as pd
+import requests
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, UTC
+from io import StringIO
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient(
+    "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority"
+)
+
+db = client["market_data"]
+identifier_collection = db["instrument_identifiers"]
+
+# -----------------------------------
+# Helper to normalize symbols
+# -----------------------------------
+
+def normalize_symbol(symbol):
+    if not symbol:
+        return None
+    symbol = symbol.strip().upper()
+    symbol = symbol.split("-")[0]   # remove -SM, -BE, etc.
+    return symbol
+
+
+# -----------------------------------
+# Download NSE Full Market List
+# -----------------------------------
+
+print("Downloading NSE equity list...")
+
+nse_url = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+
+headers = {"User-Agent": "Mozilla/5.0"}
+
+r = requests.get(nse_url, headers=headers)
+
+if r.status_code != 200:
+    raise Exception("Failed to download NSE list")
+
+nse_df = pd.read_csv(StringIO(r.text))
+
+# Clean column names
+nse_df.columns = nse_df.columns.str.strip()
+
+# -----------------------------------
+# Load BSE BhavCopy
+# -----------------------------------
+
+print("Loading BSE BhavCopy...")
+
+bse_df = pd.read_csv("/content/BhavCopy_BSE_CM_0_0_0_20260311_F_0000.CSV")
+
+bse_df.columns = bse_df.columns.str.strip()
+
+# -----------------------------------
+# Build Lookup Maps
+# -----------------------------------
+
+print("Building lookup maps...")
+
+# NSE map
+nse_map = {}
+
+for _, row in nse_df.iterrows():
+    symbol = normalize_symbol(row["SYMBOL"])
+    isin = row["ISIN NUMBER"]
+
+    if symbol and pd.notna(isin):
+        nse_map[symbol] = isin
+
+
+# BSE map
+bse_map = {}
+
+for _, row in bse_df.iterrows():
+    symbol = normalize_symbol(row["TckrSymb"])
+    isin = row["ISIN"]
+    code = row["FinInstrmId"]
+
+    if symbol and pd.notna(isin):
+        bse_map[symbol] = (isin, str(code))
+
+
+print("NSE symbols:", len(nse_map))
+print("BSE symbols:", len(bse_map))
+
+# -----------------------------------
+# Load MongoDB records once
+# -----------------------------------
+
+docs = list(identifier_collection.find(
+    {},
+    {"_id": 1, "instrument_id": 1, "exchange_ticker": 1, "isin": 1}
+))
+
+print("Mongo records loaded:", len(docs))
+
+# -----------------------------------
+# Build Bulk Updates
+# -----------------------------------
+
+updates = []
+
+matched = 0
+missing = 0
+
+for doc in docs:
+
+    symbol = normalize_symbol(doc.get("exchange_ticker"))
+
+    if not symbol:
+        continue
+
+    isin = None
+    bse_code = None
+
+    # NSE lookup
+    if symbol in nse_map:
+        isin = nse_map[symbol]
+
+    # BSE lookup
+    if symbol in bse_map:
+        isin, bse_code = bse_map[symbol]
+
+    if not isin:
+        missing += 1
+        continue
+
+    matched += 1
+
+    update_fields = {
+        "isin": isin,
+        "updated_at": datetime.now(UTC)
+    }
+
+    if bse_code:
+        update_fields["bse_code"] = bse_code
+
+    updates.append(
+        UpdateOne(
+            {"_id": doc["_id"]},
+            {"$set": update_fields}
+        )
+    )
+
+# -----------------------------------
+# Execute Bulk Write
+# -----------------------------------
+
+if updates:
+    identifier_collection.bulk_write(updates, ordered=False)
+
+# -----------------------------------
+# Summary
+# -----------------------------------
+
+print("\n========== SUMMARY ==========")
+print("Matched:", matched)
+print("Missing:", missing)
+print("Total processed:", matched + missing)
+print("Updates sent:", len(updates))
+print("Identifier enrichment complete")
