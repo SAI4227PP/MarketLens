@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"marketlens/data/engines/sec"
+	companyfundamentals "marketlens/data/engines/company_fundamentals"
 	"net/http"
 	"os"
 	"strconv"
@@ -19,6 +20,9 @@ var (
 	secEngineInst *secengine.SECFinancialEngine
 	secUniverseJob = &secUniverseLoaderRuntime{}
 	secAutoIngestOnce sync.Once
+	companyFundEngineOnce sync.Once
+	companyFundEngineInst *companyfundamentals.Engine
+	companyFundEngineErr error
 )
 
 type secUniverseLoaderRuntime struct {
@@ -116,6 +120,71 @@ func withSECEngine(
 	writeJSON(w, http.StatusOK, payload)
 }
 
+func getCompanyFundamentalsEngine() (*companyfundamentals.Engine, error) {
+	companyFundEngineOnce.Do(func() {
+		cfg := companyfundamentals.EngineConfig{
+			BaseURL:             envOrDefault("SEC_BASE_URL", "https://data.sec.gov"),
+			UserAgent:           envOrDefault("SEC_USER_AGENT", "MarketLens/1.0 (ops@marketlens.local)"),
+			RedisAddr:           envOrDefault("SEC_REDIS_ADDR", "localhost:6379"),
+			RedisTTL:            durationSecondsEnvOrDefault("SEC_REDIS_TTL_SECONDS", 21600),
+			PostgresDSN:         envOrDefault("SEC_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")),
+			ClickHouseEndpoint:  envOrDefault("SEC_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
+			ClickHouseDatabase:  envOrDefault("SEC_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
+			ClickHouseRestTable: envOrDefault("SEC_CLICKHOUSE_REST_TABLE", envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data")),
+			TimeseriesTable:     envOrDefault("SEC_CLICKHOUSE_TIMESERIES_TABLE", "fundamentals_timeseries"),
+			FactorsTable:        envOrDefault("SEC_CLICKHOUSE_FACTORS_TABLE", "fundamental_factors"),
+			RequestTimeout:      durationSecondsEnvOrDefault("SEC_QUERY_TIMEOUT_SECONDS", 10),
+		}
+		if strings.TrimSpace(cfg.PostgresDSN) == "" {
+			companyFundEngineErr = errors.New("company fundamentals backend is not configured")
+			return
+		}
+		companyFundEngineInst = companyfundamentals.NewEngineWithConfig(cfg)
+	})
+	return companyFundEngineInst, companyFundEngineErr
+}
+
+func withCompanyFundamentalsEngine(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(context.Context, *companyfundamentals.Engine) (any, error),
+) {
+	engine, err := getCompanyFundamentalsEngine()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	payload, callErr := fn(ctx, engine)
+	if callErr != nil {
+		if companyfundamentals.IsNotFound(callErr) {
+			writeError(w, http.StatusNotFound, callErr.Error())
+			return
+		}
+		writeError(w, http.StatusBadGateway, callErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func CompanyFundamentalsFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
+	SECFinancialsReportedHandler(w, r)
+}
+
+func CompanyFundamentalsCompanyProfileHandler(w http.ResponseWriter, r *http.Request) {
+	SECCompanyProfileHandler(w, r)
+}
+
+func CompanyFundamentalsRatiosHandler(w http.ResponseWriter, r *http.Request) {
+	SECRatiosHandler(w, r)
+}
+
+func CompanyFundamentalsEarningsHandler(w http.ResponseWriter, r *http.Request) {
+	SECEarningsHandler(w, r)
+}
+
 func SECFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
@@ -129,8 +198,8 @@ func SECFinancialsReportedHandler(w http.ResponseWriter, r *http.Request) {
 	to := r.URL.Query().Get("to")
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchFinancialsReportedFromStorePaged(ctx, symbol, from, to, page, limit)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.FinancialsReported(ctx, symbol, from, to, page, limit)
 	})
 }
 
@@ -143,8 +212,10 @@ func SECMetricHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchStockMetricFromStore(ctx, symbol)
+	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
+	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 1)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.Metric(ctx, symbol, page, limit)
 	})
 }
 
@@ -159,8 +230,8 @@ func SECEarningsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchEarningsFromStorePaged(ctx, symbol, page, limit)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.Earnings(ctx, symbol, page, limit)
 	})
 }
 
@@ -173,8 +244,8 @@ func SECCompanyProfileHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchCompanyProfileFromStore(ctx, symbol)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.CompanyProfile(ctx, symbol)
 	})
 }
 
@@ -189,8 +260,8 @@ func SECRatiosHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	page := intEnvWithFallback(r.URL.Query().Get("page"), 1)
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 100)
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchStockMetricFromStorePaged(ctx, symbol, page, limit)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.Ratios(ctx, symbol, page, limit)
 	})
 }
 
@@ -209,8 +280,8 @@ func SECFundamentalsTimeseriesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := intEnvWithFallback(r.URL.Query().Get("limit"), 40)
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.FetchFundamentalTimeseries(ctx, symbol, concept, limit)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.FundamentalTimeseries(ctx, symbol, concept, limit)
 	})
 }
 
@@ -276,7 +347,7 @@ func SECFactorsScreenerHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	filter := secengine.FactorScreenFilter{
+	filter := companyfundamentals.FactorScreenFilter{
 		ROEGTE:          queryFloatPtr(r, "roe_gte"),
 		DebtToEquityLTE: firstFloatPtr(queryFloatPtr(r, "debt_to_equity_lte"), queryFloatPtr(r, "debt_ratio_lte")),
 		PEGTE:           queryFloatPtr(r, "pe_gte"),
@@ -284,8 +355,8 @@ func SECFactorsScreenerHandler(w http.ResponseWriter, r *http.Request) {
 		ROAGTE:          queryFloatPtr(r, "roa_gte"),
 		Limit:           intEnvWithFallback(r.URL.Query().Get("limit"), 100),
 	}
-	withSECEngine(w, r, func(ctx context.Context, e *secengine.SECFinancialEngine) (any, error) {
-		return e.ScreenFactors(ctx, filter)
+	withCompanyFundamentalsEngine(w, r, func(ctx context.Context, e *companyfundamentals.Engine) (any, error) {
+		return e.FactorsScreener(ctx, filter)
 	})
 }
 

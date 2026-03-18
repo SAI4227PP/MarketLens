@@ -167,6 +167,7 @@ Recommended entry points:
 - [Screener Guide](doc/Engines/screener-engine-professional-guide.md)
 - [Search Guide](doc/Engines/search-engine-professional-guide.md)
 - [SEC Engine Guide](doc/Engines/sec-engine-professional-guide.md)
+- [Company Fundamentals Engine Guide](doc/Engines/company-fundamentals-engine-professional-guide.md)
 - [Time Series Guide](doc/Engines/timeseries-engine-professional-guide.md)
 - [ClickHouse Guide](doc/clickhouse-professional-guide.md)
 

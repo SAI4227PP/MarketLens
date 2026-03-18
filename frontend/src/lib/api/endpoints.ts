@@ -18,11 +18,11 @@ export const endpoints = {
   searchSymbols: (q: string, limit = 20) =>
     apiGet<SearchResponse>("/v1/search", { q, limit }),
   secCompanyProfile: (symbol: string) =>
-    apiGet<unknown>("/v1/sec/company-profile", { symbol }),
+    apiGet<unknown>("/v1/company-profile", { symbol }),
   secFinancials: (symbol: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/sec/financials-reported", { symbol, page, limit }),
+    apiGet<unknown>("/v1/financials-reported", { symbol, page, limit }),
   secRatios: (symbol: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/sec/ratios", { symbol, page, limit }),
+    apiGet<unknown>("/v1/ratios", { symbol, page, limit }),
   secEarnings: (symbol: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/sec/earnings", { symbol, page, limit })
+    apiGet<unknown>("/v1/earnings", { symbol, page, limit })
 };

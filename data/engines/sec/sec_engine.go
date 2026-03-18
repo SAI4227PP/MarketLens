@@ -639,116 +639,23 @@ FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase)
 }
 
 func (s *SECFinancialEngine) FetchStockMetric(ctx context.Context, symbol string) (map[string]any, error) {
-	return nil, errors.New("sec stock metric fetch is disabled; use /v1/sec/ratios")
+	return nil, errors.New("sec stock metric fetch is disabled; use /v1/ratios")
 }
 
 func (s *SECFinancialEngine) FetchStockMetricFromStore(ctx context.Context, symbol string) (map[string]any, error) {
-	return s.FetchStockMetricFromStorePaged(ctx, symbol, 1, 1)
+	return nil, errors.New("sec store metric read moved to company_fundamentals engine")
 }
 
 func (s *SECFinancialEngine) FetchStockMetricFromStorePaged(ctx context.Context, symbol string, page, limit int) (map[string]any, error) {
-	if s == nil {
-		return nil, errors.New("sec engine is not configured")
-	}
-	if s.pgStore == nil {
-		return nil, errors.New("postgres store is not configured")
-	}
-	symbol = normalizeSymbol(symbol)
-	page, limit, offset := sanitizePagination(page, limit, 100, 1000)
-	rows, ok, err := s.pgStore.FetchRatios(ctx, symbol, limit+1, offset)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, errors.New("metrics not found")
-	}
-	hasMore := len(rows) > limit
-	if hasMore {
-		rows = rows[:limit]
-	}
-
-	data := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		metric, _ := row["metrics"].(map[string]any)
-		if metric == nil {
-			metric = map[string]any{}
-		}
-		data = append(data, map[string]any{
-			"instrument_id": row["instrument_id"],
-			"date":          row["date"],
-			"metric":        metric,
-			"metrics":       metric,
-			"updated_at":    row["updated_at"],
-			"record":        row,
-		})
-	}
-
-	first := data[0]
-	payload := map[string]any{
-		"schema_version": 1,
-		"source":         "postgres",
-		"provider":       "marketlens",
-		"currency":       secCurrency,
-		"ingest_time":    first["updated_at"],
-		"symbol":         symbol,
-		"instrument_id":  first["instrument_id"],
-		"date":           first["date"],
-		"metric":         first["metric"],
-		"metrics":        first["metrics"],
-		"updated_at":     first["updated_at"],
-		"record":         first["record"],
-		"data":           data,
-		"count":          len(data),
-		"pagination": map[string]any{
-			"page":      page,
-			"limit":     limit,
-			"has_more":  hasMore,
-			"next_page": nextPageOrNil(page, hasMore),
-		},
-	}
-	return payload, nil
+	return nil, errors.New("sec store metric read moved to company_fundamentals engine")
 }
 
 func (s *SECFinancialEngine) FetchBasicFinancials(ctx context.Context, symbol string) (map[string]any, error) {
-	return nil, errors.New("sec basic financials fetch is disabled; use /v1/sec/ratios")
+	return nil, errors.New("sec basic financials fetch is disabled; use /v1/ratios")
 }
 
 func (s *SECFinancialEngine) FetchBasicFinancialsFromStore(ctx context.Context, symbol string) (map[string]any, error) {
-	rawMetric, err := s.FetchStockMetricFromStore(ctx, symbol)
-	if err != nil {
-		return nil, err
-	}
-	metric, _ := rawMetric["metrics"].(map[string]any)
-
-	revenue := toFloat(metric["revenueTTM"])
-	netIncome := toFloat(metric["netIncomeTTM"])
-	assets := toFloat(metric["totalAssets"])
-	liabilities := toFloat(metric["totalLiabilities"])
-	equity := toFloat(metric["totalEquity"])
-
-	netMargin := safeRatio(netIncome, revenue)
-	assetTurnover := safeRatio(revenue, assets)
-	equityMultiplier := safeRatio(assets, equity)
-
-	payload := map[string]any{
-		"schema_version": 1,
-		"source":         "store",
-		"provider":       "marketlens",
-		"currency":       "USD",
-		"ingest_time":    rawMetric["updated_at"],
-		"symbol":         normalizeSymbol(symbol),
-		"metric": map[string]any{
-			"netMargin":        netMargin,
-			"assetTurnover":    assetTurnover,
-			"equityMultiplier": equityMultiplier,
-			"debtToEquity":     safeRatio(liabilities, equity),
-			"roeTTM":           toFloat(metric["roeTTM"]),
-			"roeTTMPercent":    toFloat(metric["roeTTMPercent"]),
-			"revenueTTM":       revenue,
-			"netIncomeTTM":     netIncome,
-		},
-	}
-	return payload, nil
+	return nil, errors.New("sec store basic-financials read moved to company_fundamentals engine")
 }
 
 func (s *SECFinancialEngine) FetchEarningsFromStore(ctx context.Context, symbol string, limit int) ([]map[string]any, error) {
@@ -1183,78 +1090,6 @@ func (s *SECFinancialEngine) FetchInsiderSentiment(ctx context.Context, symbol, 
 	return payload, nil
 }
 
-type FundamentalSeriesPoint struct {
-	Date       string  `json:"date"`
-	Value      float64 `json:"value"`
-	FiscalYear int     `json:"fiscalYear,omitempty"`
-	FiscalPeriod string `json:"fiscalPeriod,omitempty"`
-	FiledDate  string  `json:"filedDate,omitempty"`
-	Unit       string  `json:"unit,omitempty"`
-}
-
-type FactorScreenFilter struct {
-	ROEGTE          *float64
-	DebtToEquityLTE *float64
-	PEGTE           *float64
-	PBLTE           *float64
-	ROAGTE          *float64
-	Limit           int
-}
-
-func (s *SECFinancialEngine) FetchFundamentalTimeseries(ctx context.Context, symbol, concept string, limit int) (map[string]any, error) {
-	symbol = normalizeSymbol(symbol)
-	concept = strings.TrimSpace(concept)
-	if symbol == "" {
-		return nil, errors.New("symbol is required")
-	}
-	if concept == "" {
-		return nil, errors.New("concept is required")
-	}
-	if limit <= 0 {
-		limit = 40
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-
-	query := fmt.Sprintf(
-		"SELECT end_date, value, fiscal_year, fiscal_period, filed_date, unit FROM %s.%s WHERE symbol = {symbol:String} AND concept = {concept:String} ORDER BY end_date ASC LIMIT %d FORMAT JSONEachRow",
-		s.cfg.ClickHouseDatabase,
-		s.cfg.TimeseriesTable,
-		limit,
-	)
-
-	rows, err := s.clickhouseQueryJSONEachRow(
-		ctx,
-		query,
-		map[string]string{
-			"symbol":  symbol,
-			"concept": concept,
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	series := make([]FundamentalSeriesPoint, 0, len(rows))
-	for _, row := range rows {
-		series = append(series, FundamentalSeriesPoint{
-			Date:         asString(row["end_date"]),
-			Value:        toFloat(row["value"]),
-			FiscalYear:   int(toFloat(row["fiscal_year"])),
-			FiscalPeriod: asString(row["fiscal_period"]),
-			FiledDate:    asString(row["filed_date"]),
-			Unit:         asString(row["unit"]),
-		})
-	}
-
-	return map[string]any{
-		"symbol":  symbol,
-		"concept": concept,
-		"series":  series,
-	}, nil
-}
-
 func (s *SECFinancialEngine) LoadUniverseFundamentals(ctx context.Context, symbols []string, workers int) (UniverseLoadSummary, error) {
 	unique := uniqueSymbols(symbols)
 	if len(unique) == 0 {
@@ -1382,107 +1217,6 @@ func (s *SECFinancialEngine) LoadUniverseFundamentals(ctx context.Context, symbo
 		return summary, factorTsErr
 	}
 	return summary, nil
-}
-
-func (s *SECFinancialEngine) ScreenFactors(ctx context.Context, filter FactorScreenFilter) (map[string]any, error) {
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-
-	conditions := []string{"1=1"}
-	params := map[string]string{}
-	if filter.ROEGTE != nil {
-		conditions = append(conditions, "roe >= {roe_gte:Float64}")
-		params["roe_gte"] = formatFloatParam(*filter.ROEGTE)
-	}
-	if filter.DebtToEquityLTE != nil {
-		conditions = append(conditions, "debt_to_equity <= {debt_to_equity_lte:Float64}")
-		params["debt_to_equity_lte"] = formatFloatParam(*filter.DebtToEquityLTE)
-	}
-	if filter.PEGTE != nil {
-		conditions = append(conditions, "pe >= {pe_gte:Float64}")
-		params["pe_gte"] = formatFloatParam(*filter.PEGTE)
-	}
-	if filter.PBLTE != nil {
-		conditions = append(conditions, "pb <= {pb_lte:Float64}")
-		params["pb_lte"] = formatFloatParam(*filter.PBLTE)
-	}
-	if filter.ROAGTE != nil {
-		conditions = append(conditions, "roa >= {roa_gte:Float64}")
-		params["roa_gte"] = formatFloatParam(*filter.ROAGTE)
-	}
-
-query := fmt.Sprintf(`SELECT
-symbol,
-as_of_date,
-shares_outstanding,
-revenue,
-net_income,
-assets,
-liabilities,
-equity,
-eps,
-book_value_per_share,
-price,
-market_cap,
-pe,
-pb,
-roe,
-roa,
-debt_to_equity,
-revenue_growth,
-eps_growth,
-profit_margin,
-asset_turnover
-FROM (
-    SELECT
-    symbol,
-    as_of_date,
-    shares_outstanding,
-    revenue,
-    net_income,
-    assets,
-    liabilities,
-    equity,
-    eps,
-    book_value_per_share,
-    price,
-    market_cap,
-    pe,
-    pb,
-    roe,
-    roa,
-    debt_to_equity,
-    revenue_growth,
-    eps_growth,
-    profit_margin,
-    asset_turnover
-    FROM %s.%s
-    ORDER BY as_of_date DESC, ingested_at DESC
-    LIMIT 1 BY symbol
-)
-WHERE %s
-ORDER BY roe DESC
-LIMIT %d
-FORMAT JSONEachRow`,
-		s.cfg.ClickHouseDatabase,
-		s.cfg.FactorsTable,
-		strings.Join(conditions, " AND "),
-		limit,
-	)
-
-	rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"count": rowsLen(rows),
-		"data":  rows,
-	}, nil
 }
 
 func (s *SECFinancialEngine) Close() error {
@@ -4070,14 +3804,6 @@ func asFloat(v any) (float64, bool) {
 	}
 }
 
-func formatFloatParam(v float64) string {
-	return strconv.FormatFloat(v, 'f', -1, 64)
-}
-
-func rowsLen(rows []map[string]any) int {
-	return len(rows)
-}
-
 func safeAt(values []string, idx int) string {
 	if idx < 0 || idx >= len(values) {
 		return ""
@@ -4365,6 +4091,9 @@ func gzipDecompressBytes(data []byte) ([]byte, error) {
 	defer zr.Close()
 	return io.ReadAll(zr)
 }
+
+
+
 
 
 

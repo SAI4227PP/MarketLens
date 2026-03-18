@@ -54,16 +54,19 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/coingecko/history", CoinGeckoHistoryHandler)
 	mux.HandleFunc("/v1/coingecko/status-updates", CoinGeckoStatusUpdatesHandler)
 
-	// SEC professional fundamentals engine endpoints.
-	mux.HandleFunc("/v1/sec/financials-reported", SECFinancialsReportedHandler)
-	mux.HandleFunc("/v1/sec/company-profile", SECCompanyProfileHandler)
-	mux.HandleFunc("/v1/sec/ratios", SECRatiosHandler)
-	mux.HandleFunc("/v1/sec/earnings", SECEarningsHandler)
-	mux.HandleFunc("/v1/sec/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
+	// SEC professional fundamentals engine endpoints. // done
+	mux.HandleFunc("/v1/financials-reported", CompanyFundamentalsFinancialsReportedHandler)
+	mux.HandleFunc("/v1/company-profile", CompanyFundamentalsCompanyProfileHandler)
+	mux.HandleFunc("/v1/metric", SECMetricHandler)
+	mux.HandleFunc("/v1/ratios", CompanyFundamentalsRatiosHandler)
+	mux.HandleFunc("/v1/earnings", CompanyFundamentalsEarningsHandler)
+	mux.HandleFunc("/v1/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
+	mux.HandleFunc("/v1/stocks/screener", SECFactorsScreenerHandler)
+
+	// Legacy SEC-prefixed aliases.
 	mux.HandleFunc("/v1/sec/insider-transactions", SECInsiderTransactionsHandler)
 	mux.HandleFunc("/v1/sec/insider-sentiment", SECInsiderSentimentHandler)
 	mux.HandleFunc("/v1/sec/filings", SECFilingsHandler)
-	mux.HandleFunc("/v1/sec/stocks/screener", SECFactorsScreenerHandler)
 	mux.HandleFunc("/v1/sec/universe/load/start", SECUniverseLoadStartHandler)
 	mux.HandleFunc("/v1/sec/universe/load/stop", SECUniverseLoadStopHandler)
 	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
