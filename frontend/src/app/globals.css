@@ -1405,3 +1405,109 @@ html[data-theme="dark"] .top-nav-icon-btn:hover {
     padding-bottom: 2px;
   }
 }
+
+.fund-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid #cfe0d8;
+  border-radius: 14px;
+  background: linear-gradient(120deg, #ffffff, #edf7f2 55%, #eef3fb);
+  box-shadow: 0 10px 24px rgba(20, 49, 41, 0.07);
+}
+
+.fund-hero-title {
+  font-family: "Space Grotesk", sans-serif;
+  font-size: 1.12rem;
+  font-weight: 700;
+  color: #143a32;
+}
+
+.fund-hero-subtitle {
+  margin-top: 2px;
+  font-size: 0.84rem;
+  color: #4e6962;
+}
+
+.fund-hero-pill {
+  border-radius: 999px;
+  border: 1px solid #b8d5c9;
+  background: #e9f6ef;
+  color: #1d6a56;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 6px 10px;
+  white-space: nowrap;
+}
+
+.fund-chart-wrap {
+  border: 1px solid #d8e7e1;
+  border-radius: 12px;
+  padding: 10px;
+  background: linear-gradient(180deg, #ffffff, #f8fcfa);
+}
+
+.fund-chart-grid {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 8px;
+}
+
+.fund-record-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.fund-record-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid #d6e5df;
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 10px;
+  color: #2f554c;
+}
+
+.fund-record-item strong {
+  font-family: "Space Grotesk", sans-serif;
+  font-size: 1.12rem;
+  color: #163d34;
+}
+
+@media (max-width: 1000px) {
+  .fund-hero {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .fund-chart-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Light mode final fix: keep Overview chart/list light while dark mode stays dark */
+html:not([data-theme]) .overview-pro .overview-panel.left .overview-mini-chart,
+html[data-theme="light"] .overview-pro .overview-panel.left .overview-mini-chart {
+  border-color: #c8d7d2;
+  background: linear-gradient(180deg, #ffffff 0%, #f2f7f5 100%);
+}
+
+html:not([data-theme]) .overview-pro .overview-panel.left .overview-chart-axis,
+html[data-theme="light"] .overview-pro .overview-panel.left .overview-chart-axis {
+  color: #7a93ab;
+}
+
+html:not([data-theme]) .overview-pro .overview-panel.left .overview-quote-row.active,
+html[data-theme="light"] .overview-pro .overview-panel.left .overview-quote-row.active {
+  background: linear-gradient(90deg, #e7efec 0%, #dce6e2 100%);
+}
+
+html:not([data-theme]) .overview-pro .overview-panel.right,
+html[data-theme="light"] .overview-pro .overview-panel.right {
+  background: #ffffff;
+  border-color: #d9e5df;
+}

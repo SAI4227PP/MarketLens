@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Topbar } from "@/components/layout/Topbar";
 import { Panel } from "@/components/ui/Panel";
 import { JsonPreview } from "@/components/ui/JsonPreview";
@@ -30,6 +32,15 @@ function formatMetric(value: unknown): string {
   }
   if (typeof value === "string" && value.trim()) return value;
   return "-";
+}
+
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 function readNextPage(payload: unknown): number | null {
@@ -267,8 +278,62 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
     nameTag.includes("ETF") ||
     instrumentTag.includes("ETF")
   );
+  const assetClassLabel = isIndexInstrument ? "Index" : isEtfInstrument ? "ETF" : isBondInstrument ? "Bond" : "Equity";
   const latestRatioRow = ratios.length > 0 ? ratios[0] : {};
   const latestRatioMetric = asRecord(latestRatioRow.metric ?? latestRatioRow.metrics) ?? {};
+
+  const chartTitle = isIndexInstrument ? "Index Session + Breadth" : isEtfInstrument ? "ETF Price Ladder" : isBondInstrument ? "Bond Snapshot" : "Ratio Trend";
+  const indexSessionData = useMemo(() => {
+    if (!isIndexInstrument) return [] as { label: string; value: number }[];
+    return [
+      { label: "Prev", value: toFiniteNumber(indexMarket.previous_close) },
+      { label: "Open", value: toFiniteNumber(indexMarket.open) },
+      { label: "Low", value: toFiniteNumber(indexMarket.day_low) },
+      { label: "High", value: toFiniteNumber(indexMarket.day_high) },
+      { label: "Last", value: toFiniteNumber(indexMarket.last_value) }
+    ].filter((p): p is { label: string; value: number } => p.value !== null);
+  }, [isIndexInstrument, indexMarket]);
+  const indexBreadthData = useMemo(() => {
+    if (!isIndexInstrument) return [] as { label: string; value: number }[];
+    return [
+      { label: "Adv", value: toFiniteNumber(indexAdvanceDecline.advances) },
+      { label: "Dec", value: toFiniteNumber(indexAdvanceDecline.declines) },
+      { label: "Unch", value: toFiniteNumber(indexAdvanceDecline.unchanged) }
+    ].filter((p): p is { label: string; value: number } => p.value !== null);
+  }, [isIndexInstrument, indexAdvanceDecline]);
+  const etfPriceData = useMemo(() => {
+    if (!isEtfInstrument) return [] as { label: string; value: number }[];
+    return [
+      { label: "Prev", value: toFiniteNumber(etfMarket.previous_close) },
+      { label: "Open", value: toFiniteNumber(etfMarket.open) },
+      { label: "Low", value: toFiniteNumber(etfRange.day_low) },
+      { label: "High", value: toFiniteNumber(etfRange.day_high) },
+      { label: "Last", value: toFiniteNumber(etfMarket.last_price) },
+      { label: "NAV", value: toFiniteNumber(etfMarket.nav ?? etfTracking.nav) }
+    ].filter((p): p is { label: string; value: number } => p.value !== null);
+  }, [isEtfInstrument, etfMarket, etfRange, etfTracking]);
+  const bondSnapshotData = useMemo(() => {
+    if (!isBondInstrument) return [] as { label: string; value: number }[];
+    return [
+      { label: "Face", value: toFiniteNumber(bondSpec.face_value) },
+      { label: "Coupon", value: toFiniteNumber(bondSpec.coupon_rate) },
+      { label: "YTM", value: toFiniteNumber(bondMarket.yield_to_maturity) },
+      { label: "Clean", value: toFiniteNumber(bondMarket.clean_price) },
+      { label: "Dirty", value: toFiniteNumber(bondMarket.dirty_price) }
+    ].filter((p): p is { label: string; value: number } => p.value !== null);
+  }, [isBondInstrument, bondSpec, bondMarket]);
+  const equityRatioTrendData = useMemo(() => {
+    if (isBondInstrument || isEtfInstrument || isIndexInstrument) return [] as { label: string; eps: number; de: number }[];
+    return ratios.slice(0, 8).map((row, idx) => {
+      const metric = asRecord(row.metric ?? row.metrics) ?? {};
+      return {
+        label: asString(row.date) || `T${idx + 1}`,
+        eps: toFiniteNumber(metric.epsTTM) ?? 0,
+        de: toFiniteNumber(metric.debtToEquity) ?? 0
+      };
+    }).reverse();
+  }, [ratios, isBondInstrument, isEtfInstrument, isIndexInstrument]);
+
 
   return (
     <div className="page-stack">
@@ -282,6 +347,43 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
           </>
         }
       />
+
+      <motion.section className="fund-hero" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3 }}>
+        <div>
+          <div className="fund-hero-title">{formatMetric(profileRec.name ?? profileInfo.name)}</div>
+          <div className="fund-hero-subtitle">{formatMetric(profileRec.exchange ?? profileInfo.exchange)} | {formatMetric(profileRec.ticker ?? profileInfo.ticker)} | {assetClassLabel}</div>
+          <div className="fund-hero-subtitle">Instrument: {formatMetric(resolvedInstrumentId)}</div>
+        </div>
+        <div className="fund-hero-pill">{loading ? "Refreshing..." : "Live Data"}</div>
+      </motion.section>
+
+      <div className="grid">
+        <Panel title={chartTitle} className="col-8">
+          <div className="fund-chart-wrap">
+            {isIndexInstrument ? (
+              <div className="fund-chart-grid">
+                <ResponsiveContainer width="100%" height={220}><AreaChart data={indexSessionData}><defs><linearGradient id="idxArea" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#1f8a70" stopOpacity={0.35} /><stop offset="95%" stopColor="#1f8a70" stopOpacity={0.02} /></linearGradient></defs><CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" /><XAxis dataKey="label" /><YAxis width={64} /><Tooltip /><Area type="monotone" dataKey="value" stroke="#1f8a70" fill="url(#idxArea)" /></AreaChart></ResponsiveContainer>
+                <ResponsiveContainer width="100%" height={220}><BarChart data={indexBreadthData}><CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" /><XAxis dataKey="label" /><YAxis width={44} /><Tooltip /><Bar dataKey="value" fill="#f39c12" radius={[6,6,0,0]} /></BarChart></ResponsiveContainer>
+              </div>
+            ) : isEtfInstrument ? (
+              <ResponsiveContainer width="100%" height={250}><AreaChart data={etfPriceData}><defs><linearGradient id="etfArea" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#1f8a70" stopOpacity={0.35} /><stop offset="95%" stopColor="#1f8a70" stopOpacity={0.02} /></linearGradient></defs><CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" /><XAxis dataKey="label" /><YAxis width={64} /><Tooltip /><Area type="monotone" dataKey="value" stroke="#1f8a70" fill="url(#etfArea)" /></AreaChart></ResponsiveContainer>
+            ) : isBondInstrument ? (
+              <ResponsiveContainer width="100%" height={250}><BarChart data={bondSnapshotData}><CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" /><XAxis dataKey="label" /><YAxis width={44} /><Tooltip /><Bar dataKey="value" fill="#1f8a70" radius={[6,6,0,0]} /></BarChart></ResponsiveContainer>
+            ) : (
+              <ResponsiveContainer width="100%" height={250}><LineChart data={equityRatioTrendData}><CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" /><XAxis dataKey="label" /><YAxis width={44} /><Tooltip /><Line type="monotone" dataKey="eps" stroke="#1f8a70" strokeWidth={2.5} dot={false} /><Line type="monotone" dataKey="de" stroke="#f39c12" strokeWidth={2.2} dot={false} /></LineChart></ResponsiveContainer>
+            )}
+          </div>
+        </Panel>
+        <Panel title="Loaded Records" className="col-4">
+          <div className="fund-record-stack">
+            <div className="fund-record-item"><span>Financial Statements</span><strong>{financials.length}</strong></div>
+            <div className="fund-record-item"><span>Ratios</span><strong>{ratios.length}</strong></div>
+            <div className="fund-record-item"><span>Earnings</span><strong>{earnings.length}</strong></div>
+          </div>
+          {loading ? <div className="section-muted">Loading all pages...</div> : null}
+          {error ? <div className="badge">{error}</div> : null}
+        </Panel>
+      </div>
 
       <section className="market-brief">
         <div className="market-brief-item">
@@ -300,19 +402,7 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
           <div className="market-brief-label">Total Records</div>
           <div className="market-brief-value">{financials.length + ratios.length + earnings.length}</div>
         </div>
-      </section>
-
-      <Panel title="Loaded Records">
-        <div className="grid">
-          <div className="col-4"><strong>Financial Statements</strong><div>{financials.length}</div></div>
-          <div className="col-4"><strong>Ratios</strong><div>{ratios.length}</div></div>
-          <div className="col-4"><strong>Earnings</strong><div>{earnings.length}</div></div>
-        </div>
-        {loading ? <div className="section-muted">Loading all pages...</div> : null}
-        {error ? <div className="badge">{error}</div> : null}
-      </Panel>
-
-      <Panel title="Company Profile">
+      </section>      <Panel title="Company Profile">
         <div className="grid">
           <div className="col-3"><strong>Name</strong><div>{formatMetric(profileRec.name ?? profileInfo.name)}</div></div>
           <div className="col-3"><strong>Ticker</strong><div>{formatMetric(profileRec.ticker ?? profileInfo.ticker)}</div></div>
@@ -473,5 +563,12 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
     </div>
   );
 }
+
+
+
+
+
+
+
 
 
