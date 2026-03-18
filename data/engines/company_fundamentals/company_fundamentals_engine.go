@@ -17,19 +17,15 @@ import (
 const defaultCurrency = "USD"
 
 type EngineConfig struct {
-	BaseURL             string
-	UserAgent           string
-	RedisAddr           string
-	RedisTTL            time.Duration
-	PostgresDSN         string
-	ClickHouseEndpoint  string
-	ClickHouseDatabase  string
-	ClickHouseRestTable string
-	TimeseriesTable     string
-	FactorsTable        string
-	RequestTimeout      time.Duration
+	PostgresDSN        string
+	RedisAddr          string
+	RedisTTL           time.Duration
+	ClickHouseEndpoint string
+	ClickHouseDatabase string
+	TimeseriesTable    string
+	FactorsTable       string
+	RequestTimeout     time.Duration
 }
-
 type Engine struct {
 	cfg      EngineConfig
 	pgStore  *storage.PostgresRecordStore
@@ -663,3 +659,6 @@ func isETFFundamentalsRow(row map[string]any) bool {
 	}
 	return false
 }
+
+
+

@@ -49,11 +49,11 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// SEC professional fundamentals engine endpoints. // done
 	mux.HandleFunc("/v1/financials-reported", CompanyFundamentalsFinancialsReportedHandler)
 	mux.HandleFunc("/v1/company-profile", CompanyFundamentalsCompanyProfileHandler)
-	mux.HandleFunc("/v1/metric", SECMetricHandler)
+	mux.HandleFunc("/v1/metric", CompanyFundamentalsMetricHandler)
 	mux.HandleFunc("/v1/ratios", CompanyFundamentalsRatiosHandler)
 	mux.HandleFunc("/v1/earnings", CompanyFundamentalsEarningsHandler)
-	mux.HandleFunc("/v1/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
-	mux.HandleFunc("/v1/stocks/screener", SECFactorsScreenerHandler)
+	mux.HandleFunc("/v1/fundamentals/timeseries", CompanyFundamentalsTimeseriesHandler)
+	mux.HandleFunc("/v1/stocks/screener", CompanyFundamentalsScreenerHandler)
 
 	// Legacy SEC-prefixed aliases.
 	mux.HandleFunc("/v1/sec/insider-transactions", SECInsiderTransactionsHandler)
@@ -79,12 +79,15 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Quant screener endpoints.  // done
 	mux.HandleFunc("/v1/screener", ScreenerHandler)
 	mux.HandleFunc("/v1/screener/cross-asset", CrossAssetScreenerHandler)
+
 	// Alpha signal generation endpoint.
 	mux.HandleFunc("/v1/alpha/signals", AlphaSignalsHandler)
+
 	// Factor library endpoints.
 	mux.HandleFunc("/v1/factors/definitions", FactorDefinitionsHandler)
 	mux.HandleFunc("/v1/factors/compute", FactorComputeHandler)
 	mux.HandleFunc("/v1/factors/compute-all", FactorComputeAllHandler)
+	
 	// Feature store endpoints.
 	mux.HandleFunc("/v1/features", FeatureStoreHandler)
 	mux.HandleFunc("/v1/features/compute-all", FeatureComputeAllHandler)
@@ -128,3 +131,4 @@ func HealthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }
+
