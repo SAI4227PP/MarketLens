@@ -4,6 +4,7 @@
 - `GET /v1/factors/definitions`
 - `POST /v1/factors/definitions`
 - `POST /v1/factors/compute`
+- `POST /v1/factors/compute-all`
 
 ## Purpose
 Define and compute custom factors by configuration instead of writing new pipelines.
@@ -38,6 +39,7 @@ Content-Type: application/json
 
 Notes:
 - `factor_name`: lowercase snake_case
+- `factor_name` is treated as unique (upsert semantics: replace existing definition for same name)
 - `frequency`: currently `daily`
 - `source_table`: currently `factor_snapshot`
 - `neutralize`: `none` or `sector`
@@ -46,6 +48,11 @@ Notes:
 ## Compute API
 ```http
 POST /v1/factors/compute?factor_name=quality_score&from_date=2025-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
+```
+
+Batch compute all enabled factors:
+```http
+POST /v1/factors/compute-all?from_date=2025-01-01&to_date=2026-03-09&exchange=NASDAQ&currency=USD
 ```
 
 Compute behavior:
@@ -59,3 +66,4 @@ Compute behavior:
 - `factor_library_values`
 
 These tables are created by ClickHouse `Setup()`.
+- Reads use deduplicated `factor_definitions` rows (`FINAL`) so accidental duplicate versions are not returned.

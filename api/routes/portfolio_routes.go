@@ -21,7 +21,7 @@ func getPortfolioEngine() (*portfolioengine.PortfolioEngine, error) {
 	portfolioEngineOnce.Do(func() {
 		cfg := portfolioengine.PortfolioEngineConfig{
 			ClickHouseEndpoint: envOrDefault("PORTFOLIO_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("PORTFOLIO_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("PORTFOLIO_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("PORTFOLIO_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -58,14 +58,21 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		symbols = strings.TrimSpace(r.URL.Query().Get("strategy_ids"))
+	}
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	useAlpha := strings.EqualFold(source, "alpha")
+	useFeature := strings.EqualFold(source, "feature")
+	useStrategy := strings.EqualFold(source, "strategy")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
 	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
 	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	alphaN := intQueryOrDefault(r, "alpha_n", 20)
-	if !useAlpha && symbols == "" {
+	featureN := intQueryOrDefault(r, "feature_n", alphaN)
+	if !useAlpha && !useFeature && !useStrategy && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
@@ -124,7 +131,14 @@ func PortfolioOptimizeHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			symbols = resolved
 		}
-		return e.Optimize(ctx, symbols, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight, transactionCostLambda, prevWeights)
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		return e.Optimize(ctx, symbols, source, period, riskFreeRate, frontierPoints, shrinkageAlpha, maxWeight, transactionCostLambda, prevWeights)
 	})
 }
 
@@ -133,14 +147,21 @@ func PortfolioBacktestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		symbols = strings.TrimSpace(r.URL.Query().Get("strategy_ids"))
+	}
 	source := strings.TrimSpace(r.URL.Query().Get("source"))
 	useAlpha := strings.EqualFold(source, "alpha")
+	useFeature := strings.EqualFold(source, "feature")
+	useStrategy := strings.EqualFold(source, "strategy")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
 	strategy := strings.TrimSpace(r.URL.Query().Get("strategy"))
 	horizon := strings.TrimSpace(r.URL.Query().Get("horizon"))
 	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
 	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
 	alphaN := intQueryOrDefault(r, "alpha_n", 20)
-	if !useAlpha && symbols == "" {
+	featureN := intQueryOrDefault(r, "feature_n", alphaN)
+	if !useAlpha && !useFeature && !useStrategy && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
@@ -175,6 +196,13 @@ func PortfolioBacktestHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			symbols = resolved
 		}
-		return e.Backtest(ctx, symbols, weights, period, rebalance, initialCapital, riskFreeRate)
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		return e.Backtest(ctx, symbols, source, weights, period, rebalance, initialCapital, riskFreeRate)
 	})
 }

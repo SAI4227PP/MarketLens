@@ -21,7 +21,7 @@ func getRiskEngine() (*riskengine.RiskEngine, error) {
 	riskEngineOnce.Do(func() {
 		cfg := riskengine.RiskEngineConfig{
 			ClickHouseEndpoint: envOrDefault("RISK_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("RISK_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
+			ClickHouseDatabase: envOrDefault("RISK_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			RequestTimeout:     durationSecondsEnvOrDefault("RISK_TIMEOUT_SECONDS", 20),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
@@ -59,6 +59,16 @@ func PortfolioRiskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
 	if symbols == "" {
+		symbols = strings.TrimSpace(r.URL.Query().Get("strategy_ids"))
+	}
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	useFeature := strings.EqualFold(source, "feature")
+	useStrategy := strings.EqualFold(source, "strategy")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
+	featureN := intQueryOrDefault(r, "feature_n", 20)
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
+	if !useFeature && !useStrategy && symbols == "" {
 		writeError(w, http.StatusBadRequest, "symbols is required")
 		return
 	}
@@ -75,9 +85,55 @@ func PortfolioRiskHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		confidence = parsed
 	}
+	limits := riskengine.RiskLimits{
+		MaxVaR:            floatQueryOrDefault(r, "max_var", 0),
+		MaxDrawdown:       floatQueryOrDefault(r, "max_drawdown", 0),
+		MaxBeta:           floatQueryOrDefault(r, "max_beta", 0),
+		MaxSectorExposure: floatQueryOrDefault(r, "max_sector_exposure", 0),
+		MaxPositionSize:   floatQueryOrDefault(r, "max_position_size", 0),
+	}
 
 	withRiskEngine(w, r, func(ctx context.Context, e *riskengine.RiskEngine) (any, error) {
-		return e.Risk(ctx, symbols, weights, benchmark, period, confidence)
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		return e.RiskWithLimits(ctx, symbols, source, weights, benchmark, period, confidence, limits)
 	})
 }
 
+func PortfolioRiskGraphHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	symbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if symbols == "" {
+		symbols = strings.TrimSpace(r.URL.Query().Get("strategy_ids"))
+	}
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	useFeature := strings.EqualFold(source, "feature")
+	featureName := strings.TrimSpace(r.URL.Query().Get("feature_name"))
+	featureN := intQueryOrDefault(r, "feature_n", 20)
+	exchange := strings.TrimSpace(r.URL.Query().Get("exchange"))
+	currency := strings.TrimSpace(r.URL.Query().Get("currency"))
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	minAbsCorr := floatQueryOrDefault(r, "min_abs_corr", 0.5)
+	maxEdges := intQueryOrDefault(r, "max_edges", 1500)
+	if !useFeature && symbols == "" {
+		writeError(w, http.StatusBadRequest, "symbols is required")
+		return
+	}
+	withRiskEngine(w, r, func(ctx context.Context, e *riskengine.RiskEngine) (any, error) {
+		if useFeature && symbols == "" {
+			resolved, err := e.ResolveSymbolsFromFeature(ctx, featureName, exchange, currency, featureN)
+			if err != nil {
+				return nil, err
+			}
+			symbols = resolved
+		}
+		return e.RiskGraph(ctx, symbols, source, period, minAbsCorr, maxEdges)
+	})
+}

@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -184,38 +186,353 @@ WHERE market_data.payload_hash IS DISTINCT FROM EXCLUDED.payload_hash;
 	return err
 }
 
-func normalizeRecordDimensions(record MarketDataRecord) (string, string, string) {
-	rawSymbol := strings.TrimSpace(record.Symbol)
-	exchange := ""
-	symbol := strings.ToUpper(rawSymbol)
-	if idx := strings.Index(rawSymbol, ":"); idx > 0 && idx < len(rawSymbol)-1 {
-		exchange = strings.ToUpper(strings.TrimSpace(rawSymbol[:idx]))
-		symbol = strings.ToUpper(strings.TrimSpace(rawSymbol[idx+1:]))
+func (p *PostgresRecordStore) FetchFundamentalsProfile(ctx context.Context, symbol string) (map[string]any, bool, error) {
+	if p == nil || p.pool == nil {
+		return nil, false, errors.New("postgres store is not configured")
 	}
-	currency := ""
-	if len(record.Payload) > 0 {
-		var payload map[string]any
-		if err := json.Unmarshal(record.Payload, &payload); err == nil {
-			if exchange == "" {
-				if v, ok := payload["exchange"].(string); ok {
-					exchange = strings.ToUpper(strings.TrimSpace(v))
-				}
-			}
-			if v, ok := payload["currency"].(string); ok {
-				currency = strings.ToUpper(strings.TrimSpace(v))
-			}
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+
+	const query = `
+SELECT
+    instrument_id,
+    COALESCE(name, '') AS name,
+    COALESCE(ticker, '') AS ticker,
+    COALESCE(country, '') AS country,
+    COALESCE(currency, '') AS currency,
+    COALESCE(exchange, '') AS exchange,
+    COALESCE(sector, '') AS sector,
+    ipo_date,
+    COALESCE(logo, '') AS logo,
+    COALESCE(phone, '') AS phone,
+    COALESCE(website, '') AS website,
+    COALESCE(shares_outstanding, 0) AS shares_outstanding,
+    COALESCE(market_cap, 0) AS market_cap,
+    profile,
+    updated_at
+FROM fundamentals
+WHERE upper(ticker) = upper($1)
+   OR upper(instrument_id) = upper($1)
+   OR upper(split_part(instrument_id, ':', 2)) = upper($1)
+ORDER BY updated_at DESC
+LIMIT 1;
+`
+	var (
+		instrumentID     string
+		name             string
+		ticker           string
+		country          string
+		currency         string
+		exchange         string
+		sector           string
+		ipoDate          *time.Time
+		logo             string
+		phone            string
+		website          string
+		sharesOutstanding float64
+		marketCap        float64
+		profileRaw       []byte
+		updatedAt        time.Time
+	)
+	err := p.pool.QueryRow(ctx, query, symbol).Scan(
+		&instrumentID,
+		&name,
+		&ticker,
+		&country,
+		&currency,
+		&exchange,
+		&sector,
+		&ipoDate,
+		&logo,
+		&phone,
+		&website,
+		&sharesOutstanding,
+		&marketCap,
+		&profileRaw,
+		&updatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, nil
 		}
+		return nil, false, err
 	}
-	if exchange == "" {
-		exchange = defaultExchangeFromSource(record.Provider)
+	profile := map[string]any{}
+	if len(profileRaw) > 0 {
+		_ = json.Unmarshal(profileRaw, &profile)
 	}
-	if currency == "" {
-		currency = defaultCurrencyFromExchange(exchange)
+
+	var ipoDateStr any = nil
+	if ipoDate != nil {
+		ipoDateStr = ipoDate.Format("2006-01-02")
 	}
-	if currency == "" {
-		currency = defaultCurrencyFromSource(record.Provider)
+
+	out := map[string]any{
+		"instrument_id":      instrumentID,
+		"name":               name,
+		"ticker":             ticker,
+		"country":            country,
+		"currency":           currency,
+		"exchange":           exchange,
+		"sector":             sector,
+		"ipo_date":           ipoDateStr,
+		"logo":               logo,
+		"phone":              phone,
+		"website":            website,
+		"shares_outstanding": sharesOutstanding,
+		"market_cap":         marketCap,
+		"profile":            profile,
+		"updated_at":         updatedAt.UTC().Format(time.RFC3339Nano),
 	}
-	return exchange, currency, symbol
+	return out, true, nil
+}
+
+func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symbol, from, to string, limit int) ([]map[string]any, bool, error) {
+	if p == nil || p.pool == nil {
+		return nil, false, errors.New("postgres store is not configured")
+	}
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var (
+		params []any
+		conds  []string
+	)
+	params = append(params, symbol)
+	conds = append(conds, "(upper(instrument_id) = upper($1) OR upper(split_part(instrument_id, ':', 2)) = upper($1))")
+	if strings.TrimSpace(from) != "" {
+		fromDate, err := time.Parse("2006-01-02", strings.TrimSpace(from))
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid from date")
+		}
+		params = append(params, fromDate)
+		conds = append(conds, fmt.Sprintf("report_date >= $%d", len(params)))
+	}
+	if strings.TrimSpace(to) != "" {
+		toDate, err := time.Parse("2006-01-02", strings.TrimSpace(to))
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid to date")
+		}
+		params = append(params, toDate)
+		conds = append(conds, fmt.Sprintf("report_date <= $%d", len(params)))
+	}
+	params = append(params, limit)
+
+	query := fmt.Sprintf(`
+SELECT
+    instrument_id,
+    report_date,
+    period,
+    year,
+    quarter,
+    income_statement,
+    balance_sheet,
+    cash_flow,
+    updated_at
+FROM financial_statements
+WHERE %s
+ORDER BY report_date DESC NULLS LAST, updated_at DESC
+LIMIT $%d`, strings.Join(conds, " AND "), len(params))
+
+	rows, err := p.pool.Query(ctx, query, params...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			instrumentID string
+			reportDate   *time.Time
+			period       string
+			year         *int32
+			quarter      *int16
+			icRaw        []byte
+			bsRaw        []byte
+			cfRaw        []byte
+			updatedAt    time.Time
+		)
+		if err := rows.Scan(&instrumentID, &reportDate, &period, &year, &quarter, &icRaw, &bsRaw, &cfRaw, &updatedAt); err != nil {
+			return nil, false, err
+		}
+		ic := make([]map[string]any, 0)
+		bs := make([]map[string]any, 0)
+		cf := make([]map[string]any, 0)
+		if len(icRaw) > 0 {
+			_ = json.Unmarshal(icRaw, &ic)
+		}
+		if len(bsRaw) > 0 {
+			_ = json.Unmarshal(bsRaw, &bs)
+		}
+		if len(cfRaw) > 0 {
+			_ = json.Unmarshal(cfRaw, &cf)
+		}
+		row := map[string]any{
+			"instrument_id": instrumentID,
+			"period":        period,
+			"updated_at":    updatedAt.UTC().Format(time.RFC3339Nano),
+		}
+		if reportDate != nil {
+			row["report_date"] = reportDate.Format("2006-01-02")
+		} else {
+			row["report_date"] = ""
+		}
+		if year != nil {
+			row["year"] = int(*year)
+		}
+		if quarter != nil {
+			row["quarter"] = int(*quarter)
+		}
+		row["income_statement"] = ic
+		row["balance_sheet"] = bs
+		row["cash_flow"] = cf
+		out = append(out, row)
+	}
+	if rows.Err() != nil {
+		return nil, false, rows.Err()
+	}
+	if len(out) == 0 {
+		return nil, false, nil
+	}
+	return out, true, nil
+}
+
+func (p *PostgresRecordStore) FetchEarnings(ctx context.Context, symbol string, limit int) ([]map[string]any, bool, error) {
+	if p == nil || p.pool == nil {
+		return nil, false, errors.New("postgres store is not configured")
+	}
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	const query = `
+SELECT instrument_id, period, actual_eps, estimate_eps, surprise, surprise_percent, updated_at
+FROM earnings
+WHERE upper(instrument_id) = upper($1)
+   OR upper(split_part(instrument_id, ':', 2)) = upper($1)
+ORDER BY updated_at DESC, period DESC
+LIMIT $2;
+`
+	rows, err := p.pool.Query(ctx, query, symbol, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			instrumentID    string
+			period          string
+			actualEPS       *float64
+			estimateEPS     *float64
+			surprise        *float64
+			surprisePercent *float64
+			updatedAt       time.Time
+		)
+		if err := rows.Scan(&instrumentID, &period, &actualEPS, &estimateEPS, &surprise, &surprisePercent, &updatedAt); err != nil {
+			return nil, false, err
+		}
+		if actualEPS == nil {
+			// Schema requires actual_eps; skip incomplete rows.
+			continue
+		}
+		row := map[string]any{
+			"instrument_id":    instrumentID,
+			"period":           period,
+			"actual_eps":       valueOrNil(actualEPS),
+			"estimate_eps":     valueOrNil(estimateEPS),
+			"surprise":         valueOrNil(surprise),
+			"surprise_percent": valueOrNil(surprisePercent),
+			"updated_at":       updatedAt.UTC().Format(time.RFC3339Nano),
+		}
+		out = append(out, row)
+	}
+	if rows.Err() != nil {
+		return nil, false, rows.Err()
+	}
+	if len(out) == 0 {
+		return nil, false, nil
+	}
+	return out, true, nil
+}
+
+func (p *PostgresRecordStore) FetchRatiosLatest(ctx context.Context, symbol string) (map[string]any, bool, error) {
+	if p == nil || p.pool == nil {
+		return nil, false, errors.New("postgres store is not configured")
+	}
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" {
+		return nil, false, errors.New("symbol is required")
+	}
+	const query = `
+SELECT instrument_id, date, metrics, updated_at
+FROM ratios
+WHERE upper(instrument_id) = upper($1)
+   OR upper(split_part(instrument_id, ':', 2)) = upper($1)
+ORDER BY date DESC NULLS LAST, updated_at DESC
+LIMIT 1;
+`
+	var (
+		instrumentID string
+		date         *time.Time
+		metricsRaw   []byte
+		updatedAt    time.Time
+	)
+	err := p.pool.QueryRow(ctx, query, symbol).Scan(&instrumentID, &date, &metricsRaw, &updatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	metrics := map[string]any{}
+	if len(metricsRaw) > 0 {
+		_ = json.Unmarshal(metricsRaw, &metrics)
+	}
+	var dateStr any = nil
+	if date != nil {
+		dateStr = date.Format(time.RFC3339Nano)
+	}
+	out := map[string]any{
+		"instrument_id": instrumentID,
+		"date":          dateStr,
+		"metrics":       metrics,
+		"updated_at":    updatedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if date != nil {
+		out["date"] = date.Format(time.RFC3339Nano)
+	}
+	return out, true, nil
+}
+
+func valueOrZero(v *float64) float64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func valueOrNil(v *float64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
 }
 
 func (p *PostgresRecordStore) Exec(ctx context.Context, query string, args ...any) error {

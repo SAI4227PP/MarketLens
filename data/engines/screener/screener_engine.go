@@ -19,6 +19,8 @@ type ScreenerEngineConfig struct {
 }
 
 type ScreenerFilter struct {
+	Source      string
+	FeatureName string
 	PELT        *float64
 	ROEGT       *float64
 	PBLT        *float64
@@ -56,7 +58,7 @@ func NewScreenerEngineWithConfig(cfg ScreenerEngineConfig) *ScreenerEngine {
 		cfg.ClickHouseEndpoint = "http://localhost:8123"
 	}
 	if strings.TrimSpace(cfg.ClickHouseDatabase) == "" {
-		cfg.ClickHouseDatabase = "finnhub_market"
+		cfg.ClickHouseDatabase = "market_data"
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second
@@ -79,8 +81,10 @@ func (s *ScreenerEngine) ScreenFundamentals(ctx context.Context, f ScreenerFilte
 	}
 	conditions := make([]string, 0, 15)
 	params := map[string]string{
-		"limit":  strconv.Itoa(f.Limit),
-		"offset": strconv.Itoa(f.Offset),
+		"limit":    strconv.Itoa(f.Limit),
+		"offset":   strconv.Itoa(f.Offset),
+		"exchange": strings.TrimSpace(f.Exchange),
+		"currency": strings.TrimSpace(f.Currency),
 	}
 	if f.PELT != nil {
 		conditions = append(conditions, "fs.pe < {pe_lt:Float64}")
@@ -138,10 +142,70 @@ func (s *ScreenerEngine) ScreenFundamentals(ctx context.Context, f ScreenerFilte
 	if len(conditions) > 0 {
 		whereClause += " AND " + strings.Join(conditions, " AND ")
 	}
+	if strings.EqualFold(strings.TrimSpace(f.Source), "feature") {
+		featureName := strings.ToLower(strings.TrimSpace(f.FeatureName))
+		if !isSafeFeatureName(featureName) {
+			return nil, errors.New("feature_name is required and must be lowercase snake_case when source=feature")
+		}
+		params["feature_name"] = featureName
+		sortExpr := resolveSortExpr(f.SortBy, f.SortOrder, false)
+		if strings.EqualFold(strings.TrimSpace(f.SortBy), "score") || strings.EqualFold(strings.TrimSpace(f.SortBy), "feature") || strings.TrimSpace(f.SortBy) == "" {
+			sortExpr = "f.feature_value DESC, fs.roe DESC, fs.pe ASC, fs.market_cap DESC"
+		}
+		query := fmt.Sprintf(`WITH (SELECT max(date) FROM %s.feature_store
+WHERE feature_name = {feature_name:String}
+AND ({exchange:String} = '' OR upper(exchange) = upper({exchange:String}))
+AND ({currency:String} = '' OR upper(currency) = upper({currency:String}))
+) AS latest_date
+SELECT
+f.symbol AS symbol,
+f.exchange AS exchange,
+f.currency AS currency,
+toString(f.date) AS date,
+fs.pe AS pe,
+fs.pb AS pb,
+fs.roe AS roe,
+fs.price AS price,
+fs.market_cap AS market_cap,
+fs.sector AS sector,
+fs.industry AS industry,
+fs.country AS country,
+fs.debt_to_equity AS debt_to_equity,
+fs.profit_margin AS profit_margin,
+fs.revenue_growth AS revenue_growth,
+fs.earnings_momentum AS earnings_momentum,
+f.feature_value AS score
+FROM %s.feature_store AS f
+ANY LEFT JOIN %s.factor_snapshot AS fs
+ON fs.exchange = f.exchange AND fs.currency = f.currency AND fs.symbol = f.symbol AND fs.date = f.date
+WHERE f.feature_name = {feature_name:String}
+AND f.date = latest_date
+AND %s
+ORDER BY %s
+LIMIT {limit:UInt32}
+OFFSET {offset:UInt32}
+FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, whereClause, sortExpr)
+		rows, err := s.clickhouseQueryJSONEachRow(ctx, query, params, f.Limit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"source":     "clickhouse",
+			"sourceMode": "feature_store",
+			"feature":    featureName,
+			"count":      len(rows),
+			"strategy":   f.Strategy,
+			"sortBy":     f.SortBy,
+			"sortOrder":  f.SortOrder,
+			"limit":      f.Limit,
+			"offset":     f.Offset,
+			"rows":       rows,
+		}, nil
+	}
 	sortExpr := resolveSortExpr(f.SortBy, f.SortOrder, false)
 	selectScore := ""
-	scoreOrder := ""
 	scoreMode := strings.EqualFold(strings.TrimSpace(f.SortBy), "score")
+	scoreOrder := ""
 	sectorStrategy := strings.EqualFold(strings.TrimSpace(f.Strategy), "sector")
 	if scoreMode {
 		selectScore = `,
@@ -475,6 +539,19 @@ func isValidMacroRegime(v string) bool {
 	default:
 		return false
 	}
+}
+
+func isSafeFeatureName(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func resolveFundamentalRankTable(strategy string) (string, string) {

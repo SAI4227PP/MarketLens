@@ -1,0 +1,437 @@
+package streaming
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"marketlens/data/connectors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/linkedin/goavro/v2"
+	"github.com/segmentio/kafka-go"
+)
+
+// KafkaMarketProcessor consumes provider market topics and fans out to in-process sinks.
+// Pipeline: Kafka -> MarketState + Redis + ClickHouse (+ Postgres bars).
+type KafkaMarketProcessor struct {
+	readers    []*kafka.Reader
+	channels   []string
+	codecs     map[string]*goavro.Codec
+	invalidW   *kafka.Writer
+	state      *MarketStateEngine
+	redis      *RedisStream
+	clickhouse *ClickHouseStream
+	postgres   *PostgresStream
+	wg         sync.WaitGroup
+	closeOnce  sync.Once
+	decodedCount     int64
+	decodeErrorCount int64
+	publishErrorCount int64
+	invalidPublishCount int64
+	lastKafkaLagMs int64
+}
+
+func NewKafkaMarketProcessor(
+	brokers []string,
+	topicPrefix string,
+	source string,
+	groupID string,
+	state *MarketStateEngine,
+	redis *RedisStream,
+	clickhouse *ClickHouseStream,
+	postgres *PostgresStream,
+) (*KafkaMarketProcessor, error) {
+	if len(brokers) == 0 {
+		return nil, errors.New("kafka brokers are required for market processor")
+	}
+	topicPrefix = strings.TrimSpace(topicPrefix)
+	if topicPrefix == "" {
+		topicPrefix = "market"
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		groupID = "marketlens_stream_processor_" + src
+	}
+
+	channels := []string{"trades", "quotes", "bars", "meta", "snapshot"}
+	readers := make([]*kafka.Reader, 0, len(channels))
+	for _, channel := range channels {
+		topic := fmt.Sprintf("%s.%s.%s", topicPrefix, src, channel)
+		readers = append(readers, kafka.NewReader(kafka.ReaderConfig{
+			Brokers:        brokers,
+			GroupID:        groupID,
+			Topic:          topic,
+			MinBytes:       1,
+			MaxBytes:       10e6,
+			CommitInterval: time.Second,
+			StartOffset:    kafka.LastOffset,
+		}))
+	}
+
+	codecs := make(map[string]*goavro.Codec, len(channels))
+	for _, channel := range channels {
+		codec, err := goavro.NewCodec(schemaForChannel(channel))
+		if err != nil {
+			for _, reader := range readers {
+				_ = reader.Close()
+			}
+			return nil, fmt.Errorf("kafka processor avro codec init failed channel=%s: %w", channel, err)
+		}
+		codecs[channel] = codec
+	}
+
+	return &KafkaMarketProcessor{
+		readers:    readers,
+		channels:   channels,
+		codecs:     codecs,
+		invalidW: &kafka.Writer{
+			Addr:                   kafka.TCP(brokers...),
+			Topic:                  fmt.Sprintf("%s.%s.invalid", topicPrefix, src),
+			Balancer:               &kafka.Hash{},
+			RequiredAcks:           kafka.RequireAll,
+			BatchSize:              1000,
+			BatchTimeout:           10 * time.Millisecond,
+			Compression:            kafka.Snappy,
+			AllowAutoTopicCreation: true,
+			Async:                  true,
+		},
+		state:      state,
+		redis:      redis,
+		clickhouse: clickhouse,
+		postgres:   postgres,
+	}, nil
+}
+
+func (p *KafkaMarketProcessor) Run(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	errCh := make(chan error, len(p.readers))
+	for i, reader := range p.readers {
+		channel := p.channels[i]
+		p.wg.Add(1)
+		go p.readLoop(ctx, reader, channel, errCh)
+	}
+
+	select {
+	case <-ctx.Done():
+		_ = p.Close()
+		return nil
+	case err := <-errCh:
+		_ = p.Close()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+}
+
+func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reader, channel string, errCh chan<- error) {
+	defer p.wg.Done()
+	for {
+		msg, err := reader.ReadMessage(ctx)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return
+			}
+			select {
+			case errCh <- fmt.Errorf("kafka processor read failed channel=%s: %w", channel, err):
+			default:
+			}
+			return
+		}
+		if !msg.Time.IsZero() {
+			lagMs := time.Since(msg.Time).Milliseconds()
+			if lagMs < 0 {
+				lagMs = 0
+			}
+			atomic.StoreInt64(&p.lastKafkaLagMs, lagMs)
+		}
+
+		evt, err := p.decodeEvent(channel, msg.Value)
+		if err != nil {
+			atomic.AddInt64(&p.decodeErrorCount, 1)
+			_ = p.publishInvalid(ctx, channel, msg, err)
+			continue
+		}
+		if err := validateMarketEvent(evt); err != nil {
+			atomic.AddInt64(&p.decodeErrorCount, 1)
+			_ = p.publishInvalid(ctx, channel, msg, err)
+			continue
+		}
+		atomic.AddInt64(&p.decodedCount, 1)
+		if err := p.publishToSinks(ctx, evt); err != nil {
+			atomic.AddInt64(&p.publishErrorCount, 1)
+			_ = p.publishInvalid(ctx, channel, msg, err)
+			select {
+			case errCh <- err:
+			default:
+			}
+			return
+		}
+	}
+}
+
+func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connectors.MarketEvent, error) {
+	if len(wire) < 5 {
+		return connectors.MarketEvent{}, errors.New("invalid kafka avro payload")
+	}
+	if wire[0] != 0 {
+		return connectors.MarketEvent{}, errors.New("invalid kafka avro magic byte")
+	}
+	_ = binary.BigEndian.Uint32(wire[1:5]) // schema id currently not used for routing.
+
+	codec, ok := p.codecs[channel]
+	if !ok || codec == nil {
+		return connectors.MarketEvent{}, fmt.Errorf("missing codec for channel=%s", channel)
+	}
+	native, _, err := codec.NativeFromBinary(wire[5:])
+	if err != nil {
+		return connectors.MarketEvent{}, err
+	}
+	record, ok := native.(map[string]any)
+	if !ok {
+		return connectors.MarketEvent{}, errors.New("invalid avro record payload")
+	}
+
+	evt := connectors.MarketEvent{
+		InstrumentID: asString(record["instrument_id"]),
+		Symbol:       strings.ToUpper(strings.TrimSpace(asString(record["symbol"]))),
+		Exchange:     strings.ToUpper(strings.TrimSpace(asString(record["exchange"]))),
+		Source:       strings.ToLower(strings.TrimSpace(asString(record["source"]))),
+		Currency:     strings.ToUpper(strings.TrimSpace(asString(record["currency"]))),
+		EventType:    strings.ToLower(strings.TrimSpace(asString(record["event_type"]))),
+		EventTime:    asInt64(record["event_time"]),
+		IngestTime:   asInt64(record["ingest_time"]),
+		Sequence:     asInt64(record["sequence"]),
+		Price:        asFloat64(record["price"]),
+		Size:         asFloat64(record["size"]),
+		Bid:          asFloat64(record["bid"]),
+		Ask:          asFloat64(record["ask"]),
+		Quality:      asString(record["quality"]),
+	}
+	if evt.EventType == "" {
+		evt.EventType = defaultEventTypeForChannel(channel)
+	}
+	return evt, nil
+}
+
+func (p *KafkaMarketProcessor) publishToSinks(ctx context.Context, evt connectors.MarketEvent) error {
+	if p.state != nil {
+		if err := p.state.Publish(ctx, evt); err != nil {
+			return fmt.Errorf("market state publish failed: %w", err)
+		}
+	}
+	if p.redis != nil {
+		if err := p.redis.Publish(ctx, evt); err != nil {
+			return fmt.Errorf("redis publish failed: %w", err)
+		}
+	}
+	if p.clickhouse != nil {
+		if err := p.clickhouse.Publish(ctx, evt); err != nil {
+			return fmt.Errorf("clickhouse publish failed: %w", err)
+		}
+	}
+	if p.postgres != nil {
+		if err := p.postgres.Publish(ctx, evt); err != nil {
+			return fmt.Errorf("postgres publish failed: %w", err)
+		}
+	}
+	return nil
+}
+
+func (p *KafkaMarketProcessor) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.closeOnce.Do(func() {
+		for _, reader := range p.readers {
+			_ = reader.Close()
+		}
+		if p.invalidW != nil {
+			_ = p.invalidW.Close()
+		}
+		p.wg.Wait()
+	})
+	return nil
+}
+
+func (p *KafkaMarketProcessor) Metrics() map[string]int64 {
+	return map[string]int64{
+		"decoded_total":         atomic.LoadInt64(&p.decodedCount),
+		"decode_errors_total":   atomic.LoadInt64(&p.decodeErrorCount),
+		"publish_errors_total":  atomic.LoadInt64(&p.publishErrorCount),
+		"invalid_published_total": atomic.LoadInt64(&p.invalidPublishCount),
+		"kafka_lag_ms":          atomic.LoadInt64(&p.lastKafkaLagMs),
+	}
+}
+
+func (p *KafkaMarketProcessor) publishInvalid(ctx context.Context, channel string, msg kafka.Message, reason error) error {
+	if p == nil || p.invalidW == nil {
+		return nil
+	}
+	body := map[string]any{
+		"channel": channel,
+		"topic":   msg.Topic,
+		"key":     string(msg.Key),
+		"reason":  strings.TrimSpace(reason.Error()),
+		"time":    time.Now().UTC().Format(time.RFC3339Nano),
+		"headers": headersToMap(msg.Headers),
+		"value_b64": encodeBase64(msg.Value),
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	atomic.AddInt64(&p.invalidPublishCount, 1)
+	return p.invalidW.WriteMessages(ctx, kafka.Message{
+		Key:   msg.Key,
+		Value: raw,
+		Time:  time.Now().UTC(),
+		Headers: []kafka.Header{
+			{Key: "type", Value: []byte("dlq")},
+			{Key: "channel", Value: []byte(channel)},
+		},
+	})
+}
+
+func headersToMap(in []kafka.Header) map[string]string {
+	out := make(map[string]string, len(in))
+	for _, h := range in {
+		out[strings.TrimSpace(h.Key)] = string(h.Value)
+	}
+	return out
+}
+
+func encodeBase64(in []byte) string {
+	if len(in) == 0 {
+		return ""
+	}
+	const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var buf bytes.Buffer
+	buf.Grow(((len(in) + 2) / 3) * 4)
+	for i := 0; i < len(in); i += 3 {
+		var b0, b1, b2 byte
+		b0 = in[i]
+		hasB1 := i+1 < len(in)
+		hasB2 := i+2 < len(in)
+		if hasB1 {
+			b1 = in[i+1]
+		}
+		if hasB2 {
+			b2 = in[i+2]
+		}
+		buf.WriteByte(table[b0>>2])
+		buf.WriteByte(table[((b0&0x03)<<4)|(b1>>4)])
+		if hasB1 {
+			buf.WriteByte(table[((b1&0x0f)<<2)|(b2>>6)])
+		} else {
+			buf.WriteByte('=')
+		}
+		if hasB2 {
+			buf.WriteByte(table[b2&0x3f])
+		} else {
+			buf.WriteByte('=')
+		}
+	}
+	return buf.String()
+}
+
+func defaultEventTypeForChannel(channel string) string {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "trades":
+		return "t"
+	case "quotes", "snapshot":
+		return "q"
+	case "bars":
+		return "b"
+	default:
+		return "s"
+	}
+}
+
+func asString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case map[string]any:
+		// Avro unions may decode into {"string":"..."}.
+		if raw, ok := t["string"]; ok {
+			return asString(raw)
+		}
+	case nil:
+		return ""
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func asInt64(v any) int64 {
+	switch t := v.(type) {
+	case int64:
+		return t
+	case int32:
+		return int64(t)
+	case int:
+		return int64(t)
+	case float64:
+		return int64(t)
+	case map[string]any:
+		if raw, ok := t["long"]; ok {
+			return asInt64(raw)
+		}
+	case nil:
+		return 0
+	}
+	return 0
+}
+
+func asFloat64(v any) float64 {
+	switch t := v.(type) {
+	case float64:
+		return t
+	case float32:
+		return float64(t)
+	case int64:
+		return float64(t)
+	case int32:
+		return float64(t)
+	case int:
+		return float64(t)
+	case map[string]any:
+		if raw, ok := t["double"]; ok {
+			return asFloat64(raw)
+		}
+	case nil:
+		return 0
+	}
+	return 0
+}
+
+func validateMarketEvent(evt connectors.MarketEvent) error {
+	if strings.TrimSpace(evt.Symbol) == "" {
+		return errors.New("invalid event: missing symbol")
+	}
+	if strings.TrimSpace(evt.Source) == "" {
+		return errors.New("invalid event: missing source")
+	}
+	if strings.TrimSpace(evt.EventType) == "" {
+		return errors.New("invalid event: missing event type")
+	}
+	if evt.EventTime <= 0 {
+		return errors.New("invalid event: missing event time")
+	}
+	if evt.Size < 0 {
+		return errors.New("invalid event: negative size")
+	}
+	return nil
+}

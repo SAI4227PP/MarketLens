@@ -1,0 +1,285 @@
+import requests
+from pymongo import MongoClient
+from datetime import datetime, UTC
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+
+# -----------------------------------
+# CONFIG
+# -----------------------------------
+
+MAX_WORKERS = 6
+RATE_LIMIT_SLEEP = 0.4
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient(
+    "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net"
+)
+
+db = client["market_data"]
+
+instrument_collection = db["instruments"]
+profile_collection = db["fundamentals"]
+
+profile_collection.create_index("instrument_id", unique=True)
+
+# -----------------------------------
+# Helpers
+# -----------------------------------
+
+def safe_float(v):
+    try:
+        return float(v)
+    except:
+        return None
+
+
+def clean_symbol(symbol):
+    return symbol.split("-")[0].upper()
+
+# -----------------------------------
+# Load instruments
+# -----------------------------------
+
+all_instruments = list(instrument_collection.find({}))
+print("Total instruments loaded:", len(all_instruments))
+
+# -----------------------------------
+# Load existing profiles
+# -----------------------------------
+
+existing_ids = set(
+    x["instrument_id"]
+    for x in profile_collection.find({}, {"instrument_id": 1})
+)
+
+print("Existing profiles:", len(existing_ids))
+
+# -----------------------------------
+# NSE session
+# -----------------------------------
+
+session = requests.Session()
+
+session.headers.update({
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json",
+    "Referer": "https://www.nseindia.com/"
+})
+
+session.get("https://www.nseindia.com", timeout=10)
+
+# -----------------------------------
+# NSE API
+# -----------------------------------
+
+def fetch_equity(symbol):
+
+    url = f"https://www.nseindia.com/api/quote-equity?symbol={symbol}"
+
+    for _ in range(3):
+
+        try:
+
+            r = session.get(url, timeout=10)
+
+            if r.status_code == 200:
+                return r.json()
+
+            time.sleep(1)
+
+        except:
+            time.sleep(1)
+
+    return None
+
+
+# -----------------------------------
+# Thread counters
+# -----------------------------------
+
+lock = threading.Lock()
+
+api_calls = 0
+stored = 0
+skipped_existing = 0
+
+# -----------------------------------
+# Worker
+# -----------------------------------
+
+def process_instrument(inst):
+
+    global api_calls, stored, skipped_existing
+
+    exchange = inst.get("exchange")
+    asset_class = inst.get("asset_class")
+
+    symbol = inst.get("symbol")
+    instrument_id = inst.get("instrument_id")
+
+    if not symbol:
+        return
+
+    if exchange != "XNSE":
+        return
+
+    if asset_class not in ["Equity", "ETF"]:
+        return
+
+    if "INAV" in symbol:
+        return
+
+    if instrument_id in existing_ids:
+        with lock:
+            skipped_existing += 1
+        return
+
+    clean = clean_symbol(symbol)
+
+    with lock:
+        api_calls += 1
+        call_id = api_calls
+
+    print(f"API {call_id}: {symbol}")
+
+    data = fetch_equity(clean)
+
+    if not data:
+        return
+
+    info = data.get("info", {})
+    sec = data.get("securityInfo", {})
+    price = data.get("priceInfo", {})
+    industry = data.get("industryInfo", {})
+
+    week_range = price.get("weekHighLow") or {}
+    day_range = price.get("intraDayHighLow") or {}
+
+    last_price = safe_float(price.get("lastPrice"))
+    shares = safe_float(sec.get("issuedSize"))
+
+    market_cap = None
+    if last_price and shares:
+        market_cap = last_price * shares
+
+    profile = {
+        "name": info.get("companyName", inst.get("name")),
+        "ticker": symbol,
+        "country": "IN",
+        "currency": "INR",
+        "exchange": "XNSE",
+        "sector": industry.get("sector"),
+        "industry": industry.get("industry"),
+        "ipo_date": info.get("listingDate"),
+        "logo": None,
+        "phone": None,
+        "website": None,
+        "shares_outstanding": shares,
+        "market_cap": market_cap
+    }
+
+    update_doc = {
+        "instrument_id": instrument_id,
+        "profile": profile,
+        "updated_at": datetime.now(UTC)
+    }
+
+    # -----------------------------------
+    # ETF extra fields
+    # -----------------------------------
+
+    if asset_class == "ETF":
+
+        nav = safe_float(price.get("iNavValue"))
+
+        etf_market = {
+            "last_price": last_price,
+            "nav": nav,
+            "price_change": safe_float(price.get("change")),
+            "percent_change": safe_float(price.get("pChange")),
+            "vwap": safe_float(price.get("vwap")),
+            "tick_size": safe_float(price.get("tickSize")),
+            "upper_circuit": safe_float(price.get("upperCP")),
+            "lower_circuit": safe_float(price.get("lowerCP")),
+            "previous_close": safe_float(price.get("previousClose")),
+            "open": safe_float(price.get("open"))
+        }
+
+        etf_liquidity = {
+            "shares_outstanding": shares,
+            "face_value": safe_float(sec.get("faceValue")),
+            "derivatives_enabled": sec.get("derivatives"),
+            "trading_status": sec.get("tradingStatus"),
+            "trading_segment": sec.get("tradingSegment"),
+            "slb_enabled": sec.get("slb")
+        }
+
+        nav_discount = None
+        if nav and last_price:
+            nav_discount = (last_price - nav) / nav
+
+        etf_tracking = {
+            "nav": nav,
+            "price": last_price,
+            "nav_discount": nav_discount,
+            "market_cap": market_cap,
+            "tracking_index": info.get("benchmark")
+        }
+
+        etf_range = {
+            "day_high": safe_float(day_range.get("max")),
+            "day_low": safe_float(day_range.get("min")),
+            "year_high": safe_float(week_range.get("max")),
+            "year_high_date": week_range.get("maxDate"),
+            "year_low": safe_float(week_range.get("min")),
+            "year_low_date": week_range.get("minDate")
+        }
+
+        etf_classification = {
+            "is_etf": info.get("isETFSec"),
+            "segment": info.get("segment"),
+            "series": info.get("activeSeries"),
+            "is_delisted": info.get("isDelisted"),
+            "industry": industry.get("industry")
+        }
+
+        update_doc["etf_market"] = etf_market
+        update_doc["etf_liquidity"] = etf_liquidity
+        update_doc["etf_tracking"] = etf_tracking
+        update_doc["etf_range"] = etf_range
+        update_doc["etf_classification"] = etf_classification
+
+    profile_collection.update_one(
+        {"instrument_id": instrument_id},
+        {"$set": update_doc},
+        upsert=True
+    )
+
+    with lock:
+        stored += 1
+        print(f"Stored profile {stored}: {instrument_id}")
+
+    time.sleep(RATE_LIMIT_SLEEP)
+
+
+# -----------------------------------
+# Run workers
+# -----------------------------------
+
+with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+
+    futures = [executor.submit(process_instrument, inst) for inst in all_instruments]
+
+    for future in as_completed(futures):
+        future.result()
+
+
+print("\nFinished")
+print("Total API calls:", api_calls)
+print("Profiles stored:", stored)
+print("Skipped existing:", skipped_existing)

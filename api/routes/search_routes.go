@@ -21,11 +21,18 @@ func getSearchEngine() (*searchengine.SearchEngine, error) {
 	searchEngineOnce.Do(func() {
 		cfg := searchengine.SearchEngineConfig{
 			ClickHouseEndpoint: envOrDefault("SEARCH_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
-			ClickHouseDatabase: envOrDefault("SEARCH_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "finnhub_market")),
-			RequestTimeout:     durationSecondsEnvOrDefault("SEARCH_TIMEOUT_SECONDS", 10),
+			ClickHouseDatabase: envOrDefault("SEARCH_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
+			PostgresDSN: envOrDefault(
+				"SEARCH_POSTGRES_DSN",
+				envOrDefault(
+					"MARKET_DATA_POSTGRES_DSN",
+					envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+				),
+			),
+			RequestTimeout: durationSecondsEnvOrDefault("SEARCH_TIMEOUT_SECONDS", 10),
 		}
-		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" {
-			searchEngineErr = errors.New("clickhouse endpoint is required")
+		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" && strings.TrimSpace(cfg.PostgresDSN) == "" {
+			searchEngineErr = errors.New("search backend is not configured")
 			return
 		}
 		searchEngineInst = searchengine.NewSearchEngineWithConfig(cfg)
