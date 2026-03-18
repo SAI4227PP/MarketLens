@@ -136,11 +136,11 @@ Ingestor
   - raw events -> Kafka `market.<source>.raw`
   - normalized events -> Kafka `market.<source>.trades|quotes|bars|meta`
   - normalization rejects -> Kafka `market.<source>.invalid`
-  - snapshot poller -> Kafka `market.<source>.snapshot`
+  - snapshot poller -> Kafka `market.<source>.snapshots`
                 |
                 v
 Kafka Market Processor
-  - consumes trades/quotes/bars/meta/snapshot
+  - consumes trades/quotes/bars/meta/snapshots
   - decode/validation/sink failures -> `market.<source>.invalid`
                 |
                 +--> MarketStateEngine -> WS clients (`/v1/ws/market/stream`)
@@ -650,4 +650,5 @@ Required controls:
 ### 12.9 Outcome
 
 With this layer, MarketLens moves from "manual strategy authoring + evaluation" to "automated strategy discovery + evaluation + registry-driven promotion", which is the core capability of a modern quant research platform.
+
 

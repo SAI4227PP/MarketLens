@@ -98,7 +98,7 @@ Output contract fields:
 - `event_time` (provider timestamp parse with fallback)
 - `ingest_time` (system UTC millis)
 - `sequence` (atomic monotonic)
-- `price`, `size`, `bid`, `ask`
+- `price`, `size`, `bid`, `ask`, `bid_size`, `ask_size`
 - `quality`
 
 Derived mapping rules:
@@ -125,7 +125,7 @@ Ingest-run behavior:
 Routing convention:
 - `market.alpaca.trades` <- `t/c/x`
 - `market.alpaca.quotes` <- `q/l`
-- `market.alpaca.snapshot` <- snapshot poller (`FetchSnapshots`)
+- `market.alpaca.snapshots` <- snapshot poller (`FetchSnapshots`)
 - `market.alpaca.bars` <- `b/u/d`
 - `market.alpaca.meta` <- `s` and fallback
 - `market.alpaca.raw` <- pre-normalization connector output
@@ -174,13 +174,13 @@ Connector
        +--> Ingestor
                |
                +--> Kafka topic (raw): market.alpaca.raw
-               +--> Kafka topic (normalized): market.alpaca.trades|quotes|bars|meta
+               +--> Kafka topic (normalized): market.alpaca.trades|quotes|snapshots|bars|meta
                `--> Kafka topic (invalid): market.alpaca.invalid
 
 Alpaca Snapshot Poller
        |
        v
-Kafka topic (snapshot): market.alpaca.snapshot
+Kafka topic (snapshot): market.alpaca.snapshots
        |
        v
 Kafka Market Processor
@@ -192,3 +192,4 @@ Kafka Market Processor
        +--> Postgres bars (prices_intraday/prices_daily)
        `--> ClickHouse stream sink
 ```
+

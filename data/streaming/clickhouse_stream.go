@@ -37,11 +37,16 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 	if c.store == nil {
 		return nil
 	}
+	instrumentID := strings.TrimSpace(evt.InstrumentID)
+	if instrumentID == "" {
+		instrumentID = strings.ToUpper(strings.TrimSpace(evt.Symbol))
+	}
 	exchange := strings.ToUpper(strings.TrimSpace(evt.Exchange))
 	if exchange == "" {
 		exchange = defaultExchangeForClickHouseSource(evt.Source)
 	}
 	return c.store.SaveTick(ctx, c.table, storage.ClickHouseTick{
+		InstrumentID: instrumentID,
 		Symbol:     evt.Symbol,
 		Exchange:   exchange,
 		Source:     evt.Source,
@@ -54,6 +59,8 @@ func (c *ClickHouseStream) Publish(ctx context.Context, evt connectors.MarketEve
 		Size:       evt.Size,
 		Bid:        evt.Bid,
 		Ask:        evt.Ask,
+		BidSize:    evt.BidSize,
+		AskSize:    evt.AskSize,
 		Quality:    evt.Quality,
 	})
 }

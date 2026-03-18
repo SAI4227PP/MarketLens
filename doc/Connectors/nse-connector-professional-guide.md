@@ -72,32 +72,30 @@ Strict persisted payload:
 - built via `StrictMarketPayload(evt, raw)`
 - schema version: `market_event_v1`
 - normalized keys:
-  - `symbol, source, exchange, currency, eventType, eventTime, ingestTime, sequence, price, size, bid, ask, quality, raw`
+  - `symbol, source, exchange, currency, event_type, event_time, ingest_time, sequence, bid, ask, optional bid_size/ask_size, quality, raw`
 
 NSE mapping notes:
 - `source = "nse"`
 - `exchange = "NSE"`
 - `currency = "INR"`
-- `eventType = "q"` (quote snapshot)
+- `event_type = "q"` (quote snapshot)
 - `quality = "snapshot"`
 
 ## 4. Sample Responses
 ### 4.1 Strict quote payload (persisted)
 ```json
 {
-  "schemaVersion": "market_event_v1",
+  "schema_version": 1,
   "symbol": "RELIANCE",
   "source": "nse",
   "exchange": "NSE",
   "currency": "INR",
-  "eventType": "q",
-  "eventTime": 1773110400123,
-  "ingestTime": 1773110400456,
+  "event_type": "q",
+  "event_time": 1773110400123,
+  "ingest_time": 1773110400456,
   "sequence": 128734,
-  "price": 2987.45,
-  "size": 0,
-  "bid": 0,
-  "ask": 0,
+  "bid": 2987.4,
+  "ask": 2987.5,
   "quality": "snapshot",
   "raw": {
     "info": {
@@ -113,15 +111,35 @@ NSE mapping notes:
 ### 4.2 Market status payload (persisted endpoint payload)
 ```json
 {
+  "source": "nse",
   "exchange": "NSE",
   "currency": "INR",
   "payload": {
     "marketState": [
       {
         "market": "Capital Market",
+        "marketStatus": "Open",
+        "tradeDate": "11-Mar-2026",
+        "index": "NIFTY 50"
+      }
+    ],
+    "tradingDate": "11-Mar-2026"
+  },
+  "meta": {
+    "provider": "nse",
+    "category": "market",
+    "endpoint": "marketStatus",
+    "symbol": "",
+    "captured_at": 1773110400456
+  },
+  "captured_at": 1773110400456,
+  "raw": {
+    "marketState": [
+      {
         "marketStatus": "Open"
       }
-    ]
+    ],
+    "tradingDate": "11-Mar-2026"
   }
 }
 ```
@@ -192,8 +210,8 @@ Defaults:
 Connector emits normalized `MarketEvent` and is compatible with Kafka stream publishing path.
 
 Canonical topic expectation:
-- `eventType=q` -> `market.nse.quotes`
-- snapshot channel (canonical): `market.nse.snapshot`
+- `event_type=q` -> `market.nse.quotes`
+- snapshot channel (canonical): `market.nse.snapshots`
 - raw replay channel: `market.nse.raw`
 - dead-letter channel: `market.nse.invalid`
 
@@ -225,7 +243,7 @@ NSEConnector (normalized MarketEvent)
        |
        +--> Ingestor
        |      |
-       |      +--> Kafka: market.nse.raw|quotes|snapshot|invalid
+       |      +--> Kafka: market.nse.raw|quotes|snapshots|invalid
        |              |
        |              v
        |        Kafka Market Processor

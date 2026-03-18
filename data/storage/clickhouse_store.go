@@ -23,6 +23,7 @@ type ClickHouseRecordStore struct {
 }
 
 type ClickHouseTick struct {
+	InstrumentID string  `json:"instrument_id"`
 	Symbol     string  `json:"symbol"`
 	Exchange   string  `json:"exchange"`
 	Source     string  `json:"source"`
@@ -35,6 +36,8 @@ type ClickHouseTick struct {
 	Size       float64 `json:"size"`
 	Bid        float64 `json:"bid"`
 	Ask        float64 `json:"ask"`
+	BidSize    float64 `json:"bid_size"`
+	AskSize    float64 `json:"ask_size"`
 	Quality    string  `json:"quality"`
 }
 
@@ -1784,12 +1787,20 @@ ADD INDEX IF NOT EXISTS idx_strategy_health_score decay_score TYPE minmax GRANUL
 ADD INDEX IF NOT EXISTS idx_strategy_health_updated updated_at TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
 ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
@@ -2020,6 +2031,10 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 
 func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick ClickHouseTick) error {
 	tick.Symbol = strings.ToUpper(strings.TrimSpace(tick.Symbol))
+	tick.InstrumentID = strings.TrimSpace(tick.InstrumentID)
+	if tick.InstrumentID == "" {
+		tick.InstrumentID = tick.Symbol
+	}
 	tick.Exchange = strings.ToUpper(strings.TrimSpace(tick.Exchange))
 	tick.Source = strings.ToLower(strings.TrimSpace(tick.Source))
 	tick.Currency = strings.ToUpper(strings.TrimSpace(tick.Currency))
@@ -2177,6 +2192,7 @@ func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table s
 
 func (c *ClickHouseRecordStore) EnsureTickTable(ctx context.Context, table string) error {
 	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+instrument_id String,
 symbol String,
 exchange LowCardinality(String),
 source LowCardinality(String),
@@ -2189,13 +2205,28 @@ price Float64,
 size Float64,
 bid Float64,
 ask Float64,
+bid_size Float64,
+ask_size Float64,
 quality String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
 ORDER BY (exchange, symbol, event_time, sequence)
 TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192`, c.database, table)
-	return c.exec(ctx, query, nil)
+	if err := c.exec(ctx, query, nil); err != nil {
+		return err
+	}
+	alters := []string{
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database, table),
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS bid_size Float64 AFTER ask`, c.database, table),
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS ask_size Float64 AFTER bid_size`, c.database, table),
+	}
+	for _, alter := range alters {
+		if err := c.exec(ctx, alter, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {

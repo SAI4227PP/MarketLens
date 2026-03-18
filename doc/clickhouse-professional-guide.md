@@ -72,6 +72,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
   - Persists normalized REST records with inferred `exchange/currency` when missing.
 - `(*ClickHouseRecordStore).SaveTick(ctx, table, tick)`
   - Legacy raw-event insert path (compatibility mode).
+  - Tick payload includes `price`, `size`, `bid`, `ask`, `bid_size`, `ask_size`, and quality metadata.
 - Canonical bar storage:
   - `prices_intraday` for aggregated 1s/5s/1m/5m/15m/1h bars
   - `prices_daily` for daily OHLCV bars
@@ -101,6 +102,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 ### 4.1 Raw/Operational
 - `rest_data`: full REST payload archive with dimensions.
 - Legacy raw-event tables (`ticks*`) may still exist for compatibility.
+  - Tick schemas include `bid_size` and `ask_size` columns for quote depth sizing.
 - Canonical market bars:
   - `prices_intraday`
   - `prices_daily`
@@ -363,4 +365,5 @@ These support:
 - alpha selection pipelines
 - portfolio candidate generation
 - risk-aware universe pruning
+
 

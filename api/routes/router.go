@@ -10,15 +10,8 @@ func NewMux() *http.ServeMux {
 
 func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", HealthHandler)
-
-	// Separate websocket ingestion controls.
-	mux.HandleFunc("/v1/ws/alpaca/start", AlpacaStartHandler)
-	mux.HandleFunc("/v1/ws/alpaca/stop", AlpacaStopHandler)
-	mux.HandleFunc("/v1/ws/alpaca/status", AlpacaStatusHandler)
-	mux.HandleFunc("/v1/ws/nse/start", NSEStartHandler)
-	mux.HandleFunc("/v1/ws/nse/stop", NSEStopHandler)
-	mux.HandleFunc("/v1/ws/nse/status", NSEStatusHandler)
-	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWSHandler)
+	mux.HandleFunc(" GET /v1/ws/market/stream", MarketStreamWSHandler)
+	mux.HandleFunc("GET /v1/ws/market/stream/", MarketStreamWSHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)

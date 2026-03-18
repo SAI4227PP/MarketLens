@@ -22,6 +22,8 @@ type MarketEvent struct {
 	Size         float64 // trade only
 	Bid          float64 // quote + snapshot
 	Ask          float64 // quote + snapshot
+	BidSize      float64 // quote + snapshot
+	AskSize      float64 // quote + snapshot
 
 	IsSynthetic  bool    // true for snapshot
 	Quality      string
@@ -111,6 +113,12 @@ func strictQuotePayload(evt MarketEvent, raw any) map[string]any {
 	// Quote payload intentionally omits price.
 	payload["bid"] = evt.Bid
 	payload["ask"] = evt.Ask
+	if evt.BidSize > 0 {
+		payload["bid_size"] = evt.BidSize
+	}
+	if evt.AskSize > 0 {
+		payload["ask_size"] = evt.AskSize
+	}
 	return payload
 }
 
@@ -136,6 +144,12 @@ func strictSnapshotPayload(evt MarketEvent, raw any) map[string]any {
 	if evt.Ask > 0 {
 		payload["ask"] = evt.Ask
 	}
+	if evt.BidSize > 0 {
+		payload["bid_size"] = evt.BidSize
+	}
+	if evt.AskSize > 0 {
+		payload["ask_size"] = evt.AskSize
+	}
 	return payload
 }
 
@@ -155,6 +169,12 @@ func strictDefaultPayload(evt MarketEvent, raw any) map[string]any {
 	}
 	if evt.Ask > 0 {
 		payload["ask"] = evt.Ask
+	}
+	if evt.BidSize > 0 {
+		payload["bid_size"] = evt.BidSize
+	}
+	if evt.AskSize > 0 {
+		payload["ask_size"] = evt.AskSize
 	}
 	return payload
 }

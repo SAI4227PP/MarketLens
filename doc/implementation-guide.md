@@ -362,14 +362,14 @@ Runtime execution note:
 ### 17.5 Realtime Websocket Pipeline (Current)
 - Source:
   - connector websocket loop (`alpaca`) plus poll-based source (`nse`)
-  - snapshot poller emits quote snapshots to Kafka snapshot topic
+  - snapshot poller emits quote snapshots to Kafka snapshots topic
   - snapshot polling is tiered (`fast/medium/slow`) with request-per-minute guard
 - Runtime requirement:
   - `KAFKA_BROKERS` must be configured; websocket runtime fails fast otherwise
 - Kafka topics per source:
   - `market.<source>.trades`
   - `market.<source>.quotes`
-  - `market.<source>.snapshot`
+  - `market.<source>.snapshots`
   - `market.<source>.bars`
   - `market.<source>.meta`
   - `market.<source>.raw` (pre-normalization replay)
@@ -377,14 +377,18 @@ Runtime execution note:
 - Stream processor/state:
   - ingestor publishes raw events to `raw`, normalized events to canonical channels, and normalization rejects to `invalid`
   - `kafka_market_processor` consumes source topics and fans out to sinks
-  - `market_state_engine` keeps latest per `exchange|symbol`
-  - subscribers receive live updates for fan-out
+- Redis realtime contract:
+  - tick pub/sub: `market.price.latest:updates`
+  - candle pub/sub channels: `market.price.latest:candles:updates:<source>:<kind>:<interval>`
+  - tick quote payloads can include `bid_size` / `ask_size` when provided by source connector
 - Sinks:
   - Redis latest-price cache
   - Postgres bar storage (`prices_intraday`, `prices_daily`)
   - ClickHouse stream sink
 - Client delivery:
   - `/v1/ws/market/stream` returns initial snapshot + live updates
+  - tick live message types: `trade_update`, `quote_update`, `snapshot_update`
+  - websocket flow subscribes first, then sends snapshot, then drains buffered live updates
 - Runtime metrics exposure:
   - `/v1/ws/<provider>/status` includes:
   - `snapshot_metrics` (batches/events/errors/lag/tier coverage)
@@ -453,3 +457,4 @@ Production storage currently includes:
   - `strategy_metrics`
   - `strategy_allocations`
   - `strategy_health`
+

@@ -242,18 +242,24 @@ func buildKafkaRecordByChannel(channel string, evt connectors.MarketEvent) map[s
 	case "quotes":
 		base["bid"] = evt.Bid
 		base["ask"] = evt.Ask
+		base["bid_size"] = evt.BidSize
+		base["ask_size"] = evt.AskSize
 		return base
 	case "snapshots":
 		base["is_synthetic"] = true
 		base["price"] = evt.Price
 		base["bid"] = evt.Bid
 		base["ask"] = evt.Ask
+		base["bid_size"] = evt.BidSize
+		base["ask_size"] = evt.AskSize
 		return base
 	default:
 		base["price"] = evt.Price
 		base["size"] = evt.Size
 		base["bid"] = evt.Bid
 		base["ask"] = evt.Ask
+		base["bid_size"] = evt.BidSize
+		base["ask_size"] = evt.AskSize
 		return base
 	}
 }
@@ -316,6 +322,8 @@ func schemaForChannel(channel string) string {
 	    {"name":"sequence","type":"long"},
 	    {"name":"bid","type":"double"},
 	    {"name":"ask","type":"double"},
+	    {"name":"bid_size","type":"double","default":0},
+	    {"name":"ask_size","type":"double","default":0},
 	    {"name":"is_synthetic","type":"boolean"},
 	    {"name":"quality","type":"string"},
 	    {"name":"schema_ver","type":"int"}
@@ -339,6 +347,8 @@ func schemaForChannel(channel string) string {
 	    {"name":"price","type":"double"},
 	    {"name":"bid","type":"double"},
 	    {"name":"ask","type":"double"},
+	    {"name":"bid_size","type":"double","default":0},
+	    {"name":"ask_size","type":"double","default":0},
 	    {"name":"is_synthetic","type":"boolean"},
 	    {"name":"quality","type":"string"},
 	    {"name":"schema_ver","type":"int"}
@@ -363,6 +373,8 @@ func schemaForChannel(channel string) string {
 	    {"name":"size","type":"double"},
 	    {"name":"bid","type":"double"},
 	    {"name":"ask","type":"double"},
+	    {"name":"bid_size","type":"double","default":0},
+	    {"name":"ask_size","type":"double","default":0},
 	    {"name":"is_synthetic","type":"boolean"},
 	    {"name":"quality","type":"string"},
 	    {"name":"schema_ver","type":"int"}

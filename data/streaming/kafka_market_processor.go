@@ -18,14 +18,14 @@ import (
 )
 
 // KafkaMarketProcessor consumes provider market topics and fans out to in-process sinks.
-// Pipeline: Kafka -> MarketState + Redis + ClickHouse (+ Postgres bars).
+// Pipeline: Kafka -> Candle + Redis + ClickHouse (+ Postgres bars).
 type KafkaMarketProcessor struct {
 	readers    []*kafka.Reader
 	channels   []string
 	codecs     map[string]*goavro.Codec
 	invalidW   *kafka.Writer
-	state      *MarketStateEngine
 	redis      *RedisStream
+	candles    *CandleBuilderEngine
 	clickhouse *ClickHouseStream
 	postgres   *PostgresStream
 	wg         sync.WaitGroup
@@ -42,7 +42,6 @@ func NewKafkaMarketProcessor(
 	topicPrefix string,
 	source string,
 	groupID string,
-	state *MarketStateEngine,
 	redis *RedisStream,
 	clickhouse *ClickHouseStream,
 	postgres *PostgresStream,
@@ -105,8 +104,8 @@ func NewKafkaMarketProcessor(
 			AllowAutoTopicCreation: true,
 			Async:                  true,
 		},
-		state:      state,
 		redis:      redis,
+		candles:    NewCandleBuilderEngine(redis),
 		clickhouse: clickhouse,
 		postgres:   postgres,
 	}, nil
@@ -115,6 +114,9 @@ func NewKafkaMarketProcessor(
 func (p *KafkaMarketProcessor) Run(ctx context.Context) error {
 	if p == nil {
 		return nil
+	}
+	if p.candles != nil {
+		p.candles.Start()
 	}
 	errCh := make(chan error, len(p.readers))
 	for i, reader := range p.readers {
@@ -218,6 +220,8 @@ func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connect
 		Size:         asFloat64(record["size"]),
 		Bid:          asFloat64(record["bid"]),
 		Ask:          asFloat64(record["ask"]),
+		BidSize:      asFloat64(record["bid_size"]),
+		AskSize:      asFloat64(record["ask_size"]),
 		IsSynthetic:  asBool(record["is_synthetic"]),
 		Quality:      asString(record["quality"]),
 	}
@@ -228,9 +232,9 @@ func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connect
 }
 
 func (p *KafkaMarketProcessor) publishToSinks(ctx context.Context, evt connectors.MarketEvent) error {
-	if p.state != nil {
-		if err := p.state.Publish(ctx, evt); err != nil {
-			return fmt.Errorf("market state publish failed: %w", err)
+	if p.candles != nil {
+		if err := p.candles.Publish(ctx, evt); err != nil {
+			return fmt.Errorf("candle builder publish failed: %w", err)
 		}
 	}
 	if p.redis != nil {
@@ -256,6 +260,9 @@ func (p *KafkaMarketProcessor) Close() error {
 		return nil
 	}
 	p.closeOnce.Do(func() {
+		if p.candles != nil {
+			p.candles.Close()
+		}
 		for _, reader := range p.readers {
 			_ = reader.Close()
 		}
@@ -450,6 +457,24 @@ func validateMarketEvent(evt connectors.MarketEvent) error {
 	}
 	if evt.Size < 0 {
 		return errors.New("invalid event: negative size")
+	}
+	eventType := strings.ToLower(strings.TrimSpace(evt.EventType))
+	switch eventType {
+	case "t":
+		if evt.Price <= 0 || evt.Size <= 0 {
+			return errors.New("invalid trade event: price and size must be > 0")
+		}
+	case "q":
+		if evt.Bid <= 0 || evt.Ask <= 0 || evt.Ask < evt.Bid {
+			return errors.New("invalid quote event: bid/ask must be valid")
+		}
+	case "snapshot":
+		if evt.Price <= 0 && (evt.Bid <= 0 || evt.Ask <= 0) {
+			return errors.New("invalid snapshot event: need price or valid bid/ask")
+		}
+		if evt.Bid > 0 && evt.Ask > 0 && evt.Ask < evt.Bid {
+			return errors.New("invalid snapshot event: ask must be >= bid")
+		}
 	}
 	return nil
 }
