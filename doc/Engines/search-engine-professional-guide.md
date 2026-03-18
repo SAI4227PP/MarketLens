@@ -75,6 +75,6 @@ For fundamentals pages/APIs:
 - `symbol` remains supported as server-side fallback
 
 ## 7. Environment Variables
-- `SEARCH_POSTGRES_DSN` (fallback: `MARKET_DATA_POSTGRES_DSN`, then `FINNHUB_POSTGRES_DSN`)
+- `MARKET_DATA_POSTGRES_DSN`
 - `SEARCH_TIMEOUT_SECONDS`
 - `SEARCH_CLICKHOUSE_ENDPOINT` and `SEARCH_CLICKHOUSE_DATABASE` remain in config, but active search path is Postgres-first

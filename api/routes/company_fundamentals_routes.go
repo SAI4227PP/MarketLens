@@ -49,7 +49,7 @@ func getSECEngine() *secengine.SECFinancialEngine {
 			FactsCacheTTL:       durationSecondsEnvOrDefault("SEC_FACTS_CACHE_TTL_SECONDS", 43200),
 			TradeStreamKey:      latestPriceKey,
 			RealtimeFactorMinInterval: durationSecondsEnvOrDefault("SEC_REALTIME_FACTOR_MIN_INTERVAL_SECONDS", 30),
-			PostgresDSN:         envOrDefault("SEC_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")),
+			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			ClickHouseEndpoint:  envOrDefault("SEC_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
 			ClickHouseDatabase:  envOrDefault("SEC_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			ClickHouseRestTable: envOrDefault("SEC_CLICKHOUSE_REST_TABLE", envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data")),
@@ -127,7 +127,7 @@ func getCompanyFundamentalsEngine() (*companyfundamentals.Engine, error) {
 			UserAgent:           envOrDefault("SEC_USER_AGENT", "MarketLens/1.0 (ops@marketlens.local)"),
 			RedisAddr:           envOrDefault("SEC_REDIS_ADDR", "localhost:6379"),
 			RedisTTL:            durationSecondsEnvOrDefault("SEC_REDIS_TTL_SECONDS", 21600),
-			PostgresDSN:         envOrDefault("SEC_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")),
+			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			ClickHouseEndpoint:  envOrDefault("SEC_CLICKHOUSE_ENDPOINT", envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
 			ClickHouseDatabase:  envOrDefault("SEC_CLICKHOUSE_DATABASE", envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data")),
 			ClickHouseRestTable: envOrDefault("SEC_CLICKHOUSE_REST_TABLE", envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data")),
@@ -492,6 +492,4 @@ func (j *secUniverseLoaderRuntime) status() map[string]any {
 		"summary":        j.summary,
 	}
 }
-
-
 

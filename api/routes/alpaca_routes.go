@@ -33,7 +33,7 @@ func getAlpacaRESTConnector() (*connectors.AlpacaConnector, error) {
 			TradingRESTEndpoint: envOrDefault("ALPACA_TRADING_REST_ENDPOINT", "https://api.alpaca.markets"),
 			APIKey:              key,
 			APISecret:           secret,
-			PostgresDSN:         envOrDefault("ALPACA_POSTGRES_DSN", envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")),
+			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			Universe:            connectors.UniverseConfig{SymbolMode: "all"},
 			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", 50),
 		}

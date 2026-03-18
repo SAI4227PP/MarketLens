@@ -531,7 +531,7 @@ func AlpacaStartHandler(w http.ResponseWriter, r *http.Request) {
 			TradingRESTEndpoint: envOrDefault("ALPACA_TRADING_REST_ENDPOINT", "https://api.alpaca.markets"),
 			APIKey:              key,
 			APISecret:           secret,
-			PostgresDSN:         envOrDefault("ALPACA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			RealtimeSymbols:     intEnvOrDefault("ALPACA_WS_TOP_SYMBOLS", 30),
 			Universe:            connectors.UniverseConfig{SymbolMode: "all"},
 			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", 300),
@@ -665,11 +665,11 @@ func redisLatestPriceKeyForSource(source string) string {
 func postgresDSNForSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
-		return envOrDefault("NSE_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
+		return envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	case "alpaca":
-		return envOrDefault("ALPACA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
+		return envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	default:
-		return envOrDefault("POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
+		return envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	}
 }
 
@@ -735,7 +735,7 @@ func loadNSEConfig(path string) (connectors.NSEConfig, error) {
 	cfg.PollInterval = durationSecondsEnvOrDefault("NSE_POLL_INTERVAL_SECONDS", int(cfg.PollInterval/time.Second))
 	cfg.RedisAddr = envOrDefault("NSE_REDIS_ADDR", cfg.RedisAddr)
 	cfg.RedisTTL = durationSecondsEnvOrDefault("NSE_REDIS_TTL_SECONDS", int(cfg.RedisTTL/time.Second))
-	cfg.PostgresDSN = envOrDefault("NSE_POSTGRES_DSN", cfg.PostgresDSN)
+	cfg.PostgresDSN = envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable")
 	cfg.ClickHouseEndpoint = envOrDefault("NSE_CLICKHOUSE_ENDPOINT", cfg.ClickHouseEndpoint)
 	cfg.ClickHouseDatabase = envOrDefault("NSE_CLICKHOUSE_DATABASE", cfg.ClickHouseDatabase)
 	cfg.ClickHouseRestTable = envOrDefault("NSE_CLICKHOUSE_REST_TABLE", cfg.ClickHouseRestTable)

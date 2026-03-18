@@ -208,7 +208,7 @@ HTTP status conventions:
 
 ## 8. Environment Configuration
 Resolved in routes -> engine config:
-- `SEC_POSTGRES_DSN`
+- `MARKET_DATA_POSTGRES_DSN`
 - `SEC_CLICKHOUSE_ENDPOINT`
 - `SEC_CLICKHOUSE_DATABASE`
 - `SEC_CLICKHOUSE_TIMESERIES_TABLE` (default `fundamentals_timeseries`)
