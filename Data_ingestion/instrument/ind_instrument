@@ -1,0 +1,223 @@
+import requests
+import csv
+import re
+from io import StringIO
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime
+
+# -----------------------------------
+# DATA SOURCE
+# -----------------------------------
+
+KITE_URL = "https://api.kite.trade/instruments"
+
+# -----------------------------------
+# MongoDB
+# -----------------------------------
+
+client = MongoClient(
+    "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+)
+
+db = client["market_data"]
+
+instrument_collection = db["instruments"]
+identifier_collection = db["instrument_identifiers"]
+exchange_collection = db["exchanges"]
+
+instrument_collection.create_index("instrument_id", unique=True)
+identifier_collection.create_index([("instrument_id", 1)], unique=True)
+exchange_collection.create_index("exchange_id", unique=True)
+
+# -----------------------------------
+# Exchanges
+# -----------------------------------
+
+exchanges = [
+    {"exchange_id": "XNSE", "name": "NSE", "country": "IN", "mic": "XNSE", "timezone": "Asia/Kolkata"},
+    {"exchange_id": "XBOM", "name": "BSE", "country": "IN", "mic": "XBOM", "timezone": "Asia/Kolkata"},
+]
+
+for ex in exchanges:
+    exchange_collection.update_one(
+        {"exchange_id": ex["exchange_id"]},
+        {"$set": ex},
+        upsert=True,
+    )
+
+# -----------------------------------
+# Normalize company names
+# -----------------------------------
+
+def normalize(name):
+    name = name.lower()
+    name = re.sub(r"limited|ltd|\.", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
+# -----------------------------------
+# Download instruments
+# -----------------------------------
+
+print("Downloading Zerodha instruments...")
+
+headers = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "text/csv",
+}
+
+r = requests.get(KITE_URL, headers=headers)
+
+reader = csv.DictReader(StringIO(r.text))
+
+unique_companies = set()
+
+inst_ops = []
+ident_ops = []
+
+for row in reader:
+
+    exchange = row["exchange"]
+    inst_type = row["instrument_type"]
+    segment = row["segment"]
+    symbol = row["tradingsymbol"]
+    name = row["name"]
+
+    if exchange not in ["NSE", "BSE"]:
+        continue
+
+    if not name:
+        continue
+
+    # -----------------------------------
+    # CLASSIFICATION LOGIC
+    # -----------------------------------
+
+    # Government Bonds
+    if symbol.startswith("GS"):
+
+        asset_class = "Fixed Income"
+        security_type = "Government Bond"
+
+    # Treasury Bills
+    elif symbol.startswith(("364T", "182T", "91T")):
+
+        asset_class = "Fixed Income"
+        security_type = "Treasury Bill"
+
+    # State Development Loans
+    elif "SDL" in name.upper() or symbol.endswith("-SG"):
+
+        asset_class = "Fixed Income"
+        security_type = "State Development Loan"
+
+    # Sovereign Gold Bonds
+    elif symbol.startswith("SGB"):
+
+        asset_class = "Commodity"
+        security_type = "Sovereign Gold Bond"
+
+    # Indices
+    elif segment == "INDICES":
+
+        asset_class = "Index"
+        security_type = "Index"
+
+    # ETFs
+    elif "ETF" in name.upper():
+
+        asset_class = "ETF"
+        security_type = "ETF"
+
+    # Equities
+    elif inst_type == "EQ":
+
+        asset_class = "Equity"
+        security_type = "Common Stock"
+
+        key = normalize(name)
+
+        # Deduplicate companies across NSE/BSE
+        if key in unique_companies:
+            continue
+
+        unique_companies.add(key)
+
+    else:
+        continue
+
+    # -----------------------------------
+    # Instrument ID
+    # -----------------------------------
+
+    exchange_code = "XNSE" if exchange == "NSE" else "XBOM"
+    instrument_id = f"{exchange_code}:{symbol}"
+
+    # -----------------------------------
+    # Instrument document
+    # -----------------------------------
+
+    instrument_doc = {
+        "instrument_id": instrument_id,
+        "symbol": symbol,
+        "name": name,
+        "exchange": exchange_code,
+        "market": "IN",
+        "country": "IN",
+        "asset_class": asset_class,
+        "security_type": security_type,
+        "active": True,
+        "updated_at": datetime.utcnow(),
+    }
+
+    # -----------------------------------
+    # Identifier document
+    # -----------------------------------
+
+    identifier_doc = {
+        "instrument_id": instrument_id,
+        "bloomberg_ticker": None,
+        "cusip": None,
+        "exchange_ticker": symbol,
+        "figi": None,
+        "isin": None,
+        "reuters_ticker": None,
+        "sedol": None,
+        "updated_at": datetime.utcnow(),
+    }
+
+    inst_ops.append(
+        UpdateOne(
+            {"instrument_id": instrument_id},
+            {
+                "$set": instrument_doc,
+                "$setOnInsert": {"created_at": datetime.utcnow()},
+            },
+            upsert=True,
+        )
+    )
+
+    ident_ops.append(
+        UpdateOne(
+            {"instrument_id": instrument_id},
+            {"$set": identifier_doc},
+            upsert=True,
+        )
+    )
+
+# -----------------------------------
+# Write to MongoDB
+# -----------------------------------
+
+print("Writing to MongoDB...")
+
+if inst_ops:
+    instrument_collection.bulk_write(inst_ops)
+
+if ident_ops:
+    identifier_collection.bulk_write(ident_ops)
+
+print("Done")
+print("Unique companies:", len(unique_companies))
+print("Total instruments inserted:", len(inst_ops))
+print("Total identifiers inserted:", len(ident_ops))

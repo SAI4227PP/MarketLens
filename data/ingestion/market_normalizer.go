@@ -19,8 +19,6 @@ func NormalizeBySource(in connectors.MarketEvent, maxStalenessMs int64) (connect
 	switch strings.ToLower(strings.TrimSpace(in.Source)) {
 	case "alpaca":
 		return NormalizeAlpaca(in, maxStalenessMs)
-	case "finnhub":
-		return NormalizeFinnhub(in, maxStalenessMs)
 	default:
 		return normalizeCommon(in, maxStalenessMs)
 	}
@@ -43,19 +41,6 @@ func NormalizeAlpaca(in connectors.MarketEvent, maxStalenessMs int64) (connector
 		return connectors.MarketEvent{}, ErrInvalidEvent
 	}
 
-	return out, nil
-}
-
-func NormalizeFinnhub(in connectors.MarketEvent, maxStalenessMs int64) (connectors.MarketEvent, error) {
-	out, err := normalizeCommon(in, maxStalenessMs)
-	if err != nil {
-		return connectors.MarketEvent{}, err
-	}
-
-	// Current Finnhub websocket mapping emits trades only.
-	if out.EventType != "t" {
-		return connectors.MarketEvent{}, ErrInvalidEvent
-	}
 	return out, nil
 }
 
@@ -107,7 +92,7 @@ func normalizeEventExchange(source, rawExchange string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec":
+	case "alpaca", "nasdaq", "sec":
 		return "NASDAQ"
 	default:
 		return ""
@@ -122,7 +107,7 @@ func normalizeEventCurrency(source, rawCurrency string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "INR"
-	case "finnhub", "alpaca", "nasdaq", "sec":
+	case "alpaca", "nasdaq", "sec":
 		return "USD"
 	default:
 		return ""

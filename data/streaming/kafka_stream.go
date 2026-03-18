@@ -32,10 +32,13 @@ func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
 		writers:     make(map[string]*kafka.Writer),
 		codecs:      make(map[string]*goavro.Codec),
 		schemaIDs: map[string]int{
-			"trades": 1001,
-			"quotes": 1002,
-			"bars":   1003,
-			"meta":   1004,
+			"trades":   1001,
+			"quotes":   1002,
+			"bars":     1003,
+			"meta":     1004,
+			"snapshot": 1005,
+			"raw":      1006,
+			"invalid":  1007,
 		},
 	}
 }
@@ -43,6 +46,12 @@ func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
 func (k *KafkaStream) Publish(ctx context.Context, evt connectors.MarketEvent) error {
 	evt = normalizeKafkaEvent(evt)
 	channel := eventTypeTopic(evt.EventType)
+	return k.PublishToChannel(ctx, evt, channel)
+}
+
+func (k *KafkaStream) PublishToChannel(ctx context.Context, evt connectors.MarketEvent, channel string) error {
+	evt = normalizeKafkaEvent(evt)
+	channel = normalizeChannel(channel)
 	payload, err := k.encodeAvroConfluent(channel, evt)
 	if err != nil {
 		return err
@@ -90,10 +99,10 @@ func (k *KafkaStream) resolveTopic(evt connectors.MarketEvent, channel string) s
 	return fmt.Sprintf("%s.%s.%s", k.TopicPrefix, source, channel)
 }
 
-// CanonicalTopicsForSource returns the standard four topics for a market data source.
+// CanonicalTopicsForSource returns the standard topics for a market data source.
 // Example:
-// - finnhub -> market.finnhub.trades, market.finnhub.quotes, market.finnhub.bars, market.finnhub.meta
-// - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.bars,  market.alpaca.meta
+// - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.snapshot,  market.alpaca.bars,  market.alpaca.meta
+// - nse     -> market.nse.trades,     market.nse.quotes,     market.nse.snapshot,     market.nse.bars,     market.nse.meta
 // Note:
 // - SEC filing events are published by SEC engine to a dedicated topic:
 //   market.sec.filings (not part of this 4-topic market-data mapping).
@@ -105,8 +114,11 @@ func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
 	return []string{
 		fmt.Sprintf("%s.%s.trades", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.quotes", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.snapshot", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.bars", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.meta", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.raw", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.invalid", k.TopicPrefix, src),
 	}
 }
 
@@ -125,7 +137,7 @@ func (k *KafkaStream) writerForTopic(topic string) *kafka.Writer {
 		RequiredAcks:           kafka.RequireAll,
 		BatchSize:              1000,
 		BatchTimeout:           10 * time.Millisecond,
-		CompressionCodec:       kafka.Snappy,
+		Compression:            kafka.Snappy,
 		AllowAutoTopicCreation: true,
 		Async:                  true,
 	}
@@ -175,6 +187,7 @@ func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketE
 	}
 
 	record := map[string]any{
+		"instrument_id": evt.InstrumentID,
 		"symbol":       evt.Symbol,
 		"exchange":     evt.Exchange,
 		"source":       evt.Source,
@@ -228,6 +241,7 @@ func schemaForChannel(channel string) string {
 	  "name":"MarketEventV1",
 	  "namespace":"marketlens.avro",
 	  "fields":[
+	    {"name":"instrument_id","type":["null","string"],"default":null},
 	    {"name":"symbol","type":"string"},
 	    {"name":"exchange","type":"string"},
 	    {"name":"source","type":"string"},
@@ -246,6 +260,15 @@ func schemaForChannel(channel string) string {
 	}`
 }
 
+func normalizeChannel(channel string) string {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "trades", "quotes", "bars", "meta", "snapshot", "raw", "invalid":
+		return strings.ToLower(strings.TrimSpace(channel))
+	default:
+		return "meta"
+	}
+}
+
 func normalizeKafkaEvent(evt connectors.MarketEvent) connectors.MarketEvent {
 	evt.Symbol = strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	evt.Source = strings.ToLower(strings.TrimSpace(evt.Source))
@@ -261,31 +284,31 @@ func normalizeKafkaEvent(evt connectors.MarketEvent) connectors.MarketEvent {
 	}
 	evt.Exchange = strings.ToUpper(strings.TrimSpace(evt.Exchange))
 	if evt.Exchange == "" {
-		evt.Exchange = defaultExchangeForSource(evt.Source)
+		evt.Exchange = defaultExchangeForKafkaSource(evt.Source)
 	}
 	evt.Currency = strings.ToUpper(strings.TrimSpace(evt.Currency))
 	if evt.Currency == "" {
-		evt.Currency = defaultCurrencyForSource(evt.Source)
+		evt.Currency = defaultCurrencyForKafkaSource(evt.Source)
 	}
 	return evt
 }
 
-func defaultCurrencyForSource(source string) string {
+func defaultCurrencyForKafkaSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "INR"
-	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+	case "alpaca", "nasdaq", "sec", "economic":
 		return "USD"
 	default:
 		return ""
 	}
 }
 
-func defaultExchangeForSource(source string) string {
+func defaultExchangeForKafkaSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+	case "alpaca", "nasdaq", "sec", "economic":
 		return "NASDAQ"
 	default:
 		return ""
@@ -299,7 +322,7 @@ func exchangeForKafkaEvent(evt connectors.MarketEvent) string {
 	switch strings.ToLower(strings.TrimSpace(evt.Source)) {
 	case "nse":
 		return "NSE"
-	case "finnhub", "alpaca", "nasdaq", "sec", "fred":
+	case "alpaca", "nasdaq", "sec", "economic":
 		return "NASDAQ"
 	default:
 		return "UNKNOWN"

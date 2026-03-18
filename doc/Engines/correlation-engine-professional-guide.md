@@ -5,7 +5,12 @@
 - `GET /v1/correlation/rolling`
 
 ## Query Params
-- `symbols` (required; comma-separated, at least 2)
+- `symbols` (required unless `source=feature`; comma-separated, at least 2)
+- `source` (optional): `manual` (default) or `feature`
+- `feature_name` (optional when `source=feature`): lowercase snake_case feature id from `feature_store`
+- `feature_n` (optional when `source=feature`, default `20`): top feature-ranked symbols to resolve when `symbols` is omitted
+- `exchange` (optional when `source=feature`): exchange filter for feature-universe resolution
+- `currency` (optional when `source=feature`): currency filter for feature-universe resolution
 - `metric` (optional; currently only `price`, default `price`)
 - `period` (optional): `1m`, `3m`, `6m`, `1y`, `3y`, `5y`, `10y`, `ytd`, `max` (default `1y`)
 - `window` (rolling only; optional integer, default `60`, min `2`, max `1000`)
@@ -116,9 +121,22 @@ Response:
 }
 ```
 
+## Feature-Source Example
+Request:
+```http
+GET /v1/correlation?source=feature&feature_name=quality_score&feature_n=20&exchange=NASDAQ&currency=USD&period=1y
+```
+
+Rolling request:
+```http
+GET /v1/correlation/rolling?source=feature&feature_name=quality_score&symbols=NASDAQ:AAPL,NASDAQ:MSFT&period=1y&window=60
+```
+
 ## Notes
-- Uses `daily_prices` and ClickHouse `corrStable(...)`.
+- Uses `prices_daily` and ClickHouse `corrStable(...)`.
 - Correlations are computed from **daily returns** (`close / lag(close) - 1`), not raw prices.
 - Correlations are computed on overlapping dates only (`JOIN ... ON d`).
 - Matrix is symmetric and diagonal is initialized to `1.0`.
 - Rolling correlation uses windowed `corrStable(...) OVER (...)` per pair.
+- In `source=feature` mode, correlations are computed on aligned feature values from `feature_store` and response includes `sourceMode: "feature_store"`.
+- For feature mode, `feature_name` is used as the feature metric; if omitted, route falls back to `metric`.

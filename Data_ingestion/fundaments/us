@@ -1,0 +1,326 @@
+import requests
+import time
+from pymongo import MongoClient
+from datetime import datetime, UTC
+
+# --------------------------------
+# CONFIG
+# --------------------------------
+
+FINNHUB_KEY = "d6o2ejpr01qsfaqqp1dgd6o2ejpr01qsfaqqp1e0"
+BASE = "https://finnhub.io/api/v1"
+
+MAX_RETRIES = 5
+RATE_LIMIT_SLEEP = 1
+
+# --------------------------------
+# MongoDB
+# --------------------------------
+
+client = MongoClient("mongodb+srv://APA:Mohan2004@cluster0.0kmyjl5.mongodb.net/")
+db = client["market_data"]
+
+instruments = db["instruments"]
+
+fundamentals = db["fundamentals"]
+financials = db["financial_statements"]
+earnings = db["earnings"]
+ratios = db["ratios"]
+
+# --------------------------------
+# Indexes
+# --------------------------------
+
+fundamentals.create_index("instrument_id", unique=True)
+
+financials.create_index(
+    [("instrument_id",1),("report_date",1)],
+    unique=True
+)
+
+earnings.create_index(
+    [("instrument_id",1),("period",1)],
+    unique=True
+)
+
+ratios.create_index(
+    [("instrument_id",1),("date",1)],
+    unique=True
+)
+
+# --------------------------------
+# SAFE API CALL
+# --------------------------------
+
+def safe_request(endpoint, params):
+
+    retries = 0
+
+    while retries < MAX_RETRIES:
+
+        try:
+
+            r = requests.get(endpoint, params=params)
+
+            if r.status_code == 200:
+                return r.json()
+
+            if r.status_code == 429:
+                wait = 5 * (retries + 1)
+                print("Rate limit hit. Waiting", wait)
+                time.sleep(wait)
+                retries += 1
+                continue
+
+            print("API error:", r.text)
+            return None
+
+        except Exception as e:
+            print("Request failed:", e)
+            time.sleep(5)
+            retries += 1
+
+    return None
+
+
+# --------------------------------
+# API WRAPPERS
+# --------------------------------
+
+def get_profile(symbol):
+    return safe_request(
+        f"{BASE}/stock/profile2",
+        {"symbol": symbol, "token": FINNHUB_KEY}
+    )
+
+
+def get_metrics(symbol):
+    return safe_request(
+        f"{BASE}/stock/metric",
+        {"symbol": symbol, "metric": "all", "token": FINNHUB_KEY}
+    )
+
+
+def get_financials(symbol):
+    return safe_request(
+        f"{BASE}/stock/financials-reported",
+        {"symbol": symbol, "token": FINNHUB_KEY}
+    )
+
+
+def get_earnings(symbol):
+    return safe_request(
+        f"{BASE}/stock/earnings",
+        {"symbol": symbol, "token": FINNHUB_KEY}
+    )
+
+
+# --------------------------------
+# FUNDAMENTALS
+# --------------------------------
+
+def update_fundamentals(symbol, instrument_id):
+
+    if fundamentals.count_documents({"instrument_id": instrument_id}, limit=1):
+        print("Skipping fundamentals:", symbol)
+        return
+
+    data = get_profile(symbol)
+
+    if not data:
+        return
+
+    market_cap = data.get("marketCapitalization")
+
+    if market_cap:
+        market_cap = market_cap * 1_000_000
+
+    doc = {
+
+        "instrument_id": instrument_id,
+
+        "profile": {
+            "name": data.get("name"),
+            "ticker": data.get("ticker"),
+            "country": data.get("country"),
+            "currency": data.get("currency"),
+            "exchange": data.get("exchange"),
+            "sector": data.get("finnhubIndustry"),
+            "ipo_date": data.get("ipo"),
+            "logo": data.get("logo"),
+            "phone": data.get("phone"),
+            "website": data.get("weburl"),
+            "shares_outstanding": data.get("shareOutstanding"),
+            "market_cap": market_cap
+        },
+
+        "updated_at": datetime.now(UTC)
+    }
+
+    fundamentals.update_one(
+        {"instrument_id": instrument_id},
+        {"$set": doc},
+        upsert=True
+    )
+
+
+# --------------------------------
+# RATIOS
+# --------------------------------
+
+def update_ratios(symbol, instrument_id):
+
+    if ratios.count_documents({"instrument_id": instrument_id}, limit=1):
+        print("Skipping ratios:", symbol)
+        return
+
+    data = get_metrics(symbol)
+
+    if not data:
+        return
+
+    metric = data.get("metric", {})
+
+    doc = {
+
+        "instrument_id": instrument_id,
+        "date": datetime.now(UTC),
+        "metrics": metric,
+        "updated_at": datetime.now(UTC)
+    }
+
+    ratios.update_one(
+        {
+            "instrument_id": instrument_id,
+            "date": doc["date"]
+        },
+        {"$set": doc},
+        upsert=True
+    )
+
+
+# --------------------------------
+# EARNINGS
+# --------------------------------
+
+def update_earnings(symbol, instrument_id):
+
+    if earnings.count_documents({"instrument_id": instrument_id}, limit=1):
+        print("Skipping earnings:", symbol)
+        return
+
+    data = get_earnings(symbol)
+
+    if not data:
+        return
+
+    for e in data:
+
+        doc = {
+            "instrument_id": instrument_id,
+            "period": e.get("period"),
+            "actual_eps": e.get("actual"),
+            "estimate_eps": e.get("estimate"),
+            "surprise": e.get("surprise"),
+            "surprise_percent": e.get("surprisePercent"),
+            "updated_at": datetime.now(UTC)
+        }
+
+        earnings.update_one(
+            {
+                "instrument_id": instrument_id,
+                "period": doc["period"]
+            },
+            {"$set": doc},
+            upsert=True
+        )
+
+
+# --------------------------------
+# FINANCIAL STATEMENTS
+# --------------------------------
+
+def update_financials(symbol, instrument_id):
+
+    if financials.count_documents({"instrument_id": instrument_id}, limit=1):
+        print("Skipping financials:", symbol)
+        return
+
+    data = get_financials(symbol)
+
+    if not data:
+        return
+
+    reports = data.get("data", [])
+
+    for r in reports:
+
+        year = r.get("year")
+        quarter = r.get("quarter")
+
+        report_date = r.get("reportDate")
+        period = r.get("period")
+
+        if not report_date:
+            if quarter and quarter > 0:
+                report_date = f"{year}-Q{quarter}"
+            else:
+                report_date = f"{year}-FY"
+
+        if not period:
+            if quarter and quarter > 0:
+                period = f"Q{quarter}"
+            else:
+                period = "FY"
+
+        doc = {
+
+            "instrument_id": instrument_id,
+            "report_date": report_date,
+            "period": period,
+            "year": year,
+            "quarter": quarter,
+
+            "income_statement": r.get("report", {}).get("ic"),
+            "balance_sheet": r.get("report", {}).get("bs"),
+            "cash_flow": r.get("report", {}).get("cf"),
+
+            "updated_at": datetime.now(UTC)
+        }
+
+        financials.update_one(
+            {
+                "instrument_id": instrument_id,
+                "report_date": report_date
+            },
+            {"$set": doc},
+            upsert=True
+        )
+
+
+# --------------------------------
+# MAIN PIPELINE
+# --------------------------------
+
+def run():
+
+    stocks = list(instruments.find({"asset_class": "Equity"}))
+
+    print("Total stocks:", len(stocks))
+
+    for inst in stocks:
+
+        symbol = inst["symbol"]
+        instrument_id = inst["instrument_id"]
+
+        print("\nProcessing:", symbol)
+
+        update_fundamentals(symbol, instrument_id)
+        update_ratios(symbol, instrument_id)
+        update_earnings(symbol, instrument_id)
+        update_financials(symbol, instrument_id)
+
+        time.sleep(RATE_LIMIT_SLEEP)
+
+
+run()
