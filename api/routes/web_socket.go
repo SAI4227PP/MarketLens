@@ -591,6 +591,7 @@ func heatmapDeltaPayloadFromRedis(provider string, msg map[string]any) (WSMessag
 		"timestamp":  deltaTimestamp,
 		"data":       deltaRows,
 	}
+	out["impact_max"] = annotateHeatmapDeltaImpact(deltaRows)
 	if scope := strings.TrimSpace(asString(msg["scope"])); scope != "" {
 		out["scope"] = scope
 	}
@@ -707,6 +708,9 @@ func wsMessageImpact(msg WSMessage) float64 {
 	if !ok || len(data) == 0 {
 		return 0
 	}
+	if v, ok := data["impact_max"]; ok {
+		return asFloat64(v)
+	}
 	rows, ok := asMapSlice(data["data"])
 	if !ok || len(rows) == 0 {
 		return 0
@@ -722,10 +726,33 @@ func wsMessageImpact(msg WSMessage) float64 {
 }
 
 func heatmapDeltaRowImpact(row map[string]any) float64 {
+	if v, ok := row["impact"]; ok {
+		return asFloat64(v)
+	}
 	if asBoolAny(row["deleted"]) {
 		return 999
 	}
 	return math.Abs(asFloat64(row["p_change"]))
+}
+
+func annotateHeatmapDeltaImpact(rows []map[string]any) float64 {
+	maxImpact := 0.0
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		impact := 0.0
+		if asBoolAny(row["deleted"]) {
+			impact = 999
+		} else {
+			impact = math.Abs(asFloat64(row["p_change"]))
+		}
+		row["impact"] = impact
+		if impact > maxImpact {
+			maxImpact = impact
+		}
+	}
+	return maxImpact
 }
 
 func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream string, pending *[]WSMessage) error {

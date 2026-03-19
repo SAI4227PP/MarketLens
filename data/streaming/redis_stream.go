@@ -1326,8 +1326,9 @@ func (r *RedisStream) queueHeatmapReplay(ctx context.Context, pipe redis.Pipelin
 		return
 	}
 	pipe.XAdd(ctx, &redis.XAddArgs{
-		Stream:       heatmapReplayStreamKey(channel),
-		MaxLenApprox: heatmapReplayMaxLen,
+		Stream: heatmapReplayStreamKey(channel),
+		MaxLen: heatmapReplayMaxLen,
+		Approx: true,
 		Values: map[string]any{
 			"payload": payload,
 		},

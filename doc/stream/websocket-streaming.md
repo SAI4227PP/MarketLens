@@ -34,7 +34,7 @@ Timeout behavior by stream:
 Backpressure behavior:
 - `ticks` and `candles` use latest-wins draining under burst load.
 - Heatmap uses seq-based stale filtering (`seq <= lastSeq` dropped per scope/key).
-- When heatmap pending queue is full, server keeps higher-impact updates and drops lower-impact ones (`abs(p_change)`, deletions highest).
+- When heatmap pending queue is full, server keeps higher-impact updates and drops lower-impact ones (`abs(p_change)`, deletions highest).`r`n- Heatmap delta envelopes include `impact_max` and each row may include `impact` (used by WS priority dropping).
 
 ## Message Format
 Live updates use typed envelope:
@@ -77,7 +77,7 @@ Heatmap delta sample:
 ```
 
 Compatibility notes:
-- Frontend should track `lastSeq` per delta scope/key and ignore deltas where `seq <= lastSeq`.
+- Frontend should track `lastSeq` per delta scope/key and ignore deltas where `seq <= lastSeq`.`r`n- Frontend should ignore unknown delta metadata fields (for example `impact_max`, row-level `impact`) and only apply business fields it needs.
 
 ## Batching
 Live update streams (`ticks`, `candles`, `heatmap`) are batched:
@@ -152,4 +152,5 @@ Notes:
 ## Notes
 - Heatmap updates are Redis pub/sub backed with Redis Stream replay buffers for reconnect gap coverage.
 - Kafka market processor must be running for fresh heatmap data.
+
 
