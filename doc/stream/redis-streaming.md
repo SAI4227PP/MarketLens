@@ -23,6 +23,7 @@ For `NIFTY 50` (`NIFTY_50`):
 ## Heatmap Pub/Sub Channels
 - Per index: `heatmap:index:<INDEX_KEY>` (example `heatmap:index:NIFTY_50`)
 - Global channel: `heatmap:global`
+- Per sector: `heatmap:sector:<SECTOR_KEY>`
 
 ## Heatmap Replay Streams
 Redis stream replay buffers are maintained per channel:
@@ -112,6 +113,7 @@ Sample response:
 {
   "stream": "market_ws",
   "metrics": {
+    "ws_active_connections": 45,
     "ws_connections_total": 120,
     "ws_disconnects_total": 113,
     "ws_errors_total": 4,
@@ -120,12 +122,22 @@ Sample response:
   }
 }
 ```
-
 ## WebSocket Delivery Behavior
+- Heatmap subscription scopes:
+  - `/global` -> `heatmap:global`
+  - `/index/<INDEX>` -> `heatmap:index:<INDEX_KEY>`
+  - `/sector/<SECTOR>` -> `heatmap:sector:<SECTOR_KEY>`
 - Indexed stream: sends `snapshot` once, then prefers `delta_batch` from pub/sub (`heatmap_delta_batch` websocket message).
 - `delta_batch` is produced by `HeatmapEngine.IngestRecordWithDeltas(...)` and forwarded by Redis.
 - Sector view is built globally (merged across all latest indexes) and served from `heatmap:sector:ALL`.
 - Indexed fallback: if `delta_batch` is missing, fallback is `LatestHeatmapViews(...)`.
 - Global stream consumes `heatmap:global`; sector streams consume `heatmap:sector:<SECTOR_KEY>`.
+- WebSocket layer drops stale/duplicate heatmap deltas by seq per delta scope/key.
 - Live streams are batched in websocket layer (100ms / 64 max) before send.
+- WebSocket does not merge/coalesce symbol deltas; merge/coalesce is owned upstream (engine/consumer/Redis publish path).
+- Active websocket connections are capped (`20000`); above limit returns `503 Too many connections`.
+- Per-connection pending queue is capped (`1000`); overflow is treated as slow client and connection is dropped.
+- Write-timeout handling:
+  - heatmap: timeout-dropped message closes connection to force reconnect/resync.
+  - ticks/candles: timeout-dropped message is best-effort dropped and stream continues.
 

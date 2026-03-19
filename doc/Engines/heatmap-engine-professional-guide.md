@@ -147,7 +147,7 @@ Pipeline summary:
    - per-index snapshot/summary/delta
    - global sectors (`heatmap:sector:ALL`)
    - pub/sub channel updates (`heatmap:*`)
-5. WebSocket heatmap stream sends snapshot first, then delta batches.
+5. WebSocket heatmap stream sends snapshot first, then forwards delta batches (stale-seq guard + batching only; no WS-side symbol merge/coalesce). Supports `/global`, `/index/<INDEX>`, and `/sector/<SECTOR>` topics, with active-connection and per-client pending-queue guards.
 
 ---
 
@@ -194,3 +194,4 @@ if (msg.type === "delta_batch") {
   - Soft-capped best-candidate heap per symbol to control memory growth.
   - Pointer reuse for `globalTiles` entries to reduce GC churn.
 - For horizontal scale, treat Redis payloads as source of truth for clients and ensure frontend applies sequence guards.
+

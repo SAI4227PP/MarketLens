@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,11 +25,14 @@ const (
 	defaultMarketStreamMode     = "ticks"
 	defaultMarketInterval       = "1m"
 	defaultMarketSnapshotLimit  = 200
+	maxWSActiveConnections      = 20000
 	wsWriteTimeout              = 2 * time.Second
 	wsPingInterval              = 30 * time.Second
 	wsPingTimeout               = 5 * time.Second
 	wsBatchInterval             = 100 * time.Millisecond
 	wsBatchMax                  = 64
+	wsPendingHardLimit          = 1000
+	wsHeatmapSubBuffer          = 4096
 	heatmapDeltaCoalesceWindow  = 50 * time.Millisecond
 	wsWriteTimeoutDropThreshold = 3
 )
@@ -36,6 +40,7 @@ const (
 var (
 	marketWSRedisMu     sync.Mutex
 	marketWSRedisByConn = map[string]*streaming.RedisStream{}
+	wsActiveConnections int64
 	wsConnections       int64
 	wsDisconnects       int64
 	wsErrors            int64
@@ -43,9 +48,15 @@ var (
 	wsSlowClientDrops   int64
 	wsWriteStateMu      sync.Mutex
 	wsWriteTimeouts     = map[*websocket.Conn]int{}
+	wsJSONBufferPool    = sync.Pool{
+		New: func() any {
+			return &bytes.Buffer{}
+		},
+	}
 )
 
 var errWSSlowClient = errors.New("slow websocket client")
+var errWSWriteTimeoutDropped = errors.New("websocket write timeout: message dropped")
 
 type WSMessage struct {
 	Type     string `json:"type"`
@@ -70,6 +81,17 @@ type heatmapSubscription struct {
 }
 
 func MarketStreamWebSocketHandler(w http.ResponseWriter, r *http.Request) {
+	if !tryAcquireWSConnectionSlot() {
+		http.Error(w, "Too many connections", http.StatusServiceUnavailable)
+		return
+	}
+	releasedSlot := false
+	defer func() {
+		if !releasedSlot {
+			releaseWSConnectionSlot()
+		}
+	}()
+
 	provider := parseMarketProvider(r.URL.Query().Get("provider"))
 	streamMode := parseMarketStreamMode(r.URL.Query().Get("stream"))
 	interval := parseMarketInterval(r.URL.Query().Get("interval"))
@@ -87,8 +109,10 @@ func MarketStreamWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	releasedSlot = true
 	atomic.AddInt64(&wsConnections, 1)
 	defer func() {
+		releaseWSConnectionSlot()
 		atomic.AddInt64(&wsDisconnects, 1)
 		clearWSWriteState(conn)
 		_ = conn.Close(websocket.StatusNormalClosure, "closed")
@@ -153,10 +177,26 @@ func streamTicks(
 				_ = flushWSBatch(ctx, conn, provider, "ticks", &pending)
 				return
 			}
+			// Latest-wins under bursty upstream rates.
+			for {
+				select {
+				case newer, ok := <-updates:
+					if !ok {
+						_ = flushWSBatch(ctx, conn, provider, "ticks", &pending)
+						return
+					}
+					evt = newer
+				default:
+					goto appendTick
+				}
+			}
+		appendTick:
 			if source != "" && strings.ToLower(strings.TrimSpace(evt.Source)) != source {
 				continue
 			}
-			pending = append(pending, tickUpdatePayload(provider, evt))
+			if err := appendWSMessageWithLimit(&pending, tickUpdatePayload(provider, evt), "ticks"); err != nil {
+				return
+			}
 			if len(pending) < wsBatchMax {
 				continue
 			}
@@ -210,7 +250,23 @@ func streamCandles(
 				_ = flushWSBatch(ctx, conn, provider, "candles", &pending)
 				return
 			}
-			pending = append(pending, candleUpdatePayload(provider, row))
+			// Latest-wins under bursty upstream rates.
+			for {
+				select {
+				case newer, ok := <-updates:
+					if !ok {
+						_ = flushWSBatch(ctx, conn, provider, "candles", &pending)
+						return
+					}
+					row = newer
+				default:
+					goto appendCandle
+				}
+			}
+		appendCandle:
+			if err := appendWSMessageWithLimit(&pending, candleUpdatePayload(provider, row), "candles"); err != nil {
+				return
+			}
 			if len(pending) < wsBatchMax {
 				continue
 			}
@@ -229,14 +285,16 @@ func streamHeatmap(
 	sub heatmapSubscription,
 	includeSnapshot bool,
 ) {
+	scope := strings.ToLower(strings.TrimSpace(sub.Scope))
+	isIndexScope := scope == "index"
 	subscribeKey := "GLOBAL"
-	switch strings.ToLower(strings.TrimSpace(sub.Scope)) {
+	switch scope {
 	case "index":
 		subscribeKey = sub.Index
 	case "sector":
 		subscribeKey = "SECTOR:" + sub.Sector
 	}
-	updates, cancel, err := redisStream.SubscribeHeatmap(ctx, subscribeKey, 1024)
+	updates, cancel, err := redisStream.SubscribeHeatmap(ctx, subscribeKey, wsHeatmapSubBuffer)
 	if err != nil {
 		atomic.AddInt64(&wsErrors, 1)
 		log.Printf("market stream ws subscribe failed provider=%s stream=heatmap scope=%s topic=%s: %v", provider, sub.Scope, sub.Topic, err)
@@ -253,18 +311,18 @@ func streamHeatmap(
 	batchTicker := time.NewTicker(heatmapDeltaCoalesceWindow)
 	defer batchTicker.Stop()
 	pending := make([]WSMessage, 0, wsBatchMax)
-	deltaMerger := newHeatmapGlobalDeltaMerger()
+	lastSeqByKey := make(map[string]int64, 8)
 	flushPending := func() error {
-		if merged, ok := deltaMerger.Flush(provider); ok {
-			pending = append(pending, merged)
-		}
 		return flushWSBatch(ctx, conn, provider, "heatmap", &pending)
 	}
 	appendHeatmapMessage := func(msg map[string]any) error {
-		if strings.EqualFold(sub.Scope, "index") {
+		if isIndexScope {
 			if deltaMsg, ok := heatmapDeltaPayloadFromRedis(provider, msg); ok {
-				if !deltaMerger.Merge(deltaMsg) {
-					pending = append(pending, deltaMsg)
+				if isStaleHeatmapDelta(deltaMsg, lastSeqByKey) {
+					return nil
+				}
+				if err := appendWSMessageWithLimit(&pending, deltaMsg, "heatmap"); err != nil {
+					return err
 				}
 				if len(pending) >= wsBatchMax {
 					if err := flushPending(); err != nil {
@@ -273,24 +331,29 @@ func streamHeatmap(
 				}
 				return nil
 			}
-			bundle, berr := redisStream.LatestHeatmapViews(ctx, sub.Index)
-			if berr != nil {
-				return nil
+			// Backward compatibility: forward non-delta payloads directly.
+			// Avoid extra Redis roundtrip on every non-delta message.
+			if err := appendWSMessageWithLimit(&pending, heatmapUpdatePayload(provider, msg), "heatmap"); err != nil {
+				return err
 			}
-			pending = append(pending, heatmapUpdatePayload(provider, bundle))
 			if len(pending) >= wsBatchMax {
-				if err := flushWSBatch(ctx, conn, provider, "heatmap", &pending); err != nil {
+				if err := flushPending(); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
 		if deltaMsg, ok := heatmapDeltaPayloadFromRedis(provider, msg); ok {
-			if !deltaMerger.Merge(deltaMsg) {
-				pending = append(pending, deltaMsg)
+			if isStaleHeatmapDelta(deltaMsg, lastSeqByKey) {
+				return nil
+			}
+			if err := appendWSMessageWithLimit(&pending, deltaMsg, "heatmap"); err != nil {
+				return err
 			}
 		} else {
-			pending = append(pending, heatmapUpdatePayload(provider, msg))
+			if err := appendWSMessageWithLimit(&pending, heatmapUpdatePayload(provider, msg), "heatmap"); err != nil {
+				return err
+			}
 		}
 		if len(pending) >= wsBatchMax {
 			if err := flushPending(); err != nil {
@@ -337,15 +400,6 @@ func MarketStreamMetricsHandler(w http.ResponseWriter, r *http.Request) {
 		"stream":  "market_ws",
 		"metrics": MarketWSMetrics(),
 	})
-}
-
-func writeHeatmapUpdate(ctx context.Context, conn *websocket.Conn, provider string, row map[string]any) error {
-	payload := heatmapUpdatePayload(provider, row)
-	if err := writeJSONWithTimeout(ctx, conn, payload); err != nil {
-		return err
-	}
-	atomic.AddInt64(&heatmapUpdatesSent, 1)
-	return nil
 }
 
 func tickUpdatePayload(provider string, evt connectors.MarketEvent) WSMessage {
@@ -538,6 +592,15 @@ func heatmapDeltaPayloadFromRedis(provider string, msg map[string]any) (WSMessag
 		"data":       deltaRows,
 		"deltas":     deltaRows,
 	}
+	if scope := strings.TrimSpace(asString(msg["scope"])); scope != "" {
+		out["scope"] = scope
+	}
+	if sector := strings.TrimSpace(asString(msg["sector"])); sector != "" {
+		out["sector"] = sector
+	}
+	if changed := strings.TrimSpace(asString(msg["changed_index"])); changed != "" {
+		out["changed_index"] = changed
+	}
 	if ttl := int64(asFloat64(msg["ttl_sec"])); ttl > 0 {
 		out["ttl_sec"] = ttl
 	}
@@ -549,156 +612,44 @@ func heatmapDeltaPayloadFromRedis(provider string, msg map[string]any) (WSMessag
 	}, true
 }
 
-type heatmapGlobalDeltaMerger struct {
-	rowsBySymbol map[string]map[string]any
-	meta         map[string]any
-}
-
-func newHeatmapGlobalDeltaMerger() *heatmapGlobalDeltaMerger {
-	return &heatmapGlobalDeltaMerger{
-		rowsBySymbol: make(map[string]map[string]any, 64),
-		meta:         make(map[string]any, 12),
-	}
-}
-
-func (m *heatmapGlobalDeltaMerger) Merge(msg WSMessage) bool {
+func isStaleHeatmapDelta(msg WSMessage, lastSeqByKey map[string]int64) bool {
 	data, ok := msg.Data.(map[string]any)
 	if !ok {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(asString(data["type"])), "global_delta") {
+	seq := int64(asFloat64(data["seq"]))
+	if seq <= 0 {
 		return false
 	}
-	rows, ok := asMapSlice(data["data"])
-	if !ok || len(rows) == 0 {
+	key := heatmapDeltaSeqKey(data)
+	if key == "" {
 		return false
 	}
-	for _, row := range rows {
-		symbol := strings.ToUpper(strings.TrimSpace(asString(row["symbol"])))
-		if symbol == "" {
-			continue
-		}
-		existing := m.rowsBySymbol[symbol]
-		if existing == nil || asBoolAny(row["deleted"]) {
-			m.rowsBySymbol[symbol] = map[string]any{
-				"symbol":  symbol,
-				"deleted": asBoolAny(row["deleted"]),
-			}
-			if !asBoolAny(row["deleted"]) {
-				if v, has := row["last_price"]; has {
-					m.rowsBySymbol[symbol]["last_price"] = v
-				}
-				if v, has := row["p_change"]; has {
-					m.rowsBySymbol[symbol]["p_change"] = v
-				}
-				if v, has := row["color_bucket"]; has {
-					m.rowsBySymbol[symbol]["color_bucket"] = v
-				}
-			}
-			continue
-		}
-		if asBoolAny(existing["deleted"]) && !asBoolAny(row["deleted"]) {
-			existing["deleted"] = false
-		}
-		if v, has := row["last_price"]; has {
-			existing["last_price"] = v
-		}
-		if v, has := row["p_change"]; has {
-			existing["p_change"] = v
-		}
-		if v, has := row["color_bucket"]; has {
-			existing["color_bucket"] = v
-		}
+	if prev := lastSeqByKey[key]; prev > 0 && seq <= prev {
+		return true
 	}
-	if len(m.rowsBySymbol) == 0 {
-		return false
-	}
-	m.mergeMetaField("index_key", data["index_key"], false)
-	m.mergeMetaField("index_name", data["index_name"], false)
-	m.mergeMetaField("type", "global_delta", false)
-	m.mergeMetaField("index", data["index"], false)
-	m.mergeMetaField("version", int64(asFloat64(data["version"])), true)
-	m.mergeMetaField("updated_at", int64(asFloat64(data["updated_at"])), true)
-	m.mergeMetaField("seq", int64(asFloat64(data["seq"])), true)
-	m.mergeMetaField("timestamp", int64(asFloat64(data["timestamp"])), true)
-	m.mergeMetaField("ttl_sec", int64(asFloat64(data["ttl_sec"])), true)
-	return true
+	lastSeqByKey[key] = seq
+	return false
 }
 
-func (m *heatmapGlobalDeltaMerger) mergeMetaField(key string, value any, maxInt bool) {
-	if key == "" || value == nil {
-		return
+func heatmapDeltaSeqKey(data map[string]any) string {
+	deltaType := strings.ToLower(strings.TrimSpace(asString(data["type"])))
+	if deltaType == "" {
+		deltaType = "delta_batch"
 	}
-	if maxInt {
-		next := int64(asFloat64(value))
-		if next <= 0 {
-			return
-		}
-		prev := int64(asFloat64(m.meta[key]))
-		if next > prev {
-			m.meta[key] = next
-		}
-		return
+	scope := strings.ToLower(strings.TrimSpace(asString(data["scope"])))
+	if scope == "sector" {
+		sector := strings.ToUpper(strings.TrimSpace(asString(data["sector"])))
+		return deltaType + "|SECTOR|" + sector
 	}
-	if s, ok := value.(string); ok {
-		if strings.TrimSpace(s) == "" {
-			return
-		}
-		m.meta[key] = s
-		return
+	index := strings.ToUpper(strings.TrimSpace(asString(data["index"])))
+	if index == "" {
+		index = strings.ToUpper(strings.TrimSpace(asString(data["index_name"])))
 	}
-	if m.meta[key] == nil {
-		m.meta[key] = value
+	if index == "" {
+		index = strings.ToUpper(strings.TrimSpace(asString(data["index_key"])))
 	}
-}
-
-func (m *heatmapGlobalDeltaMerger) Flush(provider string) (WSMessage, bool) {
-	if len(m.rowsBySymbol) == 0 {
-		return WSMessage{}, false
-	}
-	rows := make([]map[string]any, 0, len(m.rowsBySymbol))
-	for _, row := range m.rowsBySymbol {
-		rows = append(rows, row)
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		ii := heatmapDeltaRowImpact(rows[i])
-		ij := heatmapDeltaRowImpact(rows[j])
-		if ii == ij {
-			return strings.ToUpper(strings.TrimSpace(asString(rows[i]["symbol"]))) <
-				strings.ToUpper(strings.TrimSpace(asString(rows[j]["symbol"])))
-		}
-		return ii > ij
-	})
-
-	out := map[string]any{
-		"type":  "global_delta",
-		"index": "GLOBAL",
-		"data":  rows,
-	}
-	for k, v := range m.meta {
-		out[k] = v
-	}
-	out["deltas"] = rows
-
-	for k := range m.rowsBySymbol {
-		delete(m.rowsBySymbol, k)
-	}
-	for k := range m.meta {
-		delete(m.meta, k)
-	}
-	return WSMessage{
-		Type:     "heatmap_delta_batch",
-		Stream:   "heatmap",
-		Provider: provider,
-		Data:     out,
-	}, true
-}
-
-func heatmapDeltaRowImpact(row map[string]any) float64 {
-	if asBoolAny(row["deleted"]) {
-		return 999
-	}
-	return math.Abs(asFloat64(row["p_change"]))
+	return deltaType + "|" + index
 }
 
 func asMapSlice(v any) ([]map[string]any, bool) {
@@ -720,6 +671,64 @@ func asMapSlice(v any) ([]map[string]any, bool) {
 	}
 }
 
+func appendWSMessageWithLimit(pending *[]WSMessage, msg WSMessage, stream string) error {
+	if pending == nil {
+		return nil
+	}
+	if len(*pending) >= wsPendingHardLimit {
+		// Keep higher-impact heatmap deltas under pressure; for other streams treat as slow client.
+		if strings.EqualFold(stream, "heatmap") {
+			minIdx := -1
+			minImpact := math.MaxFloat64
+			for i := range *pending {
+				impact := wsMessageImpact((*pending)[i])
+				if impact < minImpact {
+					minImpact = impact
+					minIdx = i
+				}
+			}
+			incoming := wsMessageImpact(msg)
+			if minIdx >= 0 && incoming > minImpact {
+				(*pending)[minIdx] = msg
+			}
+			return nil
+		}
+		atomic.AddInt64(&wsSlowClientDrops, 1)
+		return errWSSlowClient
+	}
+	*pending = append(*pending, msg)
+	return nil
+}
+
+func wsMessageImpact(msg WSMessage) float64 {
+	if !strings.EqualFold(msg.Stream, "heatmap") {
+		return 0
+	}
+	data, ok := msg.Data.(map[string]any)
+	if !ok || len(data) == 0 {
+		return 0
+	}
+	rows, ok := asMapSlice(data["data"])
+	if !ok || len(rows) == 0 {
+		return 0
+	}
+	maxImpact := 0.0
+	for _, row := range rows {
+		impact := heatmapDeltaRowImpact(row)
+		if impact > maxImpact {
+			maxImpact = impact
+		}
+	}
+	return maxImpact
+}
+
+func heatmapDeltaRowImpact(row map[string]any) float64 {
+	if asBoolAny(row["deleted"]) {
+		return 999
+	}
+	return math.Abs(asFloat64(row["p_change"]))
+}
+
 func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream string, pending *[]WSMessage) error {
 	if pending == nil || len(*pending) == 0 {
 		return nil
@@ -728,6 +737,14 @@ func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream st
 	*pending = (*pending)[:0]
 	if len(batch) == 1 {
 		if err := writeJSONWithTimeout(ctx, conn, batch[0]); err != nil {
+			if errors.Is(err, errWSWriteTimeoutDropped) {
+				if strings.EqualFold(stream, "heatmap") {
+					atomic.AddInt64(&wsSlowClientDrops, 1)
+					return errWSSlowClient
+				}
+				// For non-heatmap streams we allow best-effort drops.
+				return nil
+			}
 			return err
 		}
 		if isHeatmapWSMessageType(batch[0].Type) {
@@ -743,6 +760,14 @@ func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream st
 		Data:     batch,
 	}
 	if err := writeJSONWithTimeout(ctx, conn, payload); err != nil {
+		if errors.Is(err, errWSWriteTimeoutDropped) {
+			if strings.EqualFold(stream, "heatmap") {
+				atomic.AddInt64(&wsSlowClientDrops, 1)
+				return errWSSlowClient
+			}
+			// For non-heatmap streams we allow best-effort drops.
+			return nil
+		}
 		return err
 	}
 	if strings.EqualFold(stream, "heatmap") {
@@ -766,14 +791,6 @@ func isHeatmapWSMessageType(t string) bool {
 	default:
 		return false
 	}
-}
-
-func writeTickUpdate(ctx context.Context, conn *websocket.Conn, provider string, evt connectors.MarketEvent) error {
-	return writeJSONWithTimeout(ctx, conn, tickUpdatePayload(provider, evt))
-}
-
-func writeCandleUpdate(ctx context.Context, conn *websocket.Conn, provider string, row map[string]any) error {
-	return writeJSONWithTimeout(ctx, conn, candleUpdatePayload(provider, row))
 }
 
 func writeInitialSnapshot(
@@ -875,7 +892,7 @@ func writeInitialSnapshot(
 func writeJSONWithTimeout(parent context.Context, conn *websocket.Conn, payload any) error {
 	writeCtx, cancel := context.WithTimeout(parent, wsWriteTimeout)
 	defer cancel()
-	body, err := json.Marshal(payload)
+	body, err := encodeJSONPayload(payload)
 	if err != nil {
 		atomic.AddInt64(&wsErrors, 1)
 		return err
@@ -887,13 +904,31 @@ func writeJSONWithTimeout(parent context.Context, conn *websocket.Conn, payload 
 				atomic.AddInt64(&wsSlowClientDrops, 1)
 				return errWSSlowClient
 			}
-			// Drop this message and keep stream alive until timeout threshold is reached.
-			return nil
+			// Signal caller that this specific message was dropped due to write timeout.
+			return errWSWriteTimeoutDropped
 		}
 		return err
 	}
 	resetWSWriteTimeout(conn)
 	return nil
+}
+
+func encodeJSONPayload(payload any) ([]byte, error) {
+	buf := wsJSONBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer wsJSONBufferPool.Put(buf)
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out, nil
 }
 
 func startMarketWSHeartbeat(ctx context.Context, conn *websocket.Conn) {
@@ -949,12 +984,29 @@ func getMarketWSRedisStream(provider string) *streaming.RedisStream {
 
 func MarketWSMetrics() map[string]int64 {
 	return map[string]int64{
+		"ws_active_connections":      atomic.LoadInt64(&wsActiveConnections),
 		"ws_connections_total":       atomic.LoadInt64(&wsConnections),
 		"ws_disconnects_total":       atomic.LoadInt64(&wsDisconnects),
 		"ws_errors_total":            atomic.LoadInt64(&wsErrors),
 		"heatmap_updates_sent_total": atomic.LoadInt64(&heatmapUpdatesSent),
 		"ws_slow_client_drops_total": atomic.LoadInt64(&wsSlowClientDrops),
 	}
+}
+
+func tryAcquireWSConnectionSlot() bool {
+	for {
+		current := atomic.LoadInt64(&wsActiveConnections)
+		if current >= maxWSActiveConnections {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&wsActiveConnections, current, current+1) {
+			return true
+		}
+	}
+}
+
+func releaseWSConnectionSlot() {
+	atomic.AddInt64(&wsActiveConnections, -1)
 }
 
 func markWSWriteTimeout(conn *websocket.Conn) int {

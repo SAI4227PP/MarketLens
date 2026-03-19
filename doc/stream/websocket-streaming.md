@@ -14,13 +14,27 @@
   - `/index/<INDEX_NAME>` (example `/index/NIFTY 50`)
 - `snapshot`: `true|false` (default `true`)
 - `interval`: candles interval
+- `include_final`: candles only (`true|false`)
+- `snapshot_limit`: ticks/candles snapshot size (bounded by server)
 
 ## Runtime Behavior
+- Active connection cap: `20000` (above this returns `503`)
 - Write timeout per message: `2s`
 - Heartbeat ping: every `30s` (`5s` ping timeout)
 - Read pump enabled to detect dead clients and close stream loop
-- Blocking select loops (no busy-spin loop)
-- Slow-client drop threshold: 3 consecutive write timeouts
+- Slow-client timeout threshold: `3` consecutive write timeouts
+- Pending queue hard limit per connection: `1000` messages
+- Heatmap Redis subscription buffer: `4096`
+- Batching enabled for all streams (`ticks`, `candles`, `heatmap`)
+
+Timeout behavior by stream:
+- `heatmap`: timeout-dropped message closes connection so client reconnects/resyncs.
+- `ticks`/`candles`: timeout-dropped message is best-effort dropped; stream continues.
+
+Backpressure behavior:
+- `ticks` and `candles` use latest-wins draining under burst load.
+- Heatmap uses seq-based stale filtering (`seq <= lastSeq` dropped per scope/key).
+- When heatmap pending queue is full, server keeps higher-impact updates and drops lower-impact ones (`abs(p_change)`, deletions highest).
 
 ## Message Format
 Live updates use typed envelope:
@@ -35,7 +49,7 @@ Live updates use typed envelope:
 
 Heatmap uses snapshot + delta sync flow:
 1. `snapshot` once on connect
-2. `heatmap_delta_batch` for live updates (engine-generated sparse deltas, skipped on first ingest until baseline snapshot exists; delta rows are impact-prioritized by `abs(p_change)`)
+2. `heatmap_delta_batch` for live updates (engine-generated sparse deltas; rows impact-prioritized by `abs(p_change)`)
 
 Heatmap delta sample:
 ```json
@@ -57,15 +71,17 @@ Heatmap delta sample:
       { "symbol": "INFY", "p_change": 1.2, "color_bucket": "green" },
       { "symbol": "RELIANCE", "last_price": 2501.0 },
       { "symbol": "OLDCO", "deleted": true }
+    ],
+    "deltas": [
+      { "symbol": "INFY", "p_change": 1.2, "color_bucket": "green" }
     ]
   }
 }
 ```
 
-Compatibility note:
-- Server also includes `deltas` as an alias of `data` in this envelope for backward compatibility.
-- Frontend should track `lastSeq` per index and ignore deltas where `seq <= lastSeq`.
-- On reconnect, reset `lastSeq` from snapshot `data.snapshot.seq`.
+Compatibility notes:
+- Server includes `deltas` as an alias of `data` in heatmap delta envelopes.
+- Frontend should track `lastSeq` per delta scope/key and ignore deltas where `seq <= lastSeq`.
 
 ## Batching
 Live update streams (`ticks`, `candles`, `heatmap`) are batched:
@@ -89,13 +105,13 @@ When batch size > 1, websocket sends:
 If exactly one pending message exists, server sends single-message envelope (not a batch wrapper).
 
 ## Encoding Path
-WebSocket writes use pre-encoded JSON:
-- `json.Marshal(payload)`
+WebSocket writes use pre-encoded JSON via pooled buffers:
+- `encodeJSONPayload(payload)`
+- `json.NewEncoder(buffer)` with `sync.Pool`
 - `conn.Write(..., websocket.MessageText, bytes)`
 
-This replaces per-write `wsjson.Write` allocations.
-
 ## Observability
+- `ws_active_connections`
 - `ws_connections_total`
 - `ws_disconnects_total`
 - `ws_errors_total`
@@ -114,16 +130,15 @@ GET /v1/ws/market/metrics
 2. Subscribe `heatmap:index:<INDEX_KEY>`.
 3. Read recent replay deltas from Redis Stream buffer (`XREVRANGE`) and send them first.
 4. Prefer wrapped `delta_batch` from live pub/sub and send `heatmap_delta_batch`.
-5. If `delta_batch` is missing, fallback to `LatestHeatmapViews(...)`.
+5. If payload is non-delta (legacy shape), forward as `heatmap_update`.
 
-### All-Indices Heatmap
+### Global Heatmap
 `/v1/ws/market/stream?provider=nse&stream=heatmap`
-1. Send initial all-index sectors snapshot.
+1. Send initial global sectors snapshot.
 2. Subscribe `heatmap:global`.
 3. Read recent replay deltas from Redis Stream buffer (`XREVRANGE`) and send them first.
-4. Prefer `heatmap_delta_batch` when `delta_batch` is present in global payload.
-5. Otherwise consume `heatmap_update` metadata (full sectors come from snapshot).
-6. Fallback to `LatestAllHeatmapSectors(...)` when payload is missing.
+4. Prefer `heatmap_delta_batch` when `delta_batch` is present.
+5. Otherwise forward `heatmap_update` payload.
 
 ### Topic-Segmented Heatmap
 Use `topic` for selective subscriptions:
@@ -134,13 +149,10 @@ Use `topic` for selective subscriptions:
 Notes:
 - `topic` narrows payload fanout for clients.
 - `index` query param remains supported for backward compatibility.
-- `/global` uses snapshot + delta flow (`snapshot`, then `heatmap_delta_batch` when available) from `heatmap:global`.
-- `/sector/<name>` subscribes `heatmap:sector:<SECTOR_KEY>` and prefers `heatmap_delta_batch` when `delta_batch` exists.
+- `/global` maps to `heatmap:global`.
+- `/sector/<name>` maps to `heatmap:sector:<SECTOR_KEY>`.
+- `/index/<name>` maps to `heatmap:index:<INDEX_KEY>`.
 
 ## Notes
 - Heatmap updates are Redis pub/sub backed with Redis Stream replay buffers for reconnect gap coverage.
 - Kafka market processor must be running for fresh heatmap data.
-
-
-
-
