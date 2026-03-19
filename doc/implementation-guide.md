@@ -362,7 +362,7 @@ Runtime execution note:
 ### 17.5 Realtime Websocket Pipeline (Current)
 - Source:
   - connector websocket loop (`alpaca`) plus poll-based source (`nse`)
-  - snapshot poller emits quote snapshots to Kafka snapshots topic
+  - NSE emits derived trade events (`event_type=t`) with `price>0`, `size=0`, no bid/ask
   - snapshot polling is tiered (`fast/medium/slow`) with request-per-minute guard
 - Runtime requirement:
   - `KAFKA_BROKERS` must be configured; websocket runtime fails fast otherwise
@@ -372,15 +372,20 @@ Runtime execution note:
   - `market.<source>.snapshots`
   - `market.<source>.bars`
   - `market.<source>.meta`
+  - `market.<source>.indices` (NSE heatmap stream)
   - `market.<source>.raw` (pre-normalization replay)
   - `market.<source>.invalid` (dead-letter for decode/validation/sink failures)
 - Stream processor/state:
   - ingestor publishes raw events to `raw`, normalized events to canonical channels, and normalization rejects to `invalid`
   - `kafka_market_processor` consumes source topics and fans out to sinks
+  - kafka validation accepts `size=0` trade events only for `source=nse`
+  - `indices` channel uses Avro schema `NSEHeatmapIndexV1` (`schema_id=1008`) and carries:
+  - `index_name`, `timestamp`, `constituents[]` with price/change/volume/value/ffmc/day/year ranges + `meta.industry`
+  - processor validates/decode-counts `indices` and does not fan it into Redis/ClickHouse/Postgres tick sinks
 - Redis realtime contract:
   - tick pub/sub: `market.price.latest:updates`
   - candle pub/sub channels: `market.price.latest:candles:updates:<source>:<kind>:<interval>`
-  - tick quote payloads can include `bid_size` / `ask_size` when provided by source connector
+  - trade payloads carry `price`/`size`; quote payloads carry `bid`/`ask`
 - Sinks:
   - Redis latest-price cache
   - Postgres bar storage (`prices_intraday`, `prices_daily`)
@@ -393,7 +398,7 @@ Runtime execution note:
   - `/v1/ws/<provider>/status` includes:
   - `snapshot_metrics` (batches/events/errors/lag/tier coverage)
   - `connector_metrics` (events/reconnects/rest calls)
-  - `processor_metrics` (decoded/decode errors/publish errors/invalid count/kafka lag)
+  - `processor_metrics` (decoded/decode errors/publish errors/invalid count/kafka lag/indices decoded)
 
 ### 17.8 Security Master Startup Cache (Current)
 - Universe bootstrap loader uses a two-layer cache before hitting PostgreSQL:

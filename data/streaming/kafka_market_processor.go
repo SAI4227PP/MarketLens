@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"marketlens/data/connectors"
+	heatmapengine "marketlens/data/engines/heatmap"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +27,13 @@ type KafkaMarketProcessor struct {
 	invalidW   *kafka.Writer
 	redis      *RedisStream
 	candles    *CandleBuilderEngine
+	heatmap    *heatmapengine.HeatmapEngine
 	clickhouse *ClickHouseStream
 	postgres   *PostgresStream
 	wg         sync.WaitGroup
 	closeOnce  sync.Once
 	decodedCount     int64
+	indicesDecodedCount int64
 	decodeErrorCount int64
 	publishErrorCount int64
 	invalidPublishCount int64
@@ -62,7 +65,7 @@ func NewKafkaMarketProcessor(
 		groupID = "marketlens_stream_processor_" + src
 	}
 
-	channels := []string{"trades", "quotes", "bars", "meta", "snapshots"}
+	channels := []string{"trades", "quotes", "bars", "meta", "snapshots", "indices"}
 	readers := make([]*kafka.Reader, 0, len(channels))
 	for _, channel := range channels {
 		topic := fmt.Sprintf("%s.%s.%s", topicPrefix, src, channel)
@@ -106,6 +109,7 @@ func NewKafkaMarketProcessor(
 		},
 		redis:      redis,
 		candles:    NewCandleBuilderEngine(redis),
+		heatmap:    heatmapengine.NewHeatmapEngineDefault(),
 		clickhouse: clickhouse,
 		postgres:   postgres,
 	}, nil
@@ -161,6 +165,50 @@ func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reade
 		}
 
 		evt, err := p.decodeEvent(channel, msg.Value)
+		if strings.EqualFold(channel, "indices") {
+			record, derr := decodeIndexHeatmapRecord(msg.Value, p.codecs[channel])
+			if derr != nil {
+				atomic.AddInt64(&p.decodeErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, derr)
+				continue
+			}
+			if err := validateIndexHeatmapRecord(record); err != nil {
+				atomic.AddInt64(&p.decodeErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, err)
+				continue
+			}
+			if p.heatmap != nil {
+				snapshot, deltas, ingestErr := p.heatmap.IngestRecordWithDeltas(record)
+				if ingestErr != nil {
+					atomic.AddInt64(&p.publishErrorCount, 1)
+					_ = p.publishInvalid(ctx, channel, msg, ingestErr)
+					continue
+				}
+				if p.redis != nil {
+					sectors, sectorErr := p.heatmap.BuildGlobalSectorView()
+					if sectorErr != nil {
+						atomic.AddInt64(&p.publishErrorCount, 1)
+						_ = p.publishInvalid(ctx, channel, msg, sectorErr)
+						continue
+					}
+					summary := map[string]any{
+						"index_name":    snapshot.IndexName,
+						"timestamp":     snapshot.Timestamp,
+						"generated_at":  snapshot.GeneratedAt,
+						"summary":       snapshot.Summary,
+						"sectors_count": len(sectors),
+					}
+					globalDelta, _ := p.heatmap.LatestGlobalDelta()
+					if redisErr := p.redis.PublishHeatmapViews(ctx, snapshot.IndexName, snapshot, sectors, summary, deltas, globalDelta); redisErr != nil {
+						atomic.AddInt64(&p.publishErrorCount, 1)
+						_ = p.publishInvalid(ctx, channel, msg, redisErr)
+						continue
+					}
+				}
+			}
+			atomic.AddInt64(&p.indicesDecodedCount, 1)
+			continue
+		}
 		if err != nil {
 			atomic.AddInt64(&p.decodeErrorCount, 1)
 			_ = p.publishInvalid(ctx, channel, msg, err)
@@ -185,6 +233,9 @@ func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reade
 }
 
 func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connectors.MarketEvent, error) {
+	if strings.EqualFold(channel, "indices") {
+		return connectors.MarketEvent{}, nil
+	}
 	if len(wire) < 5 {
 		return connectors.MarketEvent{}, errors.New("invalid kafka avro payload")
 	}
@@ -275,13 +326,75 @@ func (p *KafkaMarketProcessor) Close() error {
 }
 
 func (p *KafkaMarketProcessor) Metrics() map[string]int64 {
-	return map[string]int64{
+	out := map[string]int64{
 		"decoded_total":         atomic.LoadInt64(&p.decodedCount),
+		"indices_decoded_total": atomic.LoadInt64(&p.indicesDecodedCount),
 		"decode_errors_total":   atomic.LoadInt64(&p.decodeErrorCount),
 		"publish_errors_total":  atomic.LoadInt64(&p.publishErrorCount),
 		"invalid_published_total": atomic.LoadInt64(&p.invalidPublishCount),
 		"kafka_lag_ms":          atomic.LoadInt64(&p.lastKafkaLagMs),
 	}
+	if p.heatmap != nil {
+		for k, v := range p.heatmap.Metrics() {
+			out["heatmap_"+k] = v
+		}
+	}
+	return out
+}
+
+func (p *KafkaMarketProcessor) LatestHeatmap(indexName string) (heatmapengine.HeatmapSnapshot, bool) {
+	if p == nil || p.heatmap == nil {
+		return heatmapengine.HeatmapSnapshot{}, false
+	}
+	return p.heatmap.Latest(indexName)
+}
+
+func (p *KafkaMarketProcessor) AllHeatmaps() map[string]heatmapengine.HeatmapSnapshot {
+	if p == nil || p.heatmap == nil {
+		return map[string]heatmapengine.HeatmapSnapshot{}
+	}
+	return p.heatmap.AllLatest()
+}
+
+func decodeIndexHeatmapRecord(wire []byte, codec *goavro.Codec) (map[string]any, error) {
+	if len(wire) < 5 {
+		return nil, errors.New("invalid indices avro payload")
+	}
+	if wire[0] != 0 {
+		return nil, errors.New("invalid indices avro magic byte")
+	}
+	_ = binary.BigEndian.Uint32(wire[1:5]) // schema id
+	if codec == nil {
+		return nil, errors.New("missing codec for indices channel")
+	}
+	native, _, err := codec.NativeFromBinary(wire[5:])
+	if err != nil {
+		return nil, err
+	}
+	record, ok := native.(map[string]any)
+	if !ok {
+		return nil, errors.New("invalid indices avro record payload")
+	}
+	return record, nil
+}
+
+func validateIndexHeatmapRecord(record map[string]any) error {
+	if record == nil {
+		return errors.New("invalid indices avro record payload")
+	}
+	indexName := strings.TrimSpace(asString(record["index_name"]))
+	if indexName == "" {
+		return errors.New("invalid indices payload: missing index_name")
+	}
+	timestamp := strings.TrimSpace(asString(record["timestamp"]))
+	if timestamp == "" {
+		return errors.New("invalid indices payload: missing timestamp")
+	}
+	rawConstituents, ok := record["constituents"].([]any)
+	if !ok || len(rawConstituents) == 0 {
+		return errors.New("invalid indices payload: missing constituents")
+	}
+	return nil
 }
 
 func (p *KafkaMarketProcessor) publishInvalid(ctx context.Context, channel string, msg kafka.Message, reason error) error {
@@ -461,8 +574,11 @@ func validateMarketEvent(evt connectors.MarketEvent) error {
 	eventType := strings.ToLower(strings.TrimSpace(evt.EventType))
 	switch eventType {
 	case "t":
-		if evt.Price <= 0 || evt.Size <= 0 {
-			return errors.New("invalid trade event: price and size must be > 0")
+		if evt.Price <= 0 {
+			return errors.New("invalid trade event: price must be > 0")
+		}
+		if evt.Size <= 0 && strings.ToLower(strings.TrimSpace(evt.Source)) != "nse" {
+			return errors.New("invalid trade event: size must be > 0")
 		}
 	case "q":
 		if evt.Bid <= 0 || evt.Ask <= 0 || evt.Ask < evt.Bid {
@@ -478,3 +594,4 @@ func validateMarketEvent(evt connectors.MarketEvent) error {
 	}
 	return nil
 }
+

@@ -11,6 +11,7 @@ func NewMux() *http.ServeMux {
 func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", HealthHandler)
 	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWebSocketHandler)
+	mux.HandleFunc("/v1/ws/market/metrics", MarketStreamMetricsHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)

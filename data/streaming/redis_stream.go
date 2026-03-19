@@ -1,29 +1,49 @@
 package streaming
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"marketlens/data/connectors"
+	heatmapengine "marketlens/data/engines/heatmap"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
 type RedisStream struct {
-	Key              string
-	ltpKey           string
-	bboKey           string
-	lastCandlePrefix string
-	finalCandlePrefix string
-	updatesChannel   string
-	candleUpdatesPrefix string
-	hashTTL          time.Duration
-	client           *redis.Client
+	Key                  string
+	ltpKey               string
+	bboKey               string
+	lastCandlePrefix     string
+	finalCandlePrefix    string
+	updatesChannel       string
+	candleUpdatesPrefix  string
+	hashTTL              time.Duration
+	client               *redis.Client
+	heatmapPublishOK     int64
+	heatmapPublishFail   int64
+	redisRetryCount      int64
 }
+
+const (
+	redisOpTimeout           = 2 * time.Second
+	maxHeatmapPayloadSz      = 1_000_000
+	heatmapIndexesSetKey     = "heatmap:indexes"
+	heatmapGlobalSectorKey   = "heatmap:sector:ALL"
+	heatmapSnapshotWriteEvery = int64(10)
+	heatmapReplayStreamPrefix = "heatmap:replay"
+	heatmapReplayMaxLen       = int64(512)
+	heatmapReplayReadMax      = int64(256)
+)
 
 func NewRedisStream(addr, key string) *RedisStream {
 	base := strings.TrimSpace(key)
@@ -31,20 +51,23 @@ func NewRedisStream(addr, key string) *RedisStream {
 		base = "market.price.latest"
 	}
 	return &RedisStream{
-		Key:              base,
-		ltpKey:           base + ":ltp",
-		bboKey:           base + ":bbo",
-		lastCandlePrefix: base + ":candle",
-		finalCandlePrefix: base + ":candle_final",
-		updatesChannel:   base + ":updates",
-		candleUpdatesPrefix: base + ":candles:updates",
-		hashTTL:          time.Hour,
+		Key:                  base,
+		ltpKey:               base + ":ltp",
+		bboKey:               base + ":bbo",
+		lastCandlePrefix:     base + ":candle",
+		finalCandlePrefix:    base + ":candle_final",
+		updatesChannel:       base + ":updates",
+		candleUpdatesPrefix:  base + ":candles:updates",
+		hashTTL:              time.Hour,
 		client: redis.NewClient(&redis.Options{
-			Addr: addr,
+			Addr:         addr,
+			PoolSize:     50,
+			MinIdleConns: 10,
+			ReadTimeout:  2 * time.Second,
+			WriteTimeout: 2 * time.Second,
 		}),
 	}
 }
-
 func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) error {
 	if r.client == nil {
 		return errors.New("redis client is not initialized")
@@ -655,6 +678,729 @@ func (r *RedisStream) Close() error {
 	return r.client.Close()
 }
 
+func (r *RedisStream) PublishHeatmapViews(
+	ctx context.Context,
+	indexName string,
+	snapshot any,
+	sectorView any,
+	summary any,
+	indexDelta heatmapengine.HeatmapDeltaBatch,
+	globalDelta heatmapengine.HeatmapDeltaBatch,
+) error {
+	if r == nil || r.client == nil {
+		return errors.New("redis client is not initialized")
+	}
+	suffix := redisHeatmapIndexKey(indexName)
+	if suffix == "" {
+		return errors.New("heatmap index name is required")
+	}
+
+	snapshotRaw, err := marshalVersionedHeatmapPayload(indexName, snapshot)
+	if err != nil {
+		return err
+	}
+	sectorRaw, err := marshalVersionedHeatmapPayload(indexName, sectorView)
+	if err != nil {
+		return err
+	}
+	summaryRaw, err := marshalVersionedHeatmapPayload(indexName, summary)
+	if err != nil {
+		return err
+	}
+
+	compressedSnapshot, err := gzipData(snapshotRaw)
+	if err != nil {
+		return err
+	}
+	compressedSector, err := gzipData(sectorRaw)
+	if err != nil {
+		return err
+	}
+	compressedSummary, err := gzipData(summaryRaw)
+	if err != nil {
+		return err
+	}
+	if len(compressedSnapshot) > maxHeatmapPayloadSz {
+		return errors.New("heatmap payload too large")
+	}
+
+	ttl := heatmapTTL(time.Now().UTC())
+	ttlSec := int64(ttl / time.Second)
+	if ttlSec <= 0 {
+		ttlSec = 1
+	}
+
+	indexKey := "heatmap:index:" + suffix
+	summaryKey := "heatmap:summary:" + suffix
+	updateChannel := r.heatmapUpdateChannel(indexName)
+	globalChannel := r.heatmapUpdateChannel("GLOBAL")
+	effectiveIndexDelta := indexDelta
+	if strings.TrimSpace(effectiveIndexDelta.Type) == "" {
+		effectiveIndexDelta.Type = "delta_batch"
+	}
+	if strings.TrimSpace(effectiveIndexDelta.Index) == "" {
+		effectiveIndexDelta.Index = strings.TrimSpace(indexName)
+	}
+	publishIndexDelta := strings.TrimSpace(effectiveIndexDelta.Type) != "" && len(effectiveIndexDelta.Data) > 0
+
+	effectiveGlobalDelta := globalDelta
+	if strings.TrimSpace(effectiveGlobalDelta.Type) == "" && strings.EqualFold(strings.TrimSpace(effectiveIndexDelta.Type), "global_delta") {
+		effectiveGlobalDelta = effectiveIndexDelta
+	}
+	if strings.TrimSpace(effectiveGlobalDelta.Type) == "" {
+		effectiveGlobalDelta.Type = "global_delta"
+	}
+	if strings.TrimSpace(effectiveGlobalDelta.Index) == "" {
+		effectiveGlobalDelta.Index = "GLOBAL"
+	}
+	publishGlobalDelta := strings.TrimSpace(effectiveGlobalDelta.Type) != "" && len(effectiveGlobalDelta.Data) > 0
+
+	snapshotSeq := heatmapSnapshotSeq(snapshot)
+	shouldWriteSnapshot := snapshotSeq <= 1 || (snapshotSeq%heatmapSnapshotWriteEvery) == 0
+
+	updatePayload, err := json.Marshal(map[string]any{
+		"version":     1,
+		"index_name":  indexName,
+		"index_key":   suffix,
+		"updated_at":  time.Now().UTC().UnixMilli(),
+		"ttl_sec":     ttlSec,
+		"delta_batch": effectiveIndexDelta,
+	})
+	if err != nil {
+		return err
+	}
+	compressedUpdatePayload, err := gzipData(updatePayload)
+	if err != nil {
+		return err
+	}
+	allPayload, err := json.Marshal(map[string]any{
+		"version":       1,
+		"index_name":    "GLOBAL",
+		"index_key":     "GLOBAL",
+		"updated_at":    time.Now().UTC().UnixMilli(),
+		"ttl_sec":       ttlSec,
+		"scope":         "global",
+		"changed_index": suffix,
+		"delta_batch":   effectiveGlobalDelta,
+	})
+	if err != nil {
+		return err
+	}
+	compressedAllPayload, err := gzipData(allPayload)
+	if err != nil {
+		return err
+	}
+	sectorPayloads := make(map[string][]byte, 8)
+	for _, sector := range extractSectorRows(sectorView) {
+		sectorName := strings.TrimSpace(asStringAny(sector["sector"]))
+		if sectorName == "" {
+			continue
+		}
+		payload, perr := json.Marshal(map[string]any{
+			"version":       1,
+			"index_name":    "GLOBAL",
+			"index_key":     "SECTOR:" + redisHeatmapIndexKey(sectorName),
+			"updated_at":    time.Now().UTC().UnixMilli(),
+			"ttl_sec":       ttlSec,
+			"scope":         "sector",
+			"sector":        sectorName,
+			"changed_index": suffix,
+			"delta_batch":   effectiveGlobalDelta,
+		})
+		if perr != nil {
+			return perr
+		}
+		compressedPayload, cerr := gzipData(payload)
+		if cerr != nil {
+			return cerr
+		}
+		sectorPayloads[sectorName] = compressedPayload
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		redisCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+		if attempt > 0 {
+			atomic.AddInt64(&r.redisRetryCount, 1)
+		}
+		pipe := r.client.TxPipeline()
+		if shouldWriteSnapshot {
+			pipe.Set(redisCtx, indexKey, compressedSnapshot, ttl)
+		}
+		pipe.Set(redisCtx, heatmapGlobalSectorKey, compressedSector, ttl)
+		pipe.Set(redisCtx, summaryKey, compressedSummary, ttl)
+		pipe.SAdd(redisCtx, heatmapIndexesSetKey, suffix)
+		_, execErr := pipe.Exec(redisCtx)
+		if execErr != nil {
+			lastErr = execErr
+			if attempt < 2 {
+				select {
+				case <-redisCtx.Done():
+					cancel()
+					atomic.AddInt64(&r.heatmapPublishFail, 1)
+					return redisCtx.Err()
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			cancel()
+			continue
+		}
+
+		pubPipe := r.client.Pipeline()
+		pubCount := 0
+		if publishIndexDelta {
+			pubPipe.Publish(redisCtx, updateChannel, compressedUpdatePayload)
+			r.queueHeatmapReplay(redisCtx, pubPipe, updateChannel, compressedUpdatePayload)
+			pubCount++
+		}
+		if publishGlobalDelta {
+			pubPipe.Publish(redisCtx, globalChannel, compressedAllPayload)
+			r.queueHeatmapReplay(redisCtx, pubPipe, globalChannel, compressedAllPayload)
+			pubCount++
+			for sectorName, payload := range sectorPayloads {
+				sectorChannel := r.heatmapUpdateChannel("SECTOR:" + sectorName)
+				pubPipe.Publish(redisCtx, sectorChannel, payload)
+				r.queueHeatmapReplay(redisCtx, pubPipe, sectorChannel, payload)
+				pubCount++
+			}
+		}
+		if pubCount > 0 {
+			if _, pubErr := pubPipe.Exec(redisCtx); pubErr != nil {
+				lastErr = pubErr
+				if attempt < 2 {
+					select {
+					case <-redisCtx.Done():
+						cancel()
+						atomic.AddInt64(&r.heatmapPublishFail, 1)
+						return redisCtx.Err()
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+				cancel()
+				continue
+			}
+		}
+
+		cancel()
+		atomic.AddInt64(&r.heatmapPublishOK, 1)
+		return nil
+	}
+	atomic.AddInt64(&r.heatmapPublishFail, 1)
+	return lastErr
+}
+
+func redisHeatmapIndexKey(indexName string) string {
+	raw := strings.ToUpper(strings.TrimSpace(indexName))
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastUnderscore := false
+	for _, ch := range raw {
+		isUpper := ch >= 'A' && ch <= 'Z'
+		isDigit := ch >= '0' && ch <= '9'
+		if isUpper || isDigit {
+			b.WriteRune(ch)
+			lastUnderscore = false
+			continue
+		}
+		if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "UNKNOWN"
+	}
+	return out
+}
+
+func (r *RedisStream) heatmapUpdateChannel(indexKey string) string {
+	key := strings.TrimSpace(indexKey)
+	if key == "" || strings.EqualFold(key, "GLOBAL") {
+		return "heatmap:global"
+	}
+	up := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(up, "SECTOR:") {
+		sector := strings.TrimSpace(key[len("SECTOR:"):])
+		return "heatmap:sector:" + redisHeatmapIndexKey(sector)
+	}
+	return "heatmap:index:" + redisHeatmapIndexKey(key)
+}
+
+func (r *RedisStream) SubscribeHeatmap(ctx context.Context, indexName string, buffer int) (<-chan map[string]any, func(), error) {
+	if r == nil || r.client == nil {
+		return nil, nil, errors.New("redis client is not initialized")
+	}
+	if buffer <= 0 {
+		buffer = 256
+	}
+	channel := r.heatmapUpdateChannel(indexName)
+	pubsub := r.client.Subscribe(ctx, channel)
+	if _, err := pubsub.Receive(ctx); err != nil {
+		_ = pubsub.Close()
+		return nil, nil, err
+	}
+	out := make(chan map[string]any, buffer)
+	msgs := pubsub.Channel()
+	done := make(chan struct{})
+	go func() {
+		defer close(out)
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-msgs:
+				if !ok {
+					return
+				}
+				row := map[string]any{}
+				decoded, err := ungzipIfNeeded([]byte(msg.Payload))
+				if err != nil {
+					continue
+				}
+				if err := json.Unmarshal(decoded, &row); err != nil {
+					continue
+				}
+				select {
+				case out <- row:
+				default:
+					log.Printf("redis heatmap subscribe dropped update channel=%s", channel)
+				}
+			}
+		}
+	}()
+	cancel := func() {
+		_ = pubsub.Close()
+		<-done
+	}
+	return out, cancel, nil
+}
+
+func (r *RedisStream) RecentHeatmapReplay(ctx context.Context, indexName string, limit int) ([]map[string]any, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("redis client is not initialized")
+	}
+	if limit <= 0 {
+		limit = 64
+	}
+	if limit > int(heatmapReplayReadMax) {
+		limit = int(heatmapReplayReadMax)
+	}
+	channel := r.heatmapUpdateChannel(indexName)
+	streamKey := heatmapReplayStreamKey(channel)
+	entries, err := r.client.XRevRangeN(ctx, streamKey, "+", "-", int64(limit)).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		raw := redisValueBytes(entry.Values["payload"])
+		if len(raw) == 0 {
+			continue
+		}
+		decoded, derr := ungzipIfNeeded(raw)
+		if derr != nil {
+			continue
+		}
+		row := map[string]any{}
+		if jerr := json.Unmarshal(decoded, &row); jerr != nil {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (r *RedisStream) LatestHeatmapViews(ctx context.Context, indexName string) (map[string]any, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("redis client is not initialized")
+	}
+	redisCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+
+	suffix := redisHeatmapIndexKey(indexName)
+	if suffix == "" {
+		return nil, errors.New("heatmap index name is required")
+	}
+	indexKey := "heatmap:index:" + suffix
+	sectorKey := heatmapGlobalSectorKey
+	summaryKey := "heatmap:summary:" + suffix
+	vals, err := r.client.MGet(redisCtx, indexKey, sectorKey, summaryKey).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	out := map[string]any{
+		"index_key": suffix,
+		"version":   1,
+	}
+	maxVersion := 1
+
+	if len(vals) > 0 {
+		raw := redisValueBytes(vals[0])
+		if len(raw) > 0 {
+			var snap map[string]any
+			ver, derr := decodeVersionedHeatmapPayload(raw, &snap)
+			if derr == nil && len(snap) > 0 {
+				out["snapshot"] = snap
+				if ver > maxVersion {
+					maxVersion = ver
+				}
+			}
+		}
+	}
+
+	if len(vals) > 1 {
+		raw := redisValueBytes(vals[1])
+		if len(raw) > 0 {
+			sectors := []map[string]any{}
+			ver, derr := decodeVersionedHeatmapPayload(raw, &sectors)
+			if derr == nil {
+				out["sectors"] = sectors
+				if ver > maxVersion {
+					maxVersion = ver
+				}
+			}
+		}
+	}
+
+	if len(vals) > 2 {
+		raw := redisValueBytes(vals[2])
+		if len(raw) > 0 {
+			sum := map[string]any{}
+			ver, derr := decodeVersionedHeatmapPayload(raw, &sum)
+			if derr == nil && len(sum) > 0 {
+				out["summary"] = sum
+				if ver > maxVersion {
+					maxVersion = ver
+				}
+			}
+		}
+	}
+
+	out["version"] = maxVersion
+	return out, nil
+}
+
+func (r *RedisStream) LatestAllHeatmapSectors(ctx context.Context) (map[string]any, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("redis client is not initialized")
+	}
+	redisCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+
+	indexes, err := r.client.SMembers(redisCtx, heatmapIndexesSetKey).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+	globalSectorRaw, err := r.client.Get(redisCtx, heatmapGlobalSectorKey).Bytes()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+	sort.Strings(indexes)
+
+	sectors := make([]map[string]any, 0)
+	if len(globalSectorRaw) > 0 {
+		if _, derr := decodeVersionedHeatmapPayload(globalSectorRaw, &sectors); derr != nil {
+			sectors = make([]map[string]any, 0)
+		}
+	}
+	sectorNames := extractSectorNames(sectors)
+	sort.Strings(sectorNames)
+
+	return map[string]any{
+		"version":      1,
+		"index_name":   "GLOBAL",
+		"index_key":    "GLOBAL",
+		"scope":        "global",
+		"index_count":  len(indexes),
+		"indexes":      indexes,
+		"sector_names": sectorNames,
+		"sectors":      sectors,
+		"updated_at":   time.Now().UTC().UnixMilli(),
+	}, nil
+}
+
+func (r *RedisStream) HeatmapPublishMetrics() map[string]int64 {
+	return map[string]int64{
+		"heatmap_publish_success_total": atomic.LoadInt64(&r.heatmapPublishOK),
+		"heatmap_publish_fail_total":    atomic.LoadInt64(&r.heatmapPublishFail),
+		"redis_retry_total":             atomic.LoadInt64(&r.redisRetryCount),
+	}
+}
+
+func extractSectorNames(v any) []string {
+	entries, ok := v.([]map[string]any)
+	if ok {
+		out := make([]string, 0, len(entries))
+		for _, row := range entries {
+			name := strings.TrimSpace(asStringAny(row["sector"]))
+			if name != "" {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+	rows, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(rows))
+	for _, raw := range rows {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(asStringAny(row["sector"]))
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func extractSectorRows(v any) []map[string]any {
+	if rows, ok := v.([]heatmapengine.SectorHeatmap); ok {
+		out := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			mapped, ok := sectorHeatmapToRow(row)
+			if !ok {
+				continue
+			}
+			out = append(out, mapped)
+		}
+		return out
+	}
+	if rows, ok := v.([]*heatmapengine.SectorHeatmap); ok {
+		out := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			if row == nil {
+				continue
+			}
+			mapped, ok := sectorHeatmapToRow(*row)
+			if !ok {
+				continue
+			}
+			out = append(out, mapped)
+		}
+		return out
+	}
+	if rows, ok := v.([]map[string]any); ok {
+		out := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			if row == nil || strings.TrimSpace(asStringAny(row["sector"])) == "" {
+				continue
+			}
+			out = append(out, row)
+		}
+		return out
+	}
+	items, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, raw := range items {
+		row, ok := raw.(map[string]any)
+		if !ok || row == nil || strings.TrimSpace(asStringAny(row["sector"])) == "" {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func heatmapReplayStreamKey(channel string) string {
+	return heatmapReplayStreamPrefix + ":" + strings.TrimSpace(channel)
+}
+
+func (r *RedisStream) queueHeatmapReplay(ctx context.Context, pipe redis.Pipeliner, channel string, payload []byte) {
+	if pipe == nil || len(payload) == 0 {
+		return
+	}
+	pipe.XAdd(ctx, &redis.XAddArgs{
+		Stream:       heatmapReplayStreamKey(channel),
+		MaxLenApprox: heatmapReplayMaxLen,
+		Values: map[string]any{
+			"payload": payload,
+		},
+	})
+}
+
+func sectorHeatmapToRow(row heatmapengine.SectorHeatmap) (map[string]any, bool) {
+	sector := strings.TrimSpace(row.Sector)
+	if sector == "" {
+		return nil, false
+	}
+	return map[string]any{
+		"sector":     sector,
+		"tiles":      row.Tiles,
+		"weight":     row.Weight,
+		"avg_change": row.AvgChange,
+		"color":      row.Color,
+		"advances":   row.Advances,
+		"declines":   row.Declines,
+		"unchanged":  row.Unchanged,
+		"top_gainer": row.TopGainer,
+		"top_loser":  row.TopLoser,
+	}, true
+}
+
+type versionedHeatmapPayload struct {
+	Version   int             `json:"version"`
+	IndexName string          `json:"index_name,omitempty"`
+	Data      json.RawMessage `json:"data"`
+}
+
+func marshalVersionedHeatmapPayload(indexName string, data any) ([]byte, error) {
+	dataRaw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(versionedHeatmapPayload{
+		Version:   1,
+		IndexName: strings.TrimSpace(indexName),
+		Data:      dataRaw,
+	})
+}
+
+func decodeVersionedHeatmapPayload(raw []byte, out any) (int, error) {
+	if len(raw) == 0 {
+		return 0, errors.New("empty heatmap payload")
+	}
+	decoded, err := ungzipIfNeeded(raw)
+	if err != nil {
+		return 0, err
+	}
+	var wrapper versionedHeatmapPayload
+	if err := json.Unmarshal(decoded, &wrapper); err != nil {
+		if out != nil {
+			return 0, json.Unmarshal(decoded, out)
+		}
+		return 0, nil
+	}
+	version := wrapper.Version
+	if version <= 0 {
+		version = 1
+	}
+	if out == nil {
+		return version, nil
+	}
+	if len(wrapper.Data) > 0 {
+		return version, json.Unmarshal(wrapper.Data, out)
+	}
+	return version, json.Unmarshal(decoded, out)
+}
+
+func redisValueBytes(v any) []byte {
+	switch x := v.(type) {
+	case string:
+		return []byte(x)
+	case []byte:
+		return x
+	default:
+		return nil
+	}
+}
+
+func heatmapSnapshotSeq(snapshot any) int64 {
+	switch s := snapshot.(type) {
+	case heatmapengine.HeatmapSnapshot:
+		return s.Seq
+	case *heatmapengine.HeatmapSnapshot:
+		if s != nil {
+			return s.Seq
+		}
+	case map[string]any:
+		return int64(toFloat(s["seq"]))
+	}
+	return 0
+}
+
+func gzipData(in []byte) ([]byte, error) {
+	if len(in) == 0 {
+		return in, nil
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(in); err != nil {
+		_ = gz.Close()
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func ungzipIfNeeded(in []byte) ([]byte, error) {
+	if len(in) < 2 {
+		return in, nil
+	}
+	if in[0] != 0x1f || in[1] != 0x8b {
+		return in, nil
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(in))
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	out, err := io.ReadAll(gz)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func heatmapTTL(now time.Time) time.Duration {
+	loc, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		loc = time.FixedZone("IST", 5*3600+30*60)
+	}
+	t := now.In(loc)
+	openMins := 9 * 60
+	closeMins := 15*60 + 45
+	openWarmupMins := 10
+	minutes := t.Hour()*60 + t.Minute()
+
+	isWeekend := t.Weekday() == time.Saturday || t.Weekday() == time.Sunday
+	if !isWeekend && minutes >= openMins && minutes <= closeMins {
+		// Force quick refresh immediately after market open to avoid stale carryover.
+		if minutes < openMins+openWarmupMins {
+			return time.Minute
+		}
+		return 10 * time.Minute
+	}
+
+	next := time.Date(t.Year(), t.Month(), t.Day(), 9, 0, 0, 0, loc)
+	if !isWeekend && minutes < openMins {
+		d := next.Sub(t)
+		if d <= time.Minute {
+			return time.Minute
+		}
+		// Expire shortly before open so clients fetch a fresh snapshot at open.
+		return d - time.Minute
+	}
+	for {
+		next = next.AddDate(0, 0, 1)
+		if next.Weekday() != time.Saturday && next.Weekday() != time.Sunday {
+			break
+		}
+	}
+	d := next.Sub(t)
+	if d <= time.Minute {
+		return time.Minute
+	}
+	return d - time.Minute
+}
+
 func toFloat(v any) float64 {
 	switch n := v.(type) {
 	case float64:
@@ -668,6 +1414,24 @@ func toFloat(v any) float64 {
 		return f
 	default:
 		return 0
+	}
+}
+
+func asStringAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	default:
+		return strings.TrimSpace(toString(v))
+	}
+}
+
+func toString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	default:
+		return strconv.FormatFloat(toFloat(v), 'f', -1, 64)
 	}
 }
 
@@ -789,3 +1553,4 @@ func isTradeEventType(eventType string) bool {
 		return false
 	}
 }
+

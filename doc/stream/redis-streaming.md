@@ -1,0 +1,136 @@
+# Redis + WebSocket Streaming (Market + Heatmap)
+
+## Scope
+Covers Redis storage, pub/sub, and websocket delivery for:
+- ticks (`trades`, `quotes`, `snapshots`)
+- candles (`last`, `final`)
+- heatmap (`indices + global merged sector view`)
+
+Files:
+- `data/streaming/redis_stream.go`
+- `api/routes/web_socket.go`
+- `api/routes/router.go`
+- `data/streaming/kafka_market_processor.go`
+- `data/engines/heatmap/heatmap_engine.go`
+
+## Heatmap Redis Keys
+For `NIFTY 50` (`NIFTY_50`):
+- `heatmap:index:NIFTY_50` (gzip + versioned)
+- `heatmap:summary:NIFTY_50` (gzip + versioned)
+- `heatmap:indexes` (Redis set via `SADD`)
+- `heatmap:sector:ALL` (gzip + versioned global merged sectors)
+
+## Heatmap Pub/Sub Channels
+- Per index: `heatmap:index:<INDEX_KEY>` (example `heatmap:index:NIFTY_50`)
+- Global channel: `heatmap:global`
+
+## Heatmap Replay Streams
+Redis stream replay buffers are maintained per channel:
+- `heatmap:replay:heatmap:index:<INDEX_KEY>`
+- `heatmap:replay:heatmap:global`
+- `heatmap:replay:heatmap:sector:<SECTOR_KEY>`
+
+Each published heatmap delta envelope is appended via `XADD` with capped length (`MAXLEN ~ 512`), so reconnecting websocket clients can fetch recent deltas before consuming live pub/sub.
+Per-index update payload (delta-only, no full bundle):
+```json
+{
+  "version": 1,
+  "index_name": "NIFTY 50",
+  "index_key": "NIFTY_50",
+  "updated_at": 1773912345678,
+  "ttl_sec": 600,
+  "delta_batch": {
+    "type": "delta_batch",
+    "index": "NIFTY 50",
+    "seq": 10231,
+    "timestamp": 1773912345678,
+    "data": [
+      { "symbol": "INFY", "p_change": 1.2, "color_bucket": "green" },
+      { "symbol": "RELIANCE", "last_price": 2501.0 },
+      { "symbol": "OLDCO", "deleted": true }
+    ]
+  }
+}
+```
+
+Notes on `delta_batch.data`:
+- Sparse delta: only changed fields are included for each symbol.
+- Metadata fields like `industry` are snapshot-only.
+- Delta fields are intentionally minimal: only `last_price`, `p_change`, `color_bucket`, and `deleted` are used.
+- First ingest for an index emits snapshot only (delta data is empty).
+- Deletions use `{ "symbol": "...", "deleted": true }`.
+- Delta rows are ordered by impact (`abs(p_change)` desc), then by symbol.
+- Index channel (`heatmap:index:<INDEX_KEY>`) publishes per-index `delta_batch`.
+- Global channel (`heatmap:global`) carries `global_delta` only (no full sectors in realtime payload).
+- Sector channels (`heatmap:sector:<SECTOR_KEY>`) carry sector-scoped `global_delta` metadata only.
+- Snapshot key writes are throttled by snapshot sequence (first snapshot + every `N` updates).
+
+Global update payload (delta-only realtime envelope):
+```json
+{
+  "version": 1,
+  "index_name": "GLOBAL",
+  "index_key": "GLOBAL",
+  "updated_at": 1773912345678,
+  "ttl_sec": 600,
+  "scope": "global",
+  "changed_index": "NIFTY_50",
+  "delta_batch": { "type": "global_delta", "index": "GLOBAL", "seq": 22011, "timestamp": 1773912345678, "data": [{ "symbol": "INFY", "p_change": 1.2 }] }
+}
+```
+
+## TTL Policy
+`heatmapTTL(...)`:
+- Market hours (IST weekday 09:00-15:45): `10m` (first 10 minutes after open uses `1m`).
+- Before open: TTL expires 1 minute before 09:00 IST (forces fresh open snapshot).
+- After close/weekend: TTL expires 1 minute before next market open (next weekday 09:00 IST).
+
+## Reliability + Safety
+- `TxPipeline()` for heatmap write transaction.
+- Heatmap persistence and pub/sub fanout run in separate pipelines (`TxPipeline` for writes, `Pipeline` for publishes).
+- Retry up to 3 attempts with backoff.
+- Internal Redis timeout guard (`2s`) per retry attempt.
+- Snapshot payload guard (`compressed snapshot <= 1_000_000 bytes`).
+- Realtime heatmap pub/sub payloads are gzip-compressed (`delta_batch` envelopes).
+- Heatmap deltas are replayable from Redis Streams (`XADD` ring buffer per channel).
+- Redis layer does not compute deltas; only engine-generated deltas are published.
+- Index catalog is maintained via Redis set (`SADD heatmap:indexes`).
+- All-index lookups use `SMEMBERS` on those sets (no `SCAN`/`KEYS`).
+
+## Metrics
+`HeatmapPublishMetrics()`:
+- `heatmap_publish_success_total`
+- `heatmap_publish_fail_total`
+- `redis_retry_total`
+
+WebSocket metrics endpoint:
+- `GET /v1/ws/market/metrics`
+
+Sample response:
+```json
+{
+  "stream": "market_ws",
+  "metrics": {
+    "ws_connections_total": 120,
+    "ws_disconnects_total": 113,
+    "ws_errors_total": 4,
+    "heatmap_updates_sent_total": 9876,
+    "ws_slow_client_drops_total": 12
+  }
+}
+```
+
+## WebSocket Delivery Behavior
+- Indexed stream: sends `snapshot` once, then prefers `delta_batch` from pub/sub (`heatmap_delta_batch` websocket message).
+- `delta_batch` is produced by `HeatmapEngine.IngestRecordWithDeltas(...)` and forwarded by Redis.
+- Sector view is built globally (merged across all latest indexes) and served from `heatmap:sector:ALL`.
+- Indexed fallback: if `delta_batch` is missing, fallback is `LatestHeatmapViews(...)`.
+- Global stream consumes `heatmap:global`; sector streams consume `heatmap:sector:<SECTOR_KEY>`.
+- Live streams are batched in websocket layer (100ms / 64 max) before send.
+
+
+
+
+
+
+

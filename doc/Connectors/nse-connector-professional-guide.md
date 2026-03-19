@@ -1,260 +1,112 @@
 # NSE Connector Professional Guide
 
-## 1. Scope and Objectives
-This document specifies the current NSE connector implementation in `MarketLens`.
-
-Primary objectives:
-- resilient NSE quote ingestion with low operational overhead
-- provider-neutral normalized event contract compatibility
-- deterministic persistence to Redis, PostgreSQL, and ClickHouse
-- strict payload schema parity with other connectors (Finnhub/NSE)
+## 1. Scope
+This document describes the current NSE connector implementation in `MarketLens`.
 
 Primary implementation:
 - [nse_connector.go](c:\MarketLens\data\connectors\nse_connector.go)
 - [security_master_universe.go](c:\MarketLens\data\connectors\security_master_universe.go)
-- [universe.go](c:\MarketLens\data\connectors\universe.go)
 - [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
-- [market_data_store.go](c:\MarketLens\data\storage\market_data_store.go)
-- [clickhouse_store.go](c:\MarketLens\data\storage\clickhouse_store.go)
+- [kafka_stream.go](c:\MarketLens\data\streaming\kafka_stream.go)
+- [kafka_market_processor.go](c:\MarketLens\data\streaming\kafka_market_processor.go)
+- [redis_stream.go](c:\MarketLens\data\streaming\redis_stream.go)
 
-## 2. Control Plane and Data Plane
-### 2.1 Control Plane
-Configuration object: `NSEConfig`
-- NSE base URL
-- universe + max symbol cap
-- Redis/TTL settings
-- PostgreSQL DSN
-- ClickHouse endpoint/database/table
-- polling interval
+## 2. Universe and Symbol Selection
+- Universe is loaded from security master tables (`instruments`, identifiers, exchanges mapping).
+- NSE stream universe is restricted to NSE aliases (`NSE`, `XNSE`).
+- Only `asset_class = EQUITY` symbols are selected for live polling.
+- If the resolved universe is empty, connector startup fails fast.
 
-Universe source-of-truth:
-- stream poll universe is resolved from universal book tables:
-  - `instruments` (active symbols)
-  - `instrument_identifiers`
-  - `exchanges` (alias mapping)
-- NSE/BSE alias handling includes `NSE/XNSE` and `BSE/XBOM`.
-- manual `symbols` / `include_symbols` are constrained to universal-book symbols.
-- if resolved universe is empty, connector startup fails fast.
+## 3. Polling Model
+- Connector is REST-poll based (no NSE websocket feed in this connector).
+- Poll loop:
+  - checks `/marketStatus` for capital market open/closed state
+  - attempts one-shot index pull (`/equity-stockIndices?index=NIFTY 50`) for batched price extraction
+  - falls back to per-symbol `/quote-equity` for symbols missing from index snapshot
+- Fallback calls are rate-smoothed with delay + jitter.
+- `401/403` responses trigger NSE cookie warmup (`https://www.nseindia.com`) and retry.
 
-Startup cache behavior:
-- security-master bootstrap checks Redis cache first, then local file snapshot cache, then PostgreSQL query.
-- PostgreSQL universe resolution prefers `instruments.exchange_id` (fallback `instruments.exchange`) and uses `instrument_identifiers.exchange_ticker` with `bse_code` fallback for India symbols.
-- cache key is derived from DSN + exchange aliases + `maxSymbols`.
-- TTL controlled by `SECURITY_MASTER_CACHE_TTL_SECONDS` (default `300`).
-- Redis cache address priority:
-  - `SECURITY_MASTER_CACHE_REDIS_ADDR`
-  - fallback: `REDIS_ADDR`, `ALPACA_REDIS_ADDR`, `NSE_REDIS_ADDR`
+## 4. Event Contract (Current)
+NSE emits **derived trade-style** events:
+- `event_type = "t"`
+- `quality = "derived_trade"`
+- `price > 0`
+- `size = 0` (NSE connector does not provide reliable trade size in this path)
+- no bid/ask fields for NSE trade events
 
-Lifecycle:
-- `Next` starts `pollLoop` once
-- `pollLoop` fetches snapshots on interval
-- `Close` performs idempotent shutdown
-
-### 2.2 Data Plane
-Transport:
-- NSE REST APIs (polling model, no websocket in current connector)
-
-Primary poll path:
-- `/equity-stockIndices?index=NIFTY 50`
-- extracts symbol last prices for configured universe in one request
-
-Fallback path:
-- per-symbol `/quote-equity?symbol=<SYMBOL>`
-
-Session behavior:
-- handles NSE `401/403` with cookie warmup (`https://www.nseindia.com`) then retries request
-
-## 3. Canonical Event Contract
-Contract source:
+Canonical event struct source:
 - [connector_interface.go](c:\MarketLens\data\connectors\connector_interface.go)
 
-Strict persisted payload:
-- built via `StrictMarketPayload(evt, raw)`
-- schema version: `market_event_v1`
-- normalized keys:
-  - `symbol, source, exchange, currency, event_type, event_time, ingest_time, sequence, bid, ask, optional bid_size/ask_size, quality, raw`
+## 5. Persisted Payload Shape (Current)
+NSE persisted payload is trade-shaped and does not include raw wrapper fields:
 
-NSE mapping notes:
-- `source = "nse"`
-- `exchange = "NSE"`
-- `currency = "INR"`
-- `event_type = "q"` (quote snapshot)
-- `quality = "snapshot"`
-
-## 4. Sample Responses
-### 4.1 Strict quote payload (persisted)
 ```json
 {
   "schema_version": 1,
+  "instrument_id": "XNSE:RELIANCE",
   "symbol": "RELIANCE",
   "source": "nse",
-  "exchange": "NSE",
+  "exchange": "XNSE",
   "currency": "INR",
-  "event_type": "q",
-  "event_time": 1773110400123,
-  "ingest_time": 1773110400456,
-  "sequence": 128734,
-  "bid": 2987.4,
-  "ask": 2987.5,
-  "quality": "snapshot",
-  "raw": {
-    "info": {
-      "symbol": "RELIANCE"
-    },
-    "priceInfo": {
-      "lastPrice": 2987.45
-    }
-  }
+  "event_type": "t",
+  "event_time": 1760884805123,
+  "ingest_time": 1760884805123,
+  "sequence": 12877,
+  "is_synthetic": false,
+  "quality": "derived_trade",
+  "price": 2942.35,
+  "size": 0
 }
 ```
 
-### 4.2 Market status payload (persisted endpoint payload)
-```json
-{
-  "source": "nse",
-  "exchange": "NSE",
-  "currency": "INR",
-  "payload": {
-    "marketState": [
-      {
-        "market": "Capital Market",
-        "marketStatus": "Open",
-        "tradeDate": "11-Mar-2026",
-        "index": "NIFTY 50"
-      }
-    ],
-    "tradingDate": "11-Mar-2026"
-  },
-  "meta": {
-    "provider": "nse",
-    "category": "market",
-    "endpoint": "marketStatus",
-    "symbol": "",
-    "captured_at": 1773110400456
-  },
-  "captured_at": 1773110400456,
-  "raw": {
-    "marketState": [
-      {
-        "marketStatus": "Open"
-      }
-    ],
-    "tradingDate": "11-Mar-2026"
-  }
-}
-```
+Notes:
+- no outer envelope (`exchange/currency/payload`) for this persisted trade payload
+- no `raw` field in this persisted trade payload
 
-## 5. Supported REST Surface (Persisted)
-### 5.1 Quote and Market
-- `/quote-equity`
-- `/quote-equity?section=trade_info`
-- `/marketStatus`
-- `/allIndices`
-- `/equity-stockIndices`
-- `/holiday-master`
+## 6. Kafka Path
+NSE connector supports direct Kafka publishing hooks:
+- `SetKafkaPublisher(...)`
+- `SetKafkaChannelPublisher(...)`
+- `SetKafkaJSONChannelPublisher(...)` (for index heatmap payload publishing)
 
-Persistence behavior:
-- quote/trade-info responses are persisted with strict canonical payload
-- non-quote market/index/calendar responses are persisted as endpoint payloads with `exchange/currency` envelope
+Expected topic mapping:
+- NSE trade event (`event_type=t`) -> `market.nse.trades`
+- NSE heatmap index payload -> `market.nse.indices`
+  - Avro channel: `indices` (schema id `1008`)
+  - payload shape:
+    - `index_name`
+    - `timestamp`
+    - `constituents[]` with:
+      - `symbol`, `lastPrice`, `change`, `pChange`
+      - `totalTradedVolume`, `totalTradedValue`, `ffmc`
+      - `dayHigh`, `dayLow`, `yearHigh`, `yearLow`
+      - `meta.industry`
 
-## 6. Persistence Topology
-Persistence adapter:
-- `CompositeStore` writes to Redis, PostgreSQL, and ClickHouse.
+Kafka processor compatibility:
+- trade validation requires `price > 0`
+- `size <= 0` is allowed for source `nse`
+- non-NSE trade sources still require `size > 0`
+- `indices` channel is decoded/validated by processor and tracked via `indices_decoded_total`
+- `indices` payloads are not converted into `MarketEvent` and are not fanned out to Redis/ClickHouse/Postgres sinks in current implementation
 
-### 6.1 Redis (hot cache)
-Implementation:
-- `RedisRecordStore.Save`
-- read-through request cache in `getJSONCached`
+## 7. Redis and WebSocket Path
+- Kafka processor fans out decoded events to Redis sink (`RedisStream.Publish`).
+- Redis latest tick payload for NSE carries trade fields (`price`, `size=0`) and omits bid/ask for trade events.
+- `/v1/ws/market/stream?provider=nse&stream=ticks` reads from Redis snapshot + Redis pub/sub updates.
 
-Key format:
-- `market:nse:<category>:<endpoint>:<symbol>`
-- `md:req:v1:nse:<path>?<sorted_query_params>`
+## 8. Reliability Characteristics
+- market-open gate prevents unnecessary closed-market polling
+- index-first strategy reduces request fan-out
+- symbol-level fallback maintains continuity when batch index path is partial/unavailable
+- per-request timeout guards and bounded channels protect process stability
 
-Value:
-- `market:*` key stores persisted envelope (`exchange`, `currency`, payload metadata)
-- `md:req:*` key stores raw upstream JSON response bytes
+## 9. Operational Notes
+- Ensure `KAFKA_BROKERS` is configured when running Kafka-first realtime flow.
+- Ensure Redis key/address env for NSE stream are configured:
+  - `NSE_REDIS_ADDR` (fallback `REDIS_ADDR`)
+  - `NSE_TRADE_STREAM_KEY` (fallback `MARKET_STREAM_KEY`)
+- Monitor:
+  - index-path hit ratio vs fallback ratio
+  - NSE request failures and warmup retry frequency
+  - Kafka invalid topic volume for `market.nse.invalid`
 
-Retention:
-- TTL configurable via `RedisTTL`
-
-Read behavior:
-- `Fetch*` REST methods use Redis request-cache first and fallback to upstream on miss
-- polling stream path keeps direct `getJSON` fetch for freshness (`pollLoop`/`fetchIndexSnapshot`/`fetchQuote`)
-
-### 6.2 PostgreSQL (durable relational store)
-Implementation:
-- `PostgresRecordStore.Save`
-
-Defaults:
-- database: `market_data`
-- table: `market_data`
-- upsert key dimensions: `(provider, category, endpoint, exchange, symbol)`
-
-### 6.3 ClickHouse (analytics store)
-Implementation:
-- `ClickHouseRecordStore.Save`
-
-Defaults:
-- database: `market_data`
-- table: `rest_data`
-
-## 7. Reliability Characteristics
-- single-shot index snapshot ingestion to reduce request fan-out
-- fallback per-symbol path for degraded index responses
-- per-request timeout guard (`nsePerRequestTimeout`)
-- pacing delay for fallback symbol calls (`nseSymbolCallDelay`)
-- bounded event/error channels
-- warmup + retry logic for NSE anti-bot session behavior
-
-## 8. Kafka Interoperability
-Connector emits normalized `MarketEvent` and is compatible with Kafka stream publishing path.
-
-Canonical topic expectation:
-- `event_type=q` -> `market.nse.quotes`
-- snapshot channel (canonical): `market.nse.snapshots`
-- raw replay channel: `market.nse.raw`
-- dead-letter channel: `market.nse.invalid`
-
-Websocket runtime behavior:
-- ingestor publishes connector events to Kafka first
-- `kafka_market_processor` consumes Kafka topics and fans out to state/cache/storage sinks
-- `KAFKA_BROKERS` is required when running `/v1/ws/nse/start`
-
-## 9. Failure Modes and Mitigations
-- NSE `401/403` -> automatic warmup + retry
-- invalid/missing `lastPrice` -> symbol event skipped with error emission
-- store init failure -> surfaced via connector initialization error
-- persistence failure -> emitted and/or returned to caller
-
-## 10. Operations Checklist
-- verify NSE reachability from runtime environment
-- monitor:
-  - poll success/failure rate
-  - fallback activation frequency
-  - quote extraction failure count
-  - Redis/PostgreSQL/ClickHouse write success rate
-
-## 11. Dataflow
-```text
-NSE REST Polling
-       |
-       v
-NSEConnector (normalized MarketEvent)
-       |
-       +--> Ingestor
-       |      |
-       |      +--> Kafka: market.nse.raw|quotes|snapshots|invalid
-       |              |
-       |              v
-       |        Kafka Market Processor
-       |              |
-       |              +--> MarketStateEngine -> WS clients (/v1/ws/market/stream)
-       |              +--> Redis latest cache
-       |              +--> Postgres bars (prices_intraday/prices_daily)
-       |              `--> ClickHouse stream sink
-       |
-       +--> CompositeStore
-             |- Redis
-             |- PostgreSQL (market_data.market_data)
-             `- ClickHouse (market_data.rest_data)
-```

@@ -3,6 +3,7 @@ package streaming
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"marketlens/data/connectors"
 	"strings"
@@ -40,6 +41,7 @@ func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
 			"snapshot":  1005,
 			"raw":      1006,
 			"invalid":  1007,
+			"indices":  1008,
 		},
 	}
 }
@@ -85,6 +87,87 @@ func (k *KafkaStream) PublishToChannelWithKey(ctx context.Context, evt connector
 	return writer.WriteMessages(ctx, msg)
 }
 
+// PublishJSONToSourceChannelWithKey publishes a JSON payload to topic:
+// market.<source>.<channel>
+// This is used for non-canonical payloads (for example NSE heatmap indices).
+func (k *KafkaStream) PublishJSONToSourceChannelWithKey(
+	ctx context.Context,
+	source string,
+	channel string,
+	key string,
+	payload any,
+) error {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "" {
+		ch = "raw"
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	topic := fmt.Sprintf("%s.%s.%s", k.TopicPrefix, src, ch)
+	writer := k.writerForTopic(topic)
+
+	partitionKey := strings.ToUpper(strings.TrimSpace(key))
+	if partitionKey == "" {
+		partitionKey = src
+	}
+	msg := kafka.Message{
+		Key:   []byte(partitionKey),
+		Value: body,
+		Time:  time.Now().UTC(),
+		Headers: []kafka.Header{
+			{Key: "source", Value: []byte(src)},
+			{Key: "channel", Value: []byte(ch)},
+			{Key: "content_type", Value: []byte("application/json")},
+		},
+	}
+	return writer.WriteMessages(ctx, msg)
+}
+
+// PublishNativeToSourceChannelWithKey publishes a native Avro record payload to topic:
+// market.<source>.<channel> using Confluent wire format.
+func (k *KafkaStream) PublishNativeToSourceChannelWithKey(
+	ctx context.Context,
+	source string,
+	channel string,
+	key string,
+	record map[string]any,
+) error {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	ch := normalizeChannel(channel)
+	payload, err := k.encodeAvroConfluentNative(ch, record)
+	if err != nil {
+		return err
+	}
+
+	topic := fmt.Sprintf("%s.%s.%s", k.TopicPrefix, src, ch)
+	writer := k.writerForTopic(topic)
+
+	partitionKey := strings.ToUpper(strings.TrimSpace(key))
+	if partitionKey == "" {
+		partitionKey = src
+	}
+	msg := kafka.Message{
+		Key:   []byte(partitionKey),
+		Value: payload,
+		Time:  time.Now().UTC(),
+		Headers: []kafka.Header{
+			{Key: "source", Value: []byte(src)},
+			{Key: "channel", Value: []byte(ch)},
+			{Key: "content_type", Value: []byte("avro/binary")},
+		},
+	}
+	return writer.WriteMessages(ctx, msg)
+}
+
 func (k *KafkaStream) Close() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -112,16 +195,16 @@ func (k *KafkaStream) resolveTopic(evt connectors.MarketEvent, channel string) s
 // CanonicalTopicsForSource returns the standard topics for a market data source.
 // Example:
 // - alpaca  -> market.alpaca.trades,  market.alpaca.quotes,  market.alpaca.snapshots,  market.alpaca.bars,  market.alpaca.meta
-// - nse     -> market.nse.trades,     market.nse.quotes,     market.nse.snapshots,     market.nse.bars,     market.nse.meta
+// - nse     -> market.nse.trades,     market.nse.quotes,     market.nse.snapshots,     market.nse.bars,     market.nse.meta, market.nse.indices
 // Note:
 // - SEC filing events are published by SEC engine to a dedicated topic:
-//   market.sec.filings (not part of this 4-topic market-data mapping).
+//   market.sec.filings (not part of this market-data mapping).
 func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
 	src := strings.ToLower(strings.TrimSpace(source))
 	if src == "" {
 		src = "unknown"
 	}
-	return []string{
+	topics := []string{
 		fmt.Sprintf("%s.%s.trades", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.quotes", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.snapshots", k.TopicPrefix, src),
@@ -130,6 +213,10 @@ func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
 		fmt.Sprintf("%s.%s.raw", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.invalid", k.TopicPrefix, src),
 	}
+	if src == "nse" {
+		topics = append(topics, fmt.Sprintf("%s.%s.indices", k.TopicPrefix, src))
+	}
+	return topics
 }
 
 func (k *KafkaStream) writerForTopic(topic string) *kafka.Writer {
@@ -204,6 +291,29 @@ func (k *KafkaStream) encodeAvroConfluent(channel string, evt connectors.MarketE
 	}
 
 	record := buildKafkaRecordByChannel(channel, evt)
+
+	binaryPayload, err := codec.BinaryFromNative(nil, record)
+	if err != nil {
+		return nil, err
+	}
+
+	// Confluent wire format: magic-byte(0) + schema-id(4-bytes BE) + avro payload.
+	wire := make([]byte, 1+4+len(binaryPayload))
+	wire[0] = 0
+	binary.BigEndian.PutUint32(wire[1:5], uint32(schemaID))
+	copy(wire[5:], binaryPayload)
+	return wire, nil
+}
+
+func (k *KafkaStream) encodeAvroConfluentNative(channel string, record map[string]any) ([]byte, error) {
+	codec, err := k.codecForChannel(channel)
+	if err != nil {
+		return nil, err
+	}
+	schemaID, ok := k.schemaIDs[channel]
+	if !ok {
+		schemaID = k.schemaIDs["meta"]
+	}
 
 	binaryPayload, err := codec.BinaryFromNative(nil, record)
 	if err != nil {
@@ -354,6 +464,40 @@ func schemaForChannel(channel string) string {
 	    {"name":"schema_ver","type":"int"}
 	  ]
 	}`
+	case "indices":
+		return `{
+	  "type":"record",
+	  "name":"NSEHeatmapIndexV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"index_name","type":"string"},
+	    {"name":"timestamp","type":"string"},
+	    {"name":"constituents","type":{"type":"array","items":{
+	      "type":"record",
+	      "name":"NSEHeatmapConstituentV1",
+	      "fields":[
+	        {"name":"symbol","type":"string"},
+	        {"name":"lastPrice","type":"double"},
+	        {"name":"change","type":"double"},
+	        {"name":"pChange","type":"double"},
+	        {"name":"totalTradedVolume","type":"double"},
+	        {"name":"totalTradedValue","type":"double"},
+	        {"name":"ffmc","type":"double"},
+	        {"name":"dayHigh","type":"double"},
+	        {"name":"dayLow","type":"double"},
+	        {"name":"yearHigh","type":"double"},
+	        {"name":"yearLow","type":"double"},
+	        {"name":"meta","type":{
+	          "type":"record",
+	          "name":"NSEHeatmapMetaV1",
+	          "fields":[
+	            {"name":"industry","type":"string"}
+	          ]
+	        }}
+	      ]
+	    }}}
+	  ]
+	}`
 	default:
 		return `{
 	  "type":"record",
@@ -385,7 +529,7 @@ func schemaForChannel(channel string) string {
 
 func normalizeChannel(channel string) string {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
-	case "trades", "quotes", "bars", "meta", "snapshots", "raw", "invalid":
+	case "trades", "quotes", "bars", "meta", "snapshots", "raw", "invalid", "indices":
 		return strings.ToLower(strings.TrimSpace(channel))
 	case "snapshot":
 		return "snapshots"

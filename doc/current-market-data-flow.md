@@ -1,6 +1,6 @@
 # Current Market Data Flow (ASCII)
 
-## Primary Realtime Path (Alpaca)
+## Primary Realtime Path (Alpaca + NSE)
 
 ```text
 +--------------------+
@@ -19,14 +19,15 @@
           v
 +-----------------------------------------------+
 | KafkaStream (connector-direct canonical write) |
-| Topics: market.alpaca.{trades|quotes|snapshots|
-|         meta|raw|invalid}                      |
+| Topics: market.<source>.{trades|quotes|snapshots|
+|         meta|raw|invalid|indices*}             |
 +-------------------+---------------------------+
                     |
                     v
 +-------------------------------------------------+
 | KafkaMarketProcessor                            |
-| Consumes: trades, quotes, bars, meta, snapshots |
+| Consumes: trades, quotes, bars, meta, snapshots,|
+|           indices                               |
 +--------+------------------------+--------------+
          |                        |
          v                        v
@@ -61,6 +62,28 @@
                           | Frontend WS hook |
                           | useMarketStream  |
                           +------------------+
+```
+
+```text
++---------------------+
+| NSE REST Poller     |
+| (index + per-symbol)|
++----------+----------+
+           |
+           v
++------------------------------+
+| NSEConnector                 |
+| - emits derived trades (t)   |
+| - price > 0, size = 0        |
+| - no bid/ask in trade path   |
+| - emits heatmap indices feed |
++----------+-------------------+
+           |
+           v
+      KafkaStream
+           |
+           v
+  KafkaMarketProcessor -> Redis -> WS
 ```
 
 ## Redis Keys and Channels
@@ -102,12 +125,20 @@ Tick field rules:
 - Quote: `bid`, `ask`, optional `bid_size`, `ask_size` (no `price`, `size`)
 - Snapshot: `price`, `bid`, `ask`, optional `bid_size`, `ask_size` (no `size`)
 
+NSE trade note:
+- NSE derived trades are published as trade updates with `size = 0`.
+
+NSE indices note:
+- NSE index heatmap payloads are published to `market.nse.indices` (Avro `indices` schema).
+- Current processor path validates/decode-counts them but does not fan them out to Redis/WS.
+
 ## Notes
 
 - Alpaca canonical Kafka publish is connector-direct in runtime wiring.
 - Ingestor still publishes `raw` and `invalid` events.
 - WebSocket API stream to frontend is Redis-backed (no MarketStateEngine path).
 - Frontend overview charts are currently driven by screener/API data, not directly by Redis candles.
+- `*` `indices` is currently used by NSE heatmap feed and is not part of generic Alpaca event flow.
 
 ## Storage Side Paths
 
@@ -117,3 +148,4 @@ KafkaMarketProcessor
    |
    +--> PostgresStream (bars/candles persistence path)
 ```
+

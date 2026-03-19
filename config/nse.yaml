@@ -1,7 +1,7 @@
 nse:
   base_url: "https://www.nseindia.com/api"
   max_symbols: 50
-  poll_interval_seconds: 5
+  poll_interval: "5s"
   redis_addr: "localhost:6379"
   redis_ttl_seconds: 21600
   postgres_dsn: "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"

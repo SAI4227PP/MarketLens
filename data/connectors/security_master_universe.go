@@ -20,6 +20,7 @@ type securityMasterRow struct {
 	InstrumentID   string
 	Symbol         string
 	Exchange       string
+	AssetClass     string
 	Currency       string
 	ExchangeTicker string
 }
@@ -71,7 +72,8 @@ const q = `
 SELECT
     upper(trim(coalesce(i.instrument_id, ''))) AS instrument_id,
     upper(trim(coalesce(i.symbol, ''))) AS symbol,
-    upper(trim(coalesce(i.exchange_id, i.exchange, ex.exchange_id, ex.mic, ex.name, ''))) AS exchange,
+    upper(trim(coalesce(i.exchange, ex.exchange_id, ex.mic, ex.name, ''))) AS exchange,
+    upper(trim(coalesce(i.asset_class, ''))) AS asset_class,
     upper(trim(coalesce(f.currency, ''))) AS currency,
     upper(trim(coalesce(ii.exchange_ticker, ii.bse_code, ''))) AS exchange_ticker
 FROM instruments i
@@ -80,13 +82,13 @@ LEFT JOIN instrument_identifiers ii
 LEFT JOIN fundamentals f
     ON f.instrument_id = i.instrument_id
 LEFT JOIN exchanges ex
-    ON upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
-    OR upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.mic, '')))
-    OR upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.name, '')))
+    ON upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
+    OR upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.mic, '')))
+    OR upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.name, '')))
 WHERE
     i.active = TRUE
     AND (
-        upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = ANY($1)
+        upper(trim(coalesce(i.exchange, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.exchange_id, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.mic, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.name, ''))) = ANY($1)
@@ -111,7 +113,7 @@ LIMIT $2`
 	out := make([]securityMasterRow, 0, capHint)
 	for rows.Next() {
 		var row securityMasterRow
-		if err := rows.Scan(&row.InstrumentID, &row.Symbol, &row.Exchange, &row.Currency, &row.ExchangeTicker); err != nil {
+		if err := rows.Scan(&row.InstrumentID, &row.Symbol, &row.Exchange, &row.AssetClass, &row.Currency, &row.ExchangeTicker); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -147,7 +149,7 @@ func subscriptionSymbolForProvider(row securityMasterRow) string {
 	ticker := strings.ToUpper(strings.TrimSpace(row.ExchangeTicker))
 
 	switch exchange {
-	case "NSE", "BSE":
+	case "NSE", "BSE", "XNSE", "XBOM":
 		if ticker != "" {
 			if parts := strings.Split(ticker, ":"); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
 				return strings.ToUpper(strings.TrimSpace(parts[1]))
