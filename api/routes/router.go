@@ -31,7 +31,6 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/finnhub/economic", FinnhubEconomicHandler)
 
 	// Alpaca REST data endpoints.
-	mux.HandleFunc("/v1/alpaca/historical-bars", AlpacaHistoricalBarsHandler)
 	mux.HandleFunc("/v1/alpaca/snapshots", AlpacaSnapshotsHandler)
 	mux.HandleFunc("/v1/alpaca/assets", AlpacaAssetsHandler)
 

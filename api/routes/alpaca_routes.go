@@ -6,7 +6,6 @@ import (
 	"marketlens/data/connectors"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -64,33 +63,6 @@ func withAlpacaConnector(
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func AlpacaHistoricalBarsHandler(w http.ResponseWriter, r *http.Request) {
-	if !methodRequired(w, r, http.MethodGet) {
-		return
-	}
-
-	symbol, err := requireQuery(r, "symbol")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	timeframe := r.URL.Query().Get("timeframe")
-	start := r.URL.Query().Get("start")
-	end := r.URL.Query().Get("end")
-	limit := intEnvOrDefault("ALPACA_BARS_LIMIT_DEFAULT", 1000)
-
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if parsed := intEnvOrDefaultFromRaw(raw, 0); parsed > 0 {
-			limit = parsed
-		}
-	}
-
-	withAlpacaConnector(w, r, func(ctx context.Context, c *connectors.AlpacaConnector) (any, error) {
-		return c.FetchHistoricalBars(ctx, symbol, timeframe, start, end, limit)
-	})
-}
-
 func AlpacaSnapshotsHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
@@ -126,16 +98,4 @@ func AlpacaAssetsHandler(w http.ResponseWriter, r *http.Request) {
 	withAlpacaConnector(w, r, func(ctx context.Context, c *connectors.AlpacaConnector) (any, error) {
 		return c.FetchAssets(ctx, status)
 	})
-}
-
-func intEnvOrDefaultFromRaw(raw string, fallback int) int {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return fallback
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed <= 0 {
-		return fallback
-	}
-	return parsed
 }
