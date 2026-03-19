@@ -695,10 +695,6 @@ func (r *RedisStream) PublishHeatmapViews(
 		return errors.New("heatmap index name is required")
 	}
 
-	snapshotRaw, err := marshalVersionedHeatmapPayload(indexName, snapshot)
-	if err != nil {
-		return err
-	}
 	sectorRaw, err := marshalVersionedHeatmapPayload(indexName, sectorView)
 	if err != nil {
 		return err
@@ -708,10 +704,6 @@ func (r *RedisStream) PublishHeatmapViews(
 		return err
 	}
 
-	compressedSnapshot, err := gzipData(snapshotRaw)
-	if err != nil {
-		return err
-	}
 	compressedSector, err := gzipData(sectorRaw)
 	if err != nil {
 		return err
@@ -720,10 +712,6 @@ func (r *RedisStream) PublishHeatmapViews(
 	if err != nil {
 		return err
 	}
-	if len(compressedSnapshot) > maxHeatmapPayloadSz {
-		return errors.New("heatmap payload too large")
-	}
-
 	ttl := heatmapTTL(time.Now().UTC())
 	ttlSec := int64(ttl / time.Second)
 	if ttlSec <= 0 {
@@ -758,63 +746,96 @@ func (r *RedisStream) PublishHeatmapViews(
 	snapshotSeq := heatmapSnapshotSeq(snapshot)
 	shouldWriteSnapshot := snapshotSeq <= 1 || (snapshotSeq%heatmapSnapshotWriteEvery) == 0
 
-	updatePayload, err := json.Marshal(map[string]any{
-		"version":     1,
-		"index_name":  indexName,
-		"index_key":   suffix,
-		"updated_at":  time.Now().UTC().UnixMilli(),
-		"ttl_sec":     ttlSec,
-		"delta_batch": effectiveIndexDelta,
-	})
-	if err != nil {
-		return err
-	}
-	compressedUpdatePayload, err := gzipData(updatePayload)
-	if err != nil {
-		return err
-	}
-	allPayload, err := json.Marshal(map[string]any{
-		"version":       1,
-		"index_name":    "GLOBAL",
-		"index_key":     "GLOBAL",
-		"updated_at":    time.Now().UTC().UnixMilli(),
-		"ttl_sec":       ttlSec,
-		"scope":         "global",
-		"changed_index": suffix,
-		"delta_batch":   effectiveGlobalDelta,
-	})
-	if err != nil {
-		return err
-	}
-	compressedAllPayload, err := gzipData(allPayload)
-	if err != nil {
-		return err
-	}
-	sectorPayloads := make(map[string][]byte, 8)
-	for _, sector := range extractSectorRows(sectorView) {
-		sectorName := strings.TrimSpace(asStringAny(sector["sector"]))
-		if sectorName == "" {
-			continue
+	var compressedSnapshot []byte
+	if shouldWriteSnapshot {
+		snapshotRaw, serr := marshalVersionedHeatmapPayload(indexName, snapshot)
+		if serr != nil {
+			return serr
 		}
-		payload, perr := json.Marshal(map[string]any{
+		compressedSnapshot, err = gzipData(snapshotRaw)
+		if err != nil {
+			return err
+		}
+		if len(compressedSnapshot) > maxHeatmapPayloadSz {
+			return errors.New("heatmap payload too large")
+		}
+	}
+
+	nowMs := time.Now().UTC().UnixMilli()
+	var compressedUpdatePayload []byte
+	if publishIndexDelta {
+		updatePayload, uerr := json.Marshal(map[string]any{
+			"version":     1,
+			"index_name":  indexName,
+			"index_key":   suffix,
+			"updated_at":  nowMs,
+			"ttl_sec":     ttlSec,
+			"delta_batch": effectiveIndexDelta,
+		})
+		if uerr != nil {
+			return uerr
+		}
+		compressedUpdatePayload, err = gzipData(updatePayload)
+		if err != nil {
+			return err
+		}
+	}
+
+	var compressedAllPayload []byte
+	sectorPayloads := map[string][]byte{}
+	if publishGlobalDelta {
+		allPayload, aerr := json.Marshal(map[string]any{
 			"version":       1,
 			"index_name":    "GLOBAL",
-			"index_key":     "SECTOR:" + redisHeatmapIndexKey(sectorName),
-			"updated_at":    time.Now().UTC().UnixMilli(),
+			"index_key":     "GLOBAL",
+			"updated_at":    nowMs,
 			"ttl_sec":       ttlSec,
-			"scope":         "sector",
-			"sector":        sectorName,
+			"scope":         "global",
 			"changed_index": suffix,
 			"delta_batch":   effectiveGlobalDelta,
 		})
-		if perr != nil {
-			return perr
+		if aerr != nil {
+			return aerr
 		}
-		compressedPayload, cerr := gzipData(payload)
-		if cerr != nil {
-			return cerr
+		compressedAllPayload, err = gzipData(allPayload)
+		if err != nil {
+			return err
 		}
-		sectorPayloads[sectorName] = compressedPayload
+
+		sectorPayloads = make(map[string][]byte, 8)
+		for _, sector := range extractSectorRows(sectorView) {
+			sectorName := strings.TrimSpace(asStringAny(sector["sector"]))
+			if sectorName == "" {
+				continue
+			}
+			sectorDelta := effectiveGlobalDelta
+			sectorSymbols := extractSectorSymbols(sector)
+			if len(sectorSymbols) > 0 && len(sectorDelta.Data) > 0 {
+				sectorDelta.Data = filterHeatmapDeltasBySymbols(sectorDelta.Data, sectorSymbols)
+			}
+			if len(sectorDelta.Data) == 0 {
+				continue
+			}
+			payload, perr := json.Marshal(map[string]any{
+				"version":       1,
+				"index_name":    "GLOBAL",
+				"index_key":     "SECTOR:" + redisHeatmapIndexKey(sectorName),
+				"updated_at":    nowMs,
+				"ttl_sec":       ttlSec,
+				"scope":         "sector",
+				"sector":        sectorName,
+				"changed_index": suffix,
+				"delta_batch":   sectorDelta,
+			})
+			if perr != nil {
+				return perr
+			}
+			compressedPayload, cerr := gzipData(payload)
+			if cerr != nil {
+				return cerr
+			}
+			sectorPayloads[sectorName] = compressedPayload
+		}
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -967,6 +988,15 @@ func (r *RedisStream) SubscribeHeatmap(ctx context.Context, indexName string, bu
 				select {
 				case out <- row:
 				default:
+					// Prefer latest-wins under pressure: evict one queued item and retry.
+					select {
+					case <-out:
+					default:
+					}
+					select {
+					case out <- row:
+					default:
+					}
 					log.Printf("redis heatmap subscribe dropped update channel=%s", channel)
 				}
 			}
@@ -1213,6 +1243,76 @@ func extractSectorRows(v any) []map[string]any {
 			continue
 		}
 		out = append(out, row)
+	}
+	return out
+}
+
+func extractSectorSymbols(sectorRow map[string]any) map[string]struct{} {
+	if len(sectorRow) == 0 {
+		return nil
+	}
+	rawTiles, ok := sectorRow["tiles"]
+	if !ok || rawTiles == nil {
+		return nil
+	}
+
+	symbols := make(map[string]struct{}, 64)
+	switch tiles := rawTiles.(type) {
+	case []heatmapengine.HeatmapTile:
+		for _, t := range tiles {
+			s := strings.ToUpper(strings.TrimSpace(t.Symbol))
+			if s != "" {
+				symbols[s] = struct{}{}
+			}
+		}
+	case []map[string]any:
+		for _, row := range tiles {
+			s := strings.ToUpper(strings.TrimSpace(asStringAny(row["symbol"])))
+			if s != "" {
+				symbols[s] = struct{}{}
+			}
+		}
+	case []any:
+		for _, raw := range tiles {
+			switch t := raw.(type) {
+			case heatmapengine.HeatmapTile:
+				s := strings.ToUpper(strings.TrimSpace(t.Symbol))
+				if s != "" {
+					symbols[s] = struct{}{}
+				}
+			case map[string]any:
+				s := strings.ToUpper(strings.TrimSpace(asStringAny(t["symbol"])))
+				if s != "" {
+					symbols[s] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(symbols) == 0 {
+		return nil
+	}
+	return symbols
+}
+
+func filterHeatmapDeltasBySymbols(in []heatmapengine.HeatmapDelta, symbols map[string]struct{}) []heatmapengine.HeatmapDelta {
+	if len(in) == 0 || len(symbols) == 0 {
+		return nil
+	}
+	out := make([]heatmapengine.HeatmapDelta, 0, len(in))
+	for _, d := range in {
+		if d.Deleted {
+			// Keep deletions across sector channels; removing a missing symbol is safe.
+			out = append(out, d)
+			continue
+		}
+		s := strings.ToUpper(strings.TrimSpace(d.Symbol))
+		if s == "" {
+			continue
+		}
+		if _, ok := symbols[s]; !ok {
+			continue
+		}
+		out = append(out, d)
 	}
 	return out
 }

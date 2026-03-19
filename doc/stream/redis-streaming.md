@@ -62,7 +62,7 @@ Notes on `delta_batch.data`:
 - Delta rows are ordered by impact (`abs(p_change)` desc), then by symbol.
 - Index channel (`heatmap:index:<INDEX_KEY>`) publishes per-index `delta_batch`.
 - Global channel (`heatmap:global`) carries `global_delta` only (no full sectors in realtime payload).
-- Sector channels (`heatmap:sector:<SECTOR_KEY>`) carry sector-scoped `global_delta` metadata only.
+- Sector channels (`heatmap:sector:<SECTOR_KEY>`) carry sector-filtered `global_delta` rows (plus delete rows for safe cleanup).
 - Snapshot key writes are throttled by snapshot sequence (first snapshot + every `N` updates).
 
 Global update payload (delta-only realtime envelope):
@@ -93,6 +93,7 @@ Global update payload (delta-only realtime envelope):
 - Snapshot payload guard (`compressed snapshot <= 1_000_000 bytes`).
 - Realtime heatmap pub/sub payloads are gzip-compressed (`delta_batch` envelopes).
 - Heatmap deltas are replayable from Redis Streams (`XADD` ring buffer per channel).
+- Heatmap subscriber backpressure uses a latest-wins strategy (evict one queued row, enqueue newest).
 - Redis layer does not compute deltas; only engine-generated deltas are published.
 - Index catalog is maintained via Redis set (`SADD heatmap:indexes`).
 - All-index lookups use `SMEMBERS` on those sets (no `SCAN`/`KEYS`).
@@ -127,10 +128,4 @@ Sample response:
 - Indexed fallback: if `delta_batch` is missing, fallback is `LatestHeatmapViews(...)`.
 - Global stream consumes `heatmap:global`; sector streams consume `heatmap:sector:<SECTOR_KEY>`.
 - Live streams are batched in websocket layer (100ms / 64 max) before send.
-
-
-
-
-
-
 
