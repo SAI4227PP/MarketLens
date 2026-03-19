@@ -590,7 +590,6 @@ func heatmapDeltaPayloadFromRedis(provider string, msg map[string]any) (WSMessag
 		"seq":        deltaSeq,
 		"timestamp":  deltaTimestamp,
 		"data":       deltaRows,
-		"deltas":     deltaRows,
 	}
 	if scope := strings.TrimSpace(asString(msg["scope"])); scope != "" {
 		out["scope"] = scope

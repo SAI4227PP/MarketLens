@@ -71,16 +71,12 @@ Heatmap delta sample:
       { "symbol": "INFY", "p_change": 1.2, "color_bucket": "green" },
       { "symbol": "RELIANCE", "last_price": 2501.0 },
       { "symbol": "OLDCO", "deleted": true }
-    ],
-    "deltas": [
-      { "symbol": "INFY", "p_change": 1.2, "color_bucket": "green" }
     ]
   }
 }
 ```
 
 Compatibility notes:
-- Server includes `deltas` as an alias of `data` in heatmap delta envelopes.
 - Frontend should track `lastSeq` per delta scope/key and ignore deltas where `seq <= lastSeq`.
 
 ## Batching
@@ -156,3 +152,4 @@ Notes:
 ## Notes
 - Heatmap updates are Redis pub/sub backed with Redis Stream replay buffers for reconnect gap coverage.
 - Kafka market processor must be running for fresh heatmap data.
+
