@@ -582,9 +582,6 @@ func (p *PostgresStream) collectDirtyBarsForFlush(now time.Time) ([]*barState, [
 		if !b.dirty {
 			continue
 		}
-		if !shouldFlushDailyBarAtEOD(now, b) {
-			continue
-		}
 		dailyBars = append(dailyBars, cloneBar(b))
 		b.dirty = false
 	}
