@@ -119,6 +119,7 @@ func (c *ClickHouseQueryClient) QueryJSONEachRow(ctx context.Context, query stri
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
+	q.Set("allow_experimental_json_type", "1")
 	for k, v := range params {
 		q.Set("param_"+normalizeClickHouseParamKey(k), v)
 	}
@@ -165,6 +166,7 @@ func (c *ClickHouseQueryClient) Execute(ctx context.Context, query string, param
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
+	q.Set("allow_experimental_json_type", "1")
 	for k, v := range params {
 		q.Set("param_"+normalizeClickHouseParamKey(k), v)
 	}

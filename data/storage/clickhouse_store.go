@@ -2295,6 +2295,7 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
+	q.Set("allow_experimental_json_type", "1")
 	req.URL.RawQuery = q.Encode()
 
 	resp, err := c.client.Do(req)
