@@ -673,6 +673,22 @@ func (h *HeatmapEngine) BuildGlobalSectorView() ([]SectorHeatmap, error) {
 		}
 		resultScratch = append(resultScratch, row)
 	}
+
+	// Defensive normalization to keep total sector weight stable at ~1.0 even
+	// under floating-point accumulation drift.
+	weightSum := 0.0
+	for i := range resultScratch {
+		if resultScratch[i].Weight > 0 {
+			weightSum += resultScratch[i].Weight
+		}
+	}
+	if weightSum > 0 && math.Abs(weightSum-1.0) > 1e-9 {
+		for i := range resultScratch {
+			if resultScratch[i].Weight > 0 {
+				resultScratch[i].Weight = resultScratch[i].Weight / weightSum
+			}
+		}
+	}
 	h.sectorMu.RUnlock()
 
 	sort.Slice(resultScratch, func(i, j int) bool {
@@ -886,10 +902,12 @@ func normalizeSector(industry string) string {
 		return "Metals & Mining"
 	case containsAny(i, "chemical", "agrochemical", "fertilizer", "carbon black", "petrochemical"):
 		return "Chemicals"
-	case containsAny(i, "power", "utilities", "utility", "transmission", "distribution", "electricity", "renewable"):
-		return "Utilities"
 	case containsAny(i, "oil", "gas", "energy", "refiner", "petroleum", "lpg", "cng", "png", "lng", "exploration"):
 		return "Energy"
+	case containsAny(i, "auto", "vehicle", "tyre", "wheel"):
+		return "Auto"
+	case containsAny(i, "power", "utilities", "utility", "transmission", "distribution", "electricity", "renewable"):
+		return "Utilities"
 	case containsAny(i, "appliances", "consumer electronics", "electrical equipment", "electricals", "durables"):
 		return "Consumer Durables"
 	case containsAny(i, "retail", "e-commerce", "internet", "catalogue", "hotel", "resort", "restaurant", "travel", "airline", "leisure"):
@@ -900,8 +918,6 @@ func normalizeSector(industry string) string {
 		return "IT"
 	case containsAny(i, "pharma", "healthcare", "hospital", "drug"):
 		return "Pharma"
-	case containsAny(i, "auto", "vehicle", "tyre", "wheel"):
-		return "Auto"
 	case containsAny(i, "fmcg", "consumer", "food", "beverage", "paint", "personal care", "packaged foods"):
 		return "FMCG"
 	default:
@@ -1775,6 +1791,4 @@ func releaseSectorHeatmapSlice(buf []SectorHeatmap) {
 	buf = buf[:0]
 	heatmapSectorSlicePool.Put(&buf)
 }
-
-
 
