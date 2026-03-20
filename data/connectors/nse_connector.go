@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand"
 	"marketlens/data/storage"
 	"net/http"
@@ -23,6 +24,13 @@ type NSEConfig struct {
 	BaseURL             string
 	Universe            UniverseConfig
 	MaxSymbols          int
+	RequestTimeout      time.Duration
+	IndexRequestTimeout time.Duration
+	IndexBatchBudget    time.Duration
+	SymbolRetryDelay    time.Duration
+	SymbolWorkers       int
+	SymbolMaxRetries    int
+	CycleLogEvery       int
 	RedisAddr           string
 	RedisTTL            time.Duration
 	PostgresDSN         string
@@ -51,6 +59,7 @@ type NSEConnector struct {
 	kafkaPublish func(context.Context, MarketEvent) error
 	kafkaPublishToChannel func(context.Context, MarketEvent, string, string) error
 	kafkaPublishJSONToChannel func(context.Context, any, string, string) error
+	cycleSeq atomic.Int64
 }
 
 type nseSymbolMeta struct {
@@ -72,10 +81,13 @@ const nseEventTypeTrade = "t"
 const nseEventQualityDerivedTrade = "derived_trade"
 
 const (
-	nsePerRequestTimeout = 5 * time.Second
-	nseSymbolRetryDelay  = 120 * time.Millisecond
-	nseSymbolWorkers     = 8
-	nseSymbolMaxRetries  = 2
+	nseDefaultRequestTimeout      = 5 * time.Second
+	nseDefaultIndexRequestTimeout = 2 * time.Second
+	nseDefaultIndexBatchBudget    = 6 * time.Second
+	nseDefaultSymbolRetryDelay    = 120 * time.Millisecond
+	nseDefaultSymbolWorkers       = 8
+	nseDefaultSymbolMaxRetries    = 2
+	nseDefaultCycleLogEvery       = 5
 	nseDefaultPollIndex  = "NIFTY 50"
 	nseMaxIndexFanout    = 12
 )
@@ -100,6 +112,13 @@ func NewNSEConnector(seed int64, universeCfg UniverseConfig) *NSEConnector {
 		BaseURL:             "https://www.nseindia.com/api",
 		Universe:            universeCfg,
 		MaxSymbols:          50,
+		RequestTimeout:      nseDefaultRequestTimeout,
+		IndexRequestTimeout: nseDefaultIndexRequestTimeout,
+		IndexBatchBudget:    nseDefaultIndexBatchBudget,
+		SymbolRetryDelay:    nseDefaultSymbolRetryDelay,
+		SymbolWorkers:       nseDefaultSymbolWorkers,
+		SymbolMaxRetries:    nseDefaultSymbolMaxRetries,
+		CycleLogEvery:       nseDefaultCycleLogEvery,
 		RedisAddr:           "localhost:6379",
 		RedisTTL:            6 * time.Hour,
 		PostgresDSN:         "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable",
@@ -120,6 +139,27 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 	}
 	if cfg.MaxSymbols <= 0 {
 		cfg.MaxSymbols = 50
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = nseDefaultRequestTimeout
+	}
+	if cfg.IndexRequestTimeout <= 0 {
+		cfg.IndexRequestTimeout = nseDefaultIndexRequestTimeout
+	}
+	if cfg.IndexBatchBudget <= 0 {
+		cfg.IndexBatchBudget = nseDefaultIndexBatchBudget
+	}
+	if cfg.SymbolRetryDelay <= 0 {
+		cfg.SymbolRetryDelay = nseDefaultSymbolRetryDelay
+	}
+	if cfg.SymbolWorkers <= 0 {
+		cfg.SymbolWorkers = nseDefaultSymbolWorkers
+	}
+	if cfg.SymbolMaxRetries < 0 {
+		cfg.SymbolMaxRetries = nseDefaultSymbolMaxRetries
+	}
+	if cfg.CycleLogEvery <= 0 {
+		cfg.CycleLogEvery = nseDefaultCycleLogEvery
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 5 * time.Second
@@ -253,12 +293,14 @@ func (n *NSEConnector) pollLoop() {
 	defer ticker.Stop()
 
 	for !n.closed.Load() {
+		cycleStart := time.Now()
+		cycleID := n.cycleSeq.Add(1)
 		// Poll order per cycle (strict):
 		// 1) /marketStatus
 		// 2) index snapshots from topIndices via /equity-stockIndices
 		// 3) /quote-equity only for symbols still missing after index pass (with retries)
 		// 4) cycle ends; wait for next ticker interval
-		statusCtx, statusCancel := context.WithTimeout(context.Background(), nsePerRequestTimeout)
+		statusCtx, statusCancel := context.WithTimeout(context.Background(), n.cfg.RequestTimeout)
 		statusPayload, marketOpen, statusErr := n.fetchCapitalMarketStatus(statusCtx)
 		statusCancel()
 		if statusErr != nil {
@@ -276,7 +318,7 @@ func (n *NSEConnector) pollLoop() {
 		}
 
 		// Prefer index-first snapshots (topIndices, one-by-one) to reduce per-symbol fan-out.
-		batchCtx, batchCancel := context.WithTimeout(context.Background(), 3*nsePerRequestTimeout)
+		batchCtx, batchCancel := context.WithTimeout(context.Background(), n.cfg.IndexBatchBudget)
 		seenFromIndices := make(map[string]struct{}, len(symbols))
 		emittedThisCycle := newNSECycleEmitSet(len(symbols))
 		_, _, err = n.fetchBatchIndexPrices(batchCtx, symbolSet, func(snap nseIndexSnapshot, idxPrices map[string]float64) {
@@ -324,6 +366,16 @@ func (n *NSEConnector) pollLoop() {
 			n.emitErr(err)
 		}
 		n.pollSymbolsCallByCall(remaining, emittedThisCycle)
+		if n.cfg.CycleLogEvery > 0 && cycleID%int64(n.cfg.CycleLogEvery) == 0 {
+			log.Printf(
+				"nse cycle summary cycle=%d universe=%d covered_by_indices=%d fallback=%d duration_ms=%d",
+				cycleID,
+				len(symbols),
+				len(seenFromIndices),
+				len(remaining),
+				time.Since(cycleStart).Milliseconds(),
+			)
+		}
 
 		<-ticker.C
 	}
@@ -333,7 +385,7 @@ func (n *NSEConnector) pollSymbolsCallByCall(symbols []string, emittedThisCycle 
 	if len(symbols) == 0 {
 		return
 	}
-	workers := nseSymbolWorkers
+	workers := n.cfg.SymbolWorkers
 	if workers <= 0 {
 		workers = 1
 	}
@@ -370,18 +422,18 @@ func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string, emittedThisCycle
 		tradeSnapshot NSETradeSnapshot
 		qerr          error
 	)
-	for attempt := 0; attempt <= nseSymbolMaxRetries; attempt++ {
-		reqCtx, cancel := context.WithTimeout(context.Background(), nsePerRequestTimeout)
+	for attempt := 0; attempt <= n.cfg.SymbolMaxRetries; attempt++ {
+		reqCtx, cancel := context.WithTimeout(context.Background(), n.cfg.RequestTimeout)
 		tradeSnapshot, qerr = n.fetchTradeSnapshot(reqCtx, symbol)
 		cancel()
 		if qerr == nil {
 			break
 		}
-		if attempt == nseSymbolMaxRetries {
+		if attempt == n.cfg.SymbolMaxRetries {
 			n.emitErr(qerr)
 			return
 		}
-		time.Sleep(nseSymbolRetryDelay + time.Duration(rand.Intn(80))*time.Millisecond)
+		time.Sleep(n.cfg.SymbolRetryDelay + time.Duration(rand.Intn(80))*time.Millisecond)
 	}
 
 	price, ok := lastPriceFromNSETradeSnapshot(tradeSnapshot)
@@ -430,6 +482,11 @@ func (n *NSEConnector) buildSubscriptionUniverse(ctx context.Context) ([]string,
 		}
 		symbol := subscriptionSymbolForProvider(row)
 		if symbol == "" {
+			continue
+		}
+		// Exclude government-securities style symbols from equity trade polling.
+		// Example: "668GS2040-GS" can appear in masters but does not behave like equity quotes.
+		if strings.Contains(strings.ToUpper(symbol), "-GS") {
 			continue
 		}
 		if _, ok := seen[symbol]; ok {
@@ -655,8 +712,11 @@ func (n *NSEConnector) fetchBatchIndexPrices(
 	snapshots := make([]nseIndexSnapshot, 0, len(indexNames))
 
 	for _, idx := range indexNames {
-		indexName, payload, idxPrices, err := n.fetchIndexSnapshot(ctx, idx, symbols)
+		idxCtx, cancel := context.WithTimeout(ctx, n.cfg.IndexRequestTimeout)
+		indexName, payload, idxPrices, err := n.fetchIndexSnapshot(idxCtx, idx, symbols)
+		cancel()
 		if err != nil {
+			n.emitErr(fmt.Errorf("nse index snapshot failed index=%s: %w", strings.TrimSpace(idx), err))
 			continue
 		}
 		snapshots = append(snapshots, nseIndexSnapshot{IndexName: indexName, Payload: payload})

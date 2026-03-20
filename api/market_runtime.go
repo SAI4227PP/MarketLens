@@ -55,6 +55,13 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 		BaseURL:             envOrDefault("NSE_BASE_URL", "https://www.nseindia.com/api"),
 		Universe:            loadNSEUniverseConfig(),
 		MaxSymbols:          intEnvOrDefault("NSE_MAX_SYMBOLS", 50),
+		RequestTimeout:      durationMillisEnvOrDefault("NSE_REQUEST_TIMEOUT_MS", 5000),
+		IndexRequestTimeout: durationMillisEnvOrDefault("NSE_INDEX_REQUEST_TIMEOUT_MS", 2000),
+		IndexBatchBudget:    durationMillisEnvOrDefault("NSE_INDEX_BATCH_BUDGET_MS", 6000),
+		SymbolRetryDelay:    durationMillisEnvOrDefault("NSE_SYMBOL_RETRY_DELAY_MS", 120),
+		SymbolWorkers:       intEnvOrDefault("NSE_SYMBOL_WORKERS", 8),
+		SymbolMaxRetries:    intEnvOrDefault("NSE_SYMBOL_MAX_RETRIES", 2),
+		CycleLogEvery:       intEnvOrDefault("NSE_CYCLE_LOG_EVERY", 5),
 		RedisAddr:           sinks.redisAddr,
 		RedisTTL:            durationSecondsEnvOrDefault("NSE_REDIS_TTL_SECONDS", 21600),
 		PostgresDSN:         sinks.postgresDSN,
@@ -347,6 +354,14 @@ func durationSecondsEnvOrDefault(key string, fallback int) time.Duration {
 		seconds = fallback
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+func durationMillisEnvOrDefault(key string, fallback int) time.Duration {
+	ms := intEnvOrDefault(key, fallback)
+	if ms <= 0 {
+		ms = fallback
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func csvList(raw string) []string {

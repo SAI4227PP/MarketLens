@@ -2,6 +2,13 @@ nse:
   base_url: "https://www.nseindia.com/api"
   max_symbols: 50
   poll_interval: "5s"
+  request_timeout_ms: 5000
+  index_request_timeout_ms: 2000
+  index_batch_budget_ms: 6000
+  symbol_workers: 8
+  symbol_max_retries: 2
+  symbol_retry_delay_ms: 120
+  cycle_log_every: 5
   redis_addr: "localhost:6379"
   redis_ttl_seconds: 21600
   postgres_dsn: "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
@@ -10,5 +17,6 @@ nse:
   clickhouse_rest_table: "rest_data"
   symbol_mode: "all"
   symbols: []
+  include_symbols: []
   universe_filters:
     exclude_symbols: []

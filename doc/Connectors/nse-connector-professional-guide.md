@@ -26,6 +26,7 @@ Primary implementation:
   - 3) if market is open, calls index snapshots first using static `topIndices` via `/equity-stockIndices` (one-by-one in order)
   - 4) emits ticks as each index snapshot is processed (no wait for full index fanout)
   - 5) each symbol is emitted at most once per cycle even if present in multiple indices
+  - index fetch latency controls: per-index request timeout is short and total index-phase budget is bounded per cycle
   - 6) then falls back to per-symbol `/quote-equity` for symbols missing from index snapshots, with up to 2 retries per symbol in the same cycle
   - 7) missing-symbol fallback is processed concurrently with a bounded worker pool for lower end-to-end cycle latency
   - 8) cycle ends and waits for next poll interval
@@ -131,12 +132,21 @@ Group id:
 
 ## 10. Operational Notes
 - Ensure `KAFKA_BROKERS` is configured for realtime flow.
+- Runtime config source order: environment variables override `config/nse.yaml` values, which override built-in defaults.
 - Ensure Redis env for NSE stream is configured:
   - `NSE_REDIS_ADDR` (fallback `REDIS_ADDR`)
   - `NSE_TRADE_STREAM_KEY` (fallback `MARKET_STREAM_KEY`)
 - Ensure backend container has outbound internet egress and DNS resolution for `www.nseindia.com` (HTTPS 443 + DNS 53).
 - Cloudflare Tunnel is ingress-only; it does not provide outbound DNS/HTTPS for NSE polling.
 - Avoid forcing DNS TCP (`dns_opt: use-vc`) unless required by your environment.
+- Latency tuning knobs (runtime env):
+  - `NSE_REQUEST_TIMEOUT_MS` (default `5000`)
+  - `NSE_INDEX_REQUEST_TIMEOUT_MS` (default `2000`)
+  - `NSE_INDEX_BATCH_BUDGET_MS` (default `6000`)
+  - `NSE_SYMBOL_WORKERS` (default `8`)
+  - `NSE_SYMBOL_MAX_RETRIES` (default `2`)
+  - `NSE_SYMBOL_RETRY_DELAY_MS` (default `120`)
+  - `NSE_CYCLE_LOG_EVERY` (default `5`) for periodic cycle summary logs
 - Monitor:
   - index-path hit ratio vs fallback ratio
   - NSE request failures and warmup retry frequency

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"marketlens/data/connectors"
 	heatmapengine "marketlens/data/engines/heatmap"
 	"strings"
@@ -304,7 +305,9 @@ func (p *KafkaMarketProcessor) publishToSinks(ctx context.Context, evt connector
 	}
 	if p.clickhouse != nil {
 		if err := p.clickhouse.Publish(ctx, evt); err != nil {
-			return fmt.Errorf("clickhouse publish failed: %w", err)
+			// ClickHouse is an auxiliary analytics sink for this realtime path.
+			// Keep Kafka->Redis/WebSocket flow alive when ClickHouse is unavailable/misconfigured.
+			log.Printf("kafka processor sink warning: clickhouse publish failed source=%s symbol=%s: %v", evt.Source, evt.Symbol, err)
 		}
 	}
 	if p.postgres != nil {
