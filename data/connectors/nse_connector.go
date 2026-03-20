@@ -92,6 +92,7 @@ const (
 	nseDefaultSymbolWorkers       = 8
 	nseDefaultSymbolMaxRetries    = 2
 	nseDefaultCycleLogEvery       = 5
+	nseMinPollInterval            = time.Minute
 	nseDefaultPollIndex  = "NIFTY 50"
 	nseMaxIndexFanout    = 12
 	nseWarmupMaxAttempts  = 3
@@ -141,7 +142,7 @@ func NewNSEConnector(seed int64, universeCfg UniverseConfig) *NSEConnector {
 		ClickHouseEndpoint:  "http://localhost:8123",
 		ClickHouseDatabase:  "market_data",
 		ClickHouseRestTable: "rest_data",
-		PollInterval:        5 * time.Second,
+		PollInterval:        nseMinPollInterval,
 	})
 }
 
@@ -178,7 +179,10 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 		cfg.CycleLogEvery = nseDefaultCycleLogEvery
 	}
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = 5 * time.Second
+		cfg.PollInterval = nseMinPollInterval
+	}
+	if cfg.PollInterval < nseMinPollInterval {
+		cfg.PollInterval = nseMinPollInterval
 	}
 	if cfg.RedisAddr == "" {
 		cfg.RedisAddr = "localhost:6379"

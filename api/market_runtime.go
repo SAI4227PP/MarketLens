@@ -68,7 +68,7 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 		ClickHouseEndpoint:  envOrDefault("NSE_CLICKHOUSE_ENDPOINT", envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
 		ClickHouseDatabase:  envOrDefault("NSE_CLICKHOUSE_DATABASE", envOrDefault("CLICKHOUSE_DATABASE", "market_data")),
 		ClickHouseRestTable: envOrDefault("NSE_CLICKHOUSE_REST_TABLE", "rest_data"),
-		PollInterval:        durationSecondsEnvOrDefault("NSE_POLL_INTERVAL_SECONDS", 5),
+		PollInterval:        durationSecondsEnvOrDefault("NSE_POLL_INTERVAL_SECONDS", 60),
 	})
 	nseConnector.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
 	nseConnector.SetKafkaJSONChannelPublisher(func(c context.Context, payload any, channel, key string) error {
