@@ -24,6 +24,7 @@ import (
 type KafkaMarketProcessor struct {
 	readers    []*kafka.Reader
 	channels   []string
+	source     string
 	codecs     map[string]*goavro.Codec
 	invalidW   *kafka.Writer
 	redis      *RedisStream
@@ -105,6 +106,7 @@ func NewKafkaMarketProcessor(
 	return &KafkaMarketProcessor{
 		readers:    readers,
 		channels:   channels,
+		source:     src,
 		codecs:     codecs,
 		invalidW: &kafka.Writer{
 			Addr:                   kafka.TCP(brokers...),
@@ -128,6 +130,15 @@ func NewKafkaMarketProcessor(
 func (p *KafkaMarketProcessor) Run(ctx context.Context) error {
 	if p == nil {
 		return nil
+	}
+	// Safeguard: if processor restarts after partial sink write failures,
+	// replay latest Redis snapshot into Postgres before consuming new Kafka messages.
+	if p.redis != nil && p.postgres != nil {
+		replayCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := p.replayLatestRedisToPostgres(replayCtx); err != nil {
+			log.Printf("kafka processor replay warning source=%s: %v", p.source, err)
+		}
+		cancel()
 	}
 	if p.candles != nil {
 		p.candles.Start()
@@ -352,6 +363,44 @@ func (p *KafkaMarketProcessor) Metrics() map[string]int64 {
 		}
 	}
 	return out
+}
+
+func (p *KafkaMarketProcessor) replayLatestRedisToPostgres(ctx context.Context) error {
+	if p == nil || p.redis == nil || p.postgres == nil {
+		return nil
+	}
+	const replayLimit = 5000
+	rows, err := p.redis.LatestSnapshot(ctx, replayLimit, p.source)
+	if err != nil {
+		return fmt.Errorf("redis snapshot read failed: %w", err)
+	}
+	for _, row := range rows {
+		evt := connectors.MarketEvent{
+			InstrumentID: strings.TrimSpace(asString(row["instrument_id"])),
+			Symbol:       strings.ToUpper(strings.TrimSpace(asString(row["symbol"]))),
+			Exchange:     strings.ToUpper(strings.TrimSpace(asString(row["exchange"]))),
+			Source:       strings.ToLower(strings.TrimSpace(asString(row["source"]))),
+			Currency:     strings.ToUpper(strings.TrimSpace(asString(row["currency"]))),
+			EventType:    strings.ToLower(strings.TrimSpace(asString(row["event_type"]))),
+			EventTime:    asInt64(row["event_time"]),
+			IngestTime:   asInt64(row["ingest_time"]),
+			Sequence:     asInt64(row["sequence"]),
+			Price:        asFloat64(row["price"]),
+			Size:         asFloat64(row["size"]),
+			Bid:          asFloat64(row["bid"]),
+			Ask:          asFloat64(row["ask"]),
+			BidSize:      asFloat64(row["bid_size"]),
+			AskSize:      asFloat64(row["ask_size"]),
+			Quality:      strings.TrimSpace(asString(row["quality"])),
+		}
+		if evt.Symbol == "" || evt.Source == "" || evt.EventType == "" || evt.EventTime <= 0 {
+			continue
+		}
+		if err := p.postgres.Publish(ctx, evt); err != nil {
+			return fmt.Errorf("postgres replay publish failed symbol=%s: %w", evt.Symbol, err)
+		}
+	}
+	return nil
 }
 
 func (p *KafkaMarketProcessor) LatestHeatmap(indexName string) (heatmapengine.HeatmapSnapshot, bool) {
