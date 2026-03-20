@@ -81,6 +81,7 @@ const nseEventTypeTrade = "t"
 const nseEventQualityDerivedTrade = "derived_trade"
 
 const (
+	nseDefaultMaxSymbols          = 2000
 	nseDefaultRequestTimeout      = 5 * time.Second
 	nseDefaultIndexRequestTimeout = 2 * time.Second
 	nseDefaultIndexBatchBudget    = 6 * time.Second
@@ -111,7 +112,7 @@ func NewNSEConnector(seed int64, universeCfg UniverseConfig) *NSEConnector {
 	return NewNSEConnectorWithConfig(NSEConfig{
 		BaseURL:             "https://www.nseindia.com/api",
 		Universe:            universeCfg,
-		MaxSymbols:          50,
+		MaxSymbols:          nseDefaultMaxSymbols,
 		RequestTimeout:      nseDefaultRequestTimeout,
 		IndexRequestTimeout: nseDefaultIndexRequestTimeout,
 		IndexBatchBudget:    nseDefaultIndexBatchBudget,
@@ -138,7 +139,7 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 		cfg.BaseURL = "https://www.nseindia.com/api"
 	}
 	if cfg.MaxSymbols <= 0 {
-		cfg.MaxSymbols = 50
+		cfg.MaxSymbols = nseDefaultMaxSymbols
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = nseDefaultRequestTimeout

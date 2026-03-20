@@ -54,7 +54,7 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 	nseConnector := connectors.NewNSEConnectorWithConfig(connectors.NSEConfig{
 		BaseURL:             envOrDefault("NSE_BASE_URL", "https://www.nseindia.com/api"),
 		Universe:            loadNSEUniverseConfig(),
-		MaxSymbols:          intEnvOrDefault("NSE_MAX_SYMBOLS", 50),
+		MaxSymbols:          intEnvOrDefault("NSE_MAX_SYMBOLS", 2000),
 		RequestTimeout:      durationMillisEnvOrDefault("NSE_REQUEST_TIMEOUT_MS", 5000),
 		IndexRequestTimeout: durationMillisEnvOrDefault("NSE_INDEX_REQUEST_TIMEOUT_MS", 2000),
 		IndexBatchBudget:    durationMillisEnvOrDefault("NSE_INDEX_BATCH_BUDGET_MS", 6000),
@@ -289,7 +289,7 @@ func loadNSEUniverseConfig() connectors.UniverseConfig {
 	}
 	cfg := connectors.UniverseConfig{
 		SymbolMode: symbolMode,
-		MaxSymbols: intEnvOrDefault("NSE_MAX_SYMBOLS", 50),
+		MaxSymbols: intEnvOrDefault("NSE_MAX_SYMBOLS", 2000),
 	}
 	if symbols := csvList(envOrDefault("NSE_SYMBOLS", "")); len(symbols) > 0 {
 		cfg.Symbols = symbols
