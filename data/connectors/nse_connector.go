@@ -107,6 +107,14 @@ var topIndices = []string{
 	"NIFTY ENERGY",
 }
 
+var nseNonPollableSymbolSuffixes = []string{
+	"-GS", // government securities
+	"-SG", // sovereign gold style symbols
+	"-GB", // government bond variants
+	"-TB", // treasury bills
+	"-RR", // rights/renunciation style symbols
+}
+
 func NewNSEConnector(seed int64, universeCfg UniverseConfig) *NSEConnector {
 	_ = seed
 	return NewNSEConnectorWithConfig(NSEConfig{
@@ -485,9 +493,9 @@ func (n *NSEConnector) buildSubscriptionUniverse(ctx context.Context) ([]string,
 		if symbol == "" {
 			continue
 		}
-		// Exclude government-securities style symbols from equity trade polling.
-		// Example: "668GS2040-GS" can appear in masters but does not behave like equity quotes.
-		if strings.Contains(strings.ToUpper(symbol), "-GS") {
+		// Exclude non-pollable instruments that can leak through masters as EQUITY.
+		// These symbols usually do not return a valid quote-equity lastPrice.
+		if !isNSEPollableSymbol(symbol) {
 			continue
 		}
 		if _, ok := seen[symbol]; ok {
@@ -661,6 +669,19 @@ func (n *NSEConnector) FetchIndexConstituents(ctx context.Context, index string)
 		}
 	}
 	return out, err
+}
+
+func isNSEPollableSymbol(symbol string) bool {
+	key := strings.ToUpper(strings.TrimSpace(symbol))
+	if key == "" {
+		return false
+	}
+	for _, suffix := range nseNonPollableSymbolSuffixes {
+		if strings.HasSuffix(key, suffix) {
+			return false
+		}
+	}
+	return true
 }
 
 type nseIndexSnapshot struct {
