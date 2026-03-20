@@ -163,6 +163,7 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 	}
 	primaryKey := normalizedInstrumentKey(evt.InstrumentID, symbol)
 	eventType := strings.ToLower(strings.TrimSpace(evt.EventType))
+	source := strings.ToLower(strings.TrimSpace(evt.Source))
 	if evt.EventTime <= 0 {
 		return nil
 	}
@@ -173,19 +174,24 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 
 	switch eventType {
 	case "q", "snapshot":
-		if evt.Bid <= 0 || evt.Ask <= 0 || evt.Ask < evt.Bid {
-			return nil
-		}
-		processingTimeMs := time.Now().UTC().UnixMilli()
-		for _, spec := range c.intervals {
-			shard := c.shardForKey(shardRoutingKey(primaryKey, spec.name))
-			if shard == nil {
-				continue
+		// Keep quote cache when quote data is present.
+		if evt.Bid > 0 && evt.Ask > 0 && evt.Ask >= evt.Bid {
+			processingTimeMs := time.Now().UTC().UnixMilli()
+			for _, spec := range c.intervals {
+				shard := c.shardForKey(shardRoutingKey(primaryKey, spec.name))
+				if shard == nil {
+					continue
+				}
+				shard.mu.Lock()
+				setQuoteLocked(shard, primaryKey, evt.Bid, evt.Ask, evt.EventTime)
+				shard.lastSeen["Q|"+primaryKey] = processingTimeMs
+				shard.mu.Unlock()
 			}
-			shard.mu.Lock()
-			setQuoteLocked(shard, primaryKey, evt.Bid, evt.Ask, evt.EventTime)
-			shard.lastSeen["Q|"+primaryKey] = processingTimeMs
-			shard.mu.Unlock()
+		}
+		// NSE emits derived price updates where quote fields can be absent.
+		// Build candles from price updates for NSE even on snapshot events.
+		if source == "nse" && evt.Price > 0 {
+			return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
 		}
 		return nil
 	case "t":

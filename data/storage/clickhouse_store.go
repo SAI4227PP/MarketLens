@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -18,8 +20,11 @@ type ClickHouseRecordStore struct {
 	database  string
 	restTable string
 	client    *http.Client
+	username  string
+	password  string
 	tickReady sync.Map // table -> struct{}
 	tickInit  sync.Map // table -> *sync.Mutex
+	tickInitBlockedUntil sync.Map // table -> unix milli
 }
 
 type ClickHouseTick struct {
@@ -51,11 +56,31 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 	if restTable == "" {
 		restTable = "rest_data"
 	}
+	rawEndpoint := strings.TrimRight(endpoint, "/")
+	username := strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USERNAME"))
+	}
+	password := strings.TrimSpace(os.Getenv("CLICKHOUSE_PASSWORD"))
+	if u, err := url.Parse(rawEndpoint); err == nil && u != nil {
+		if u.User != nil {
+			if username == "" {
+				username = u.User.Username()
+			}
+			if pw, ok := u.User.Password(); ok && password == "" {
+				password = pw
+			}
+			u.User = nil
+			rawEndpoint = strings.TrimRight(u.String(), "/")
+		}
+	}
 	return &ClickHouseRecordStore{
-		endpoint:  strings.TrimRight(endpoint, "/"),
+		endpoint:  rawEndpoint,
 		database:  database,
 		restTable: restTable,
 		client:    &http.Client{Timeout: 15 * time.Second},
+		username:  username,
+		password:  password,
 	}
 }
 
@@ -2046,6 +2071,9 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	}
 	table = resolveTickTable(table, tick.Exchange)
 	if err := c.ensureTickTableOnce(ctx, table); err != nil {
+		if isClickHouseAuthError(err) || isTickInitCooldownError(err) {
+			return nil
+		}
 		return err
 	}
 	b, err := json.Marshal(tick)
@@ -2053,7 +2081,13 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 		return err
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", c.database, table)
-	return c.exec(ctx, query, append(b, '\n'))
+	if err := c.exec(ctx, query, append(b, '\n')); err != nil {
+		if isClickHouseAuthError(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func resolveTickTable(table, exchange string) string {
@@ -2169,6 +2203,15 @@ func normalizeRecordDimensions(record MarketDataRecord) (string, string, string)
 }
 
 func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table string) error {
+	if untilAny, ok := c.tickInitBlockedUntil.Load(table); ok {
+		if untilMs, okMs := untilAny.(int64); okMs && untilMs > 0 {
+			nowMs := time.Now().UTC().UnixMilli()
+			if nowMs < untilMs {
+				return &tickInitCooldownError{Table: table, UntilUnixMs: untilMs}
+			}
+			c.tickInitBlockedUntil.Delete(table)
+		}
+	}
 	if _, ok := c.tickReady.Load(table); ok {
 		return nil
 	}
@@ -2183,6 +2226,9 @@ func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table s
 	}
 
 	if err := c.EnsureTickTable(ctx, table); err != nil {
+		if isClickHouseAuthError(err) {
+			c.tickInitBlockedUntil.Store(table, time.Now().UTC().Add(5*time.Minute).UnixMilli())
+		}
 		return err
 	}
 
@@ -2248,6 +2294,9 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.username) != "" {
+		req.SetBasicAuth(c.username, c.password)
+	}
 	if isGzipped {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
@@ -2261,7 +2310,7 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("clickhouse request failed status=%d query=%s", resp.StatusCode, query)
+		return &clickHouseHTTPError{StatusCode: resp.StatusCode, Query: query}
 	}
 	return nil
 }
@@ -2386,6 +2435,40 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+type clickHouseHTTPError struct {
+	StatusCode int
+	Query      string
+}
+
+func (e *clickHouseHTTPError) Error() string {
+	return fmt.Sprintf("clickhouse request failed status=%d query=%s", e.StatusCode, e.Query)
+}
+
+func isClickHouseAuthError(err error) bool {
+	var httpErr *clickHouseHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+type tickInitCooldownError struct {
+	Table       string
+	UntilUnixMs int64
+}
+
+func (e *tickInitCooldownError) Error() string {
+	if e == nil {
+		return "clickhouse tick init cooldown active"
+	}
+	return fmt.Sprintf("clickhouse tick init cooldown active table=%s until=%s", strings.TrimSpace(e.Table), time.UnixMilli(e.UntilUnixMs).UTC().Format(time.RFC3339))
+}
+
+func isTickInitCooldownError(err error) bool {
+	var cdErr *tickInitCooldownError
+	return errors.As(err, &cdErr)
 }
 
 func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Context) error {

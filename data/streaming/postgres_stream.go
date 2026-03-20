@@ -179,16 +179,21 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 		return nil
 	}
 
-    // Quant-grade path: persist only computed price bars.
-    if eventType == "q" {
-        p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
-        return nil
-    }
+	// Quant-grade path: persist only computed price bars.
+	if eventType == "q" {
+		p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
+		return nil
+	}
 
-    // Only trade events advance OHLC bars.
-    if eventType != "t" || evt.Price <= 0 {
-        return nil
-    }
+	// NSE path: build OHLC from price updates (derived trade-like stream; size can be zero).
+	// Other sources (e.g. Alpaca) keep strict trade-only OHLC progression.
+	if source == "nse" {
+		if evt.Price <= 0 {
+			return nil
+		}
+	} else if eventType != "t" || evt.Price <= 0 {
+		return nil
+	}
 
     intradayBars, dailyBar := p.aggregateBars(instrumentID, symbol, exchange, currency, evt)
 	for _, b := range intradayBars {
