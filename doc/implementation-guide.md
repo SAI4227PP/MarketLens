@@ -371,6 +371,8 @@ Runtime execution note:
     - `MARKET_RUNTIME_NSE_ENABLED` (default `true`)
     - `MARKET_RUNTIME_ALPACA_ENABLED` (default `true`)
   - `KAFKA_BROKERS` must be configured
+  - For NSE polling, backend container must have outbound DNS+HTTPS egress to `www.nseindia.com`
+  - Cloudflare Tunnel is ingress-only and does not satisfy outbound connector requirements
 - Kafka topics:
   - canonical topics: `market.<source>.trades|quotes|snapshots|bars|meta`
   - NSE index heatmap topic: `market.nse.indices`
@@ -460,4 +462,6 @@ Production storage currently includes:
   - `strategy_metrics`
   - `strategy_allocations`
   - `strategy_health`
+
+
 

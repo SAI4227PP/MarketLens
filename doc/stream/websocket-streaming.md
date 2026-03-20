@@ -182,7 +182,11 @@ Notes:
 - Browser websocket tool shows generic connect error while backend works in wscat:
   - Tool may be enforcing browser-origin constraints; verify with a native WS client.
 - NSE connector logs DNS lookup errors:
+  - Ensure backend service has outbound internet egress (not only internal Docker network).
   - Set stable DNS resolvers for backend container in docker-compose.yml.
+- Using Cloudflare Tunnel but NSE still fails:
+  - Tunnel is ingress-only; backend still needs outbound DNS/HTTPS access to NSE endpoints.
 - NSE connector logs repeated upstream fetch failures:
   - Ensure request headers are browser-like (User-Agent, Origin, Referer, Sec-Fetch-*).
+
 

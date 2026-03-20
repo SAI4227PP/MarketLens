@@ -22,7 +22,7 @@ Primary implementation:
 - Connector is REST-poll based (no NSE websocket feed in this connector).
 - Poll loop:
   - checks `/marketStatus` for capital market open/closed state
-  - attempts index-first pull (`/allIndices` + `/equity-stockIndices`) for batched price extraction
+  - attempts index-first pull using static `topIndices` via `/equity-stockIndices` for batched price extraction
   - falls back to per-symbol `/quote-equity` for symbols missing from index snapshots
 - Fallback calls are rate-smoothed with delay + jitter.
 - `401/403` responses trigger NSE cookie warmup (`https://www.nseindia.com`) and retry.
@@ -129,7 +129,9 @@ Group id:
 - Ensure Redis env for NSE stream is configured:
   - `NSE_REDIS_ADDR` (fallback `REDIS_ADDR`)
   - `NSE_TRADE_STREAM_KEY` (fallback `MARKET_STREAM_KEY`)
-- Ensure container DNS can resolve `www.nseindia.com` reliably.
+- Ensure backend container has outbound internet egress and DNS resolution for `www.nseindia.com` (HTTPS 443 + DNS 53).
+- Cloudflare Tunnel is ingress-only; it does not provide outbound DNS/HTTPS for NSE polling.
+- Avoid forcing DNS TCP (`dns_opt: use-vc`) unless required by your environment.
 - Monitor:
   - index-path hit ratio vs fallback ratio
   - NSE request failures and warmup retry frequency
