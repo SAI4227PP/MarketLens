@@ -464,29 +464,32 @@ func (a *AlpacaConnector) resolveHybridUniverses(ctx context.Context) ([]string,
 		defer cancel()
 		rows, err := loadSecurityMasterUniverse(loadCtx, a.cfg.PostgresDSN, []string{"XNAS", "XNYS", "XASE", "ARCX"}, a.cfg.MaxSymbols)
 		if err != nil {
-			return nil, nil, err
-		}
-		masterUniverse := make([]string, 0, len(rows))
-		seen := map[string]struct{}{}
-		for _, row := range rows {
-			symbol := subscriptionSymbolForProvider(row)
-			if symbol == "" {
-				continue
+			log.Printf("alpaca universe load warning: security master unavailable, falling back to defaults: %v", err)
+			resolved, meta = a.fallbackUniverseFromDefaults()
+		} else {
+			masterUniverse := make([]string, 0, len(rows))
+			seen := map[string]struct{}{}
+			for _, row := range rows {
+				symbol := subscriptionSymbolForSource(row, "alpaca")
+				if symbol == "" {
+					continue
+				}
+				if _, ok := seen[symbol]; ok {
+					continue
+				}
+				seen[symbol] = struct{}{}
+				masterUniverse = append(masterUniverse, symbol)
+				meta[symbol] = alpacaSymbolMeta{
+					InstrumentID: strings.TrimSpace(row.InstrumentID),
+					Exchange:     strings.ToUpper(strings.TrimSpace(row.Exchange)),
+					Currency:     strings.ToUpper(strings.TrimSpace(row.Currency)),
+				}
 			}
-			if _, ok := seen[symbol]; ok {
-				continue
+			resolved = ResolveUniverseFromMaster(a.cfg.Universe, masterUniverse)
+			if len(resolved) == 0 {
+				log.Printf("alpaca universe load warning: empty security master universe after filters, falling back to defaults")
+				resolved, meta = a.fallbackUniverseFromDefaults()
 			}
-			seen[symbol] = struct{}{}
-			masterUniverse = append(masterUniverse, symbol)
-			meta[symbol] = alpacaSymbolMeta{
-				InstrumentID: strings.TrimSpace(row.InstrumentID),
-				Exchange:     strings.ToUpper(strings.TrimSpace(row.Exchange)),
-				Currency:     strings.ToUpper(strings.TrimSpace(row.Currency)),
-			}
-		}
-		resolved = ResolveUniverseFromMaster(a.cfg.Universe, masterUniverse)
-		if len(resolved) == 0 {
-			return nil, nil, errors.New("empty alpaca subscription universe from security master")
 		}
 	}
 
@@ -534,6 +537,24 @@ func (a *AlpacaConnector) resolveHybridUniverses(ctx context.Context) ([]string,
 	a.universeResolvedAt = time.Now().UTC()
 	a.pruneStateForUniverse(resolved)
 	return append([]string(nil), wsSymbols...), append([]string(nil), snapshotSymbols...), nil
+}
+
+func (a *AlpacaConnector) fallbackUniverseFromDefaults() ([]string, map[string]alpacaSymbolMeta) {
+	base := dedupeUpperSymbols(defaultAlpacaRealtimeTopSymbols())
+	resolved := ResolveUniverseFromMaster(a.cfg.Universe, base)
+	if len(resolved) == 0 {
+		// Keep connector alive even when filters exclude everything.
+		resolved = base
+	}
+	meta := make(map[string]alpacaSymbolMeta, len(resolved))
+	for _, sym := range resolved {
+		meta[sym] = alpacaSymbolMeta{
+			InstrumentID: "XNAS:" + sym,
+			Exchange:     "XNAS",
+			Currency:     "USD",
+		}
+	}
+	return resolved, meta
 }
 
 func (a *AlpacaConnector) writeJSON(ctx context.Context, conn *websocket.Conn, payload any) error {

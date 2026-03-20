@@ -545,7 +545,7 @@ func (n *NSEConnector) buildSubscriptionUniverse(ctx context.Context) ([]string,
 		if strings.ToUpper(strings.TrimSpace(row.AssetClass)) != "EQUITY" {
 			continue
 		}
-		symbol := subscriptionSymbolForProvider(row)
+		symbol := subscriptionSymbolForSource(row, "nse")
 		if symbol == "" {
 			continue
 		}

@@ -144,30 +144,36 @@ func normalizeUniverseExchanges(exchanges []string) []string {
 }
 
 func subscriptionSymbolForProvider(row securityMasterRow) string {
+	return subscriptionSymbolForSource(row, "")
+}
+
+func subscriptionSymbolForSource(row securityMasterRow, source string) string {
+	src := strings.ToLower(strings.TrimSpace(source))
 	exchange := strings.ToUpper(strings.TrimSpace(row.Exchange))
 	base := strings.ToUpper(strings.TrimSpace(row.Symbol))
 	ticker := strings.ToUpper(strings.TrimSpace(row.ExchangeTicker))
 
+	if src == "alpaca" {
+		// Alpaca subscriptions expect canonical US symbols (for example AAPL, BRK.B).
+		if normalized := normalizeProviderTickerSymbol(base); normalized != "" {
+			return normalized
+		}
+		return normalizeProviderTickerSymbol(ticker)
+	}
+
 	switch exchange {
 	case "NSE", "BSE", "XNSE", "XBOM":
 		if ticker != "" {
-			if parts := strings.Split(ticker, ":"); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-				return strings.ToUpper(strings.TrimSpace(parts[1]))
+			if normalized := normalizeProviderTickerSymbol(ticker); normalized != "" {
+				return normalized
 			}
-			return ticker
 		}
-		return base
+		return normalizeProviderTickerSymbol(base)
 	default:
-		if base == "" {
-			if ticker == "" {
-				return ""
-			}
-			if parts := strings.Split(ticker, ":"); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-				return strings.ToUpper(strings.TrimSpace(parts[1]))
-			}
-			return ticker
+		if normalized := normalizeProviderTickerSymbol(base); normalized != "" {
+			return normalized
 		}
-		return base
+		return normalizeProviderTickerSymbol(ticker)
 	}
 }
 
@@ -192,15 +198,22 @@ func expandUniverseExchangeAliases(exchanges []string) []string {
 		case "NASDAQ", "XNAS":
 			add("NASDAQ")
 			add("XNAS")
+			add("NASDAQ GLOBAL SELECT")
+			add("NASDAQ GLOBAL MARKET")
+			add("NASDAQ CAPITAL MARKET")
 		case "NYSE", "XNYS":
 			add("NYSE")
 			add("XNYS")
+			add("NEW YORK STOCK EXCHANGE")
 		case "AMEX", "XASE":
 			add("AMEX")
 			add("XASE")
+			add("NYSE MKT")
+			add("NYSEMKT")
 		case "ARCA", "ARCX":
 			add("ARCA")
 			add("ARCX")
+			add("NYSE ARCA")
 		case "NSE":
 			add("NSE")
 			add("XNSE")
@@ -212,6 +225,20 @@ func expandUniverseExchangeAliases(exchanges []string) []string {
 		}
 	}
 	return out
+}
+
+func normalizeProviderTickerSymbol(raw string) string {
+	v := strings.ToUpper(strings.TrimSpace(raw))
+	if v == "" {
+		return ""
+	}
+	if parts := strings.SplitN(v, ":", 2); len(parts) == 2 {
+		v = strings.TrimSpace(parts[1])
+	}
+	if parts := strings.Fields(v); len(parts) > 0 {
+		v = strings.TrimSpace(parts[0])
+	}
+	return v
 }
 
 func securityMasterCacheTTL() time.Duration {
