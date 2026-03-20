@@ -7,6 +7,9 @@ services:
     ports: []
     environment:
       - API_ADDR=:8080
+      - REDIS_ADDR=redis:6379
+      - NSE_REDIS_ADDR=redis:6379
+      - ALPACA_REDIS_ADDR=redis:6379
       - KAFKA_BROKERS=kafka:9092
       - KAFKA_TOPIC_PREFIX=market
       - CLICKHOUSE_ENDPOINT=http://clickhouse:8123

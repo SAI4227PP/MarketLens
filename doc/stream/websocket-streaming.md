@@ -7,6 +7,9 @@
 ## Query Params
 - `provider`: `nse` | `alpaca`
 - `stream`: `ticks` | `candles` | `heatmap`
+- Stream aliases accepted by server:
+  - `ticker` / `tick` -> `ticks`
+  - `candle`  -> `candles`
 - `index`: optional for heatmap (`NIFTY 50`)
 - `topic`: optional heatmap topic selector
   - `/global`
@@ -16,6 +19,19 @@
 - `interval`: candles interval
 - `include_final`: candles only (`true|false`)
 - `snapshot_limit`: ticks/candles snapshot size (bounded by server)
+
+## Quick URLs
+Production (`wss`):
+- Ticker: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=ticker`
+- Candle: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=candle&interval=1m`
+- Heatmap (global): `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap`
+- Heatmap (index): `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
+
+Local (`ws`):
+- Ticker: `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=ticker`
+- Candle: `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=candle&interval=1m`
+- Heatmap (global): `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=heatmap`
+- Heatmap (index): `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
 
 ## Runtime Behavior
 - Active connection cap: `20000` (above this returns `503`)
@@ -34,7 +50,8 @@ Timeout behavior by stream:
 Backpressure behavior:
 - `ticks` and `candles` use latest-wins draining under burst load.
 - Heatmap uses seq-based stale filtering (`seq <= lastSeq` dropped per scope/key).
-- When heatmap pending queue is full, server keeps higher-impact updates and drops lower-impact ones (`abs(p_change)`, deletions highest).`r`n- Heatmap delta envelopes include `impact_max` and each row may include `impact` (used by WS priority dropping).
+- When heatmap pending queue is full, server keeps higher-impact updates and drops lower-impact ones (`abs(p_change)`, deletions highest).
+- Heatmap delta envelopes include `impact_max` and each row may include `impact` (used by WS priority dropping).
 
 ## Message Format
 Live updates use typed envelope:
@@ -77,7 +94,8 @@ Heatmap delta sample:
 ```
 
 Compatibility notes:
-- Frontend should track `lastSeq` per delta scope/key and ignore deltas where `seq <= lastSeq`.`r`n- Frontend should ignore unknown delta metadata fields (for example `impact_max`, row-level `impact`) and only apply business fields it needs.
+- Frontend should track `lastSeq` per delta scope/key and ignore deltas where `seq <= lastSeq`.
+- Frontend should ignore unknown delta metadata fields (for example `impact_max`, row-level `impact`) and only apply business fields it needs.
 
 ## Batching
 Live update streams (`ticks`, `candles`, `heatmap`) are batched:
@@ -152,5 +170,4 @@ Notes:
 ## Notes
 - Heatmap updates are Redis pub/sub backed with Redis Stream replay buffers for reconnect gap coverage.
 - Kafka market processor must be running for fresh heatmap data.
-
 
