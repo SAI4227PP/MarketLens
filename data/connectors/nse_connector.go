@@ -326,9 +326,21 @@ func (n *NSEConnector) pollLoop() {
 
 	ticker := time.NewTicker(n.cfg.PollInterval)
 	defer ticker.Stop()
+	windowCheckSeq := int64(0)
 
 	for !n.closed.Load() {
-		if !n.isWithinConfiguredMarketWindow(time.Now()) {
+		now := time.Now()
+		if !n.isWithinConfiguredMarketWindow(now) {
+			windowCheckSeq++
+			if n.cfg.CycleLogEvery > 0 && windowCheckSeq%int64(n.cfg.CycleLogEvery) == 0 {
+				log.Printf(
+					"nse market status market=closed reason=window now=%s timezone=%s window=%s-%s",
+					now.Format(time.RFC3339),
+					strings.TrimSpace(n.cfg.MarketTimezone),
+					strings.TrimSpace(n.cfg.MarketStartTime),
+					strings.TrimSpace(n.cfg.MarketEndTime),
+				)
+			}
 			<-ticker.C
 			continue
 		}
@@ -350,6 +362,20 @@ func (n *NSEConnector) pollLoop() {
 		}
 		if err := n.persistWithCategory(context.Background(), "market", "/marketStatus", "CAPITAL MARKET", statusPayload); err != nil {
 			n.emitErr(err)
+		}
+		if n.cfg.CycleLogEvery > 0 && cycleID%int64(n.cfg.CycleLogEvery) == 0 {
+			marketState := "closed"
+			if marketOpen {
+				marketState = "open"
+			}
+			log.Printf(
+				"nse market status market=%s source=marketStatus now=%s timezone=%s window=%s-%s",
+				marketState,
+				cycleStart.Format(time.RFC3339),
+				strings.TrimSpace(n.cfg.MarketTimezone),
+				strings.TrimSpace(n.cfg.MarketStartTime),
+				strings.TrimSpace(n.cfg.MarketEndTime),
+			)
 		}
 		if !marketOpen {
 			<-ticker.C
