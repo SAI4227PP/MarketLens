@@ -14,7 +14,7 @@ alpaca:
   realtime_symbols: 30
   snapshot_poll_interval: "15s"
   universe_refresh_interval: "10m"
-  max_symbols: 50
+  max_symbols: 10703
   symbol_mode: "all"
   symbols: []
   include_symbols: []

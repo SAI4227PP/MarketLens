@@ -108,10 +108,9 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 }
 
 func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPrefix string) {
-	apiKey := strings.TrimSpace(envOrDefault("ALPACA_API_KEY", ""))
-	apiSecret := strings.TrimSpace(envOrDefault("ALPACA_API_SECRET", ""))
+	apiKey, apiSecret := loadAlpacaCredentialsFromFile()
 	if apiKey == "" || apiSecret == "" {
-		log.Print("market runtime alpaca skipped: ALPACA_API_KEY/ALPACA_API_SECRET missing")
+		log.Print("market runtime alpaca skipped: config/alpaca.yaml missing api_key/api_secret (or key_env/secret_env)")
 		return
 	}
 
@@ -129,11 +128,11 @@ func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPref
 		PostgresDSN:             sinks.postgresDSN,
 		StreamChannels:          loadAlpacaStreamChannels(),
 		RESTRequestsPerSec:      intEnvOrDefault("ALPACA_REST_REQUESTS_PER_SEC", 3),
-		RealtimeSymbols:         intEnvOrDefault("ALPACA_REALTIME_SYMBOLS", 30),
+		RealtimeSymbols:         intEnvOrDefault("ALPACA_REALTIME_SYMBOLS", loadAlpacaRealtimeSymbolsFromFile(30)),
 		KafkaPublishWorkers:     intEnvOrDefault("ALPACA_KAFKA_PUBLISH_WORKERS", 0),
 		KafkaQueueSize:          intEnvOrDefault("ALPACA_KAFKA_QUEUE_SIZE", 8192),
 		Universe:                loadAlpacaUniverseConfig(),
-		MaxSymbols:              intEnvOrDefault("ALPACA_MAX_SYMBOLS", 300),
+		MaxSymbols:              intEnvOrDefault("ALPACA_MAX_SYMBOLS", loadAlpacaMaxSymbolsFromFile(300)),
 		SnapshotPollInterval:    durationSecondsEnvOrDefault("ALPACA_SNAPSHOT_POLL_INTERVAL_SECONDS", 15),
 		UniverseRefreshInterval: durationSecondsEnvOrDefault("ALPACA_UNIVERSE_REFRESH_SECONDS", 600),
 	})
@@ -387,6 +386,17 @@ type nseFileConfig struct {
 	} `yaml:"nse"`
 }
 
+type alpacaFileConfig struct {
+	Alpaca struct {
+		APIKey    string `yaml:"api_key"`
+		APISecret string `yaml:"api_secret"`
+		KeyEnv    string `yaml:"key_env"`
+		SecretEnv string `yaml:"secret_env"`
+		MaxSymbols int   `yaml:"max_symbols"`
+		RealtimeSymbols int `yaml:"realtime_symbols"`
+	} `yaml:"alpaca"`
+}
+
 func loadNSEMarketScheduleConfig() (string, string, string) {
 	start := "09:15"
 	end := "15:30"
@@ -412,6 +422,60 @@ func loadNSEMarketScheduleConfig() (string, string, string) {
 	end = strings.TrimSpace(envOrDefault("NSE_MARKET_END_TIME", end))
 	tz = strings.TrimSpace(envOrDefault("NSE_MARKET_TIMEZONE", tz))
 	return start, end, tz
+}
+
+func loadAlpacaCredentialsFromFile() (string, string) {
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err != nil {
+		return "", ""
+	}
+
+	var cfg alpacaFileConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return "", ""
+	}
+
+	key := strings.TrimSpace(cfg.Alpaca.APIKey)
+	secret := strings.TrimSpace(cfg.Alpaca.APISecret)
+	if key == "" {
+		key = strings.TrimSpace(cfg.Alpaca.KeyEnv)
+	}
+	if secret == "" {
+		secret = strings.TrimSpace(cfg.Alpaca.SecretEnv)
+	}
+	return key, secret
+}
+
+func loadAlpacaMaxSymbolsFromFile(fallback int) int {
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err != nil {
+		return fallback
+	}
+
+	var cfg alpacaFileConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return fallback
+	}
+	if cfg.Alpaca.MaxSymbols > 0 {
+		return cfg.Alpaca.MaxSymbols
+	}
+	return fallback
+}
+
+func loadAlpacaRealtimeSymbolsFromFile(fallback int) int {
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err != nil {
+		return fallback
+	}
+
+	var cfg alpacaFileConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return fallback
+	}
+	if cfg.Alpaca.RealtimeSymbols > 0 {
+		return cfg.Alpaca.RealtimeSymbols
+	}
+	return fallback
 }
 
 func csvList(raw string) []string {

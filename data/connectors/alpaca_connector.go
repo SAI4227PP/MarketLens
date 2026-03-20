@@ -462,7 +462,7 @@ func (a *AlpacaConnector) resolveHybridUniverses(ctx context.Context) ([]string,
 	} else {
 		loadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		rows, err := loadSecurityMasterUniverse(loadCtx, a.cfg.PostgresDSN, []string{"NASDAQ", "NYSE", "AMEX", "ARCA"}, a.cfg.MaxSymbols)
+		rows, err := loadSecurityMasterUniverse(loadCtx, a.cfg.PostgresDSN, []string{"XNAS", "XNYS", "XASE", "ARCX"}, a.cfg.MaxSymbols)
 		if err != nil {
 			return nil, nil, err
 		}

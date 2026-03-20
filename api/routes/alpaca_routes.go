@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -19,10 +21,9 @@ var (
 
 func getAlpacaRESTConnector() (*connectors.AlpacaConnector, error) {
 	alpacaRESTOnce.Do(func() {
-		key := os.Getenv("ALPACA_API_KEY")
-		secret := os.Getenv("ALPACA_API_SECRET")
+		key, secret := loadAlpacaCredentialsFromFile()
 		if key == "" || secret == "" {
-			alpacaRESTErr = errors.New("ALPACA_API_KEY or ALPACA_API_SECRET is not set")
+			alpacaRESTErr = errors.New("config/alpaca.yaml missing api_key/api_secret (or key_env/secret_env)")
 			return
 		}
 
@@ -34,11 +35,59 @@ func getAlpacaRESTConnector() (*connectors.AlpacaConnector, error) {
 			APISecret:           secret,
 			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			Universe:            connectors.UniverseConfig{SymbolMode: "all"},
-			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", 50),
+			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", loadAlpacaMaxSymbolsFromFile(50)),
 		}
 		alpacaRESTConn = connectors.NewAlpacaConnectorWithConfig(cfg)
 	})
 	return alpacaRESTConn, alpacaRESTErr
+}
+
+type alpacaFileConfig struct {
+	Alpaca struct {
+		APIKey    string `yaml:"api_key"`
+		APISecret string `yaml:"api_secret"`
+		KeyEnv    string `yaml:"key_env"`
+		SecretEnv string `yaml:"secret_env"`
+		MaxSymbols int   `yaml:"max_symbols"`
+	} `yaml:"alpaca"`
+}
+
+func loadAlpacaCredentialsFromFile() (string, string) {
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err != nil {
+		return "", ""
+	}
+
+	var cfg alpacaFileConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return "", ""
+	}
+
+	key := strings.TrimSpace(cfg.Alpaca.APIKey)
+	secret := strings.TrimSpace(cfg.Alpaca.APISecret)
+	if key == "" {
+		key = strings.TrimSpace(cfg.Alpaca.KeyEnv)
+	}
+	if secret == "" {
+		secret = strings.TrimSpace(cfg.Alpaca.SecretEnv)
+	}
+	return key, secret
+}
+
+func loadAlpacaMaxSymbolsFromFile(fallback int) int {
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err != nil {
+		return fallback
+	}
+
+	var cfg alpacaFileConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return fallback
+	}
+	if cfg.Alpaca.MaxSymbols > 0 {
+		return cfg.Alpaca.MaxSymbols
+	}
+	return fallback
 }
 
 func withAlpacaConnector(
