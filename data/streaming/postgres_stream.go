@@ -547,11 +547,13 @@ func (p *PostgresStream) flushNow(ctx context.Context) error {
 		if err := p.upsertIntradayBar(ctx, b); err != nil {
 			return err
 		}
+		p.markBarCleanIfUnchanged(b)
 	}
 	for _, b := range dailyBars {
 		if err := p.upsertDailyBar(ctx, b); err != nil {
 			return err
 		}
+		p.markBarCleanIfUnchanged(b)
 	}
 	return nil
 }
@@ -566,7 +568,6 @@ func (p *PostgresStream) collectDirtyBarsForFlush(now time.Time) ([]*barState, [
 			continue
 		}
 		intradayBars = append(intradayBars, cloneBar(b))
-		b.dirty = false
 	}
 
 	dailyBars := make([]*barState, 0, len(p.daily))
@@ -582,11 +583,44 @@ func (p *PostgresStream) collectDirtyBarsForFlush(now time.Time) ([]*barState, [
 		if !b.dirty {
 			continue
 		}
+		if !shouldFlushDailyBarAtEOD(now, b) {
+			continue
+		}
 		dailyBars = append(dailyBars, cloneBar(b))
-		b.dirty = false
 	}
 
 	return intradayBars, dailyBars
+}
+
+func (p *PostgresStream) markBarCleanIfUnchanged(snapshot *barState) {
+	if p == nil || snapshot == nil {
+		return
+	}
+	key := barKey(snapshot.instrumentID, snapshot.symbol, snapshot.interval, snapshot.barTime)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var current *barState
+	if snapshot.interval == "1d" {
+		current = p.daily[key]
+	} else {
+		current = p.intraday[key]
+	}
+	if current == nil {
+		return
+	}
+	// Clear dirty only if the in-memory state has not changed since we captured this snapshot.
+	if current.open == snapshot.open &&
+		current.high == snapshot.high &&
+		current.low == snapshot.low &&
+		current.close == snapshot.close &&
+		current.volume == snapshot.volume &&
+		current.tradesCount == snapshot.tradesCount &&
+		current.notional == snapshot.notional &&
+		current.bid == snapshot.bid &&
+		current.ask == snapshot.ask {
+		current.dirty = false
+	}
 }
 
 func shouldFlushDailyBarAtEOD(now time.Time, b *barState) bool {
