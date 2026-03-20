@@ -167,8 +167,9 @@ BEGIN
     END IF;
 END $$;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_prices_intraday_instrument_interval
-    ON prices_intraday(instrument_id, interval);
+-- Keep only the table-level unique constraint (prices_intraday_instrument_id_interval_key)
+-- to avoid duplicate unique indexes on the same key.
+DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
 
 DO $$
 BEGIN

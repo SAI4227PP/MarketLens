@@ -452,6 +452,8 @@ CREATE INDEX IF NOT EXISTS idx_prices_daily_instrument_date ON prices_daily(inst
 CREATE INDEX IF NOT EXISTS idx_prices_intraday_brin ON prices_intraday USING brin (bar_time);
 CREATE INDEX IF NOT EXISTS idx_prices_daily_brin ON prices_daily USING brin (trade_date);
 CREATE INDEX IF NOT EXISTS idx_fundamentals_profile_gin ON fundamentals USING gin (profile);
+-- Keep only the table unique constraint on (instrument_id, interval).
+DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
 
 CREATE OR REPLACE FUNCTION cleanup_old_price_partitions(retention_months INTEGER DEFAULT 36)
 RETURNS VOID AS $$
