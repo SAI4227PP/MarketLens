@@ -25,9 +25,10 @@ Primary implementation:
   - 2) if market-status call fails, cycle is skipped (no further NSE API calls in that cycle)
   - 3) if market is open, calls index snapshots first using static `topIndices` via `/equity-stockIndices` (one-by-one in order)
   - 4) emits ticks as each index snapshot is processed (no wait for full index fanout)
-  - 5) then falls back to per-symbol `/quote-equity` for symbols missing from index snapshots, with up to 2 retries per symbol in the same cycle
-  - 6) missing-symbol fallback is processed concurrently with a bounded worker pool for lower end-to-end cycle latency
-  - 7) cycle ends and waits for next poll interval
+  - 5) each symbol is emitted at most once per cycle even if present in multiple indices
+  - 6) then falls back to per-symbol `/quote-equity` for symbols missing from index snapshots, with up to 2 retries per symbol in the same cycle
+  - 7) missing-symbol fallback is processed concurrently with a bounded worker pool for lower end-to-end cycle latency
+  - 8) cycle ends and waits for next poll interval
 - Fallback calls are rate-smoothed with delay + jitter.
 - `401/403` responses trigger NSE cookie warmup (`https://www.nseindia.com`) and retry.
 

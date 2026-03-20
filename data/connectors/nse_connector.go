@@ -278,6 +278,7 @@ func (n *NSEConnector) pollLoop() {
 		// Prefer index-first snapshots (topIndices, one-by-one) to reduce per-symbol fan-out.
 		batchCtx, batchCancel := context.WithTimeout(context.Background(), 3*nsePerRequestTimeout)
 		seenFromIndices := make(map[string]struct{}, len(symbols))
+		emittedThisCycle := newNSECycleEmitSet(len(symbols))
 		_, _, err = n.fetchBatchIndexPrices(batchCtx, symbolSet, func(snap nseIndexSnapshot, idxPrices map[string]float64) {
 			// Persist/publish each index snapshot immediately.
 			if perr := n.persistWithCategory(context.Background(), "trade", "/equity-stockIndices", snap.IndexName, snap.Payload); perr != nil {
@@ -295,6 +296,9 @@ func (n *NSEConnector) pollLoop() {
 				}
 				event, ok := n.toMarketEvent(symbol, price)
 				if !ok {
+					continue
+				}
+				if !emittedThisCycle.markIfNew(symbol) {
 					continue
 				}
 				seenFromIndices[symbol] = struct{}{}
@@ -319,13 +323,13 @@ func (n *NSEConnector) pollLoop() {
 		if err != nil && len(seenFromIndices) == 0 {
 			n.emitErr(err)
 		}
-		n.pollSymbolsCallByCall(remaining)
+		n.pollSymbolsCallByCall(remaining, emittedThisCycle)
 
 		<-ticker.C
 	}
 }
 
-func (n *NSEConnector) pollSymbolsCallByCall(symbols []string) {
+func (n *NSEConnector) pollSymbolsCallByCall(symbols []string, emittedThisCycle *nseCycleEmitSet) {
 	if len(symbols) == 0 {
 		return
 	}
@@ -347,7 +351,7 @@ func (n *NSEConnector) pollSymbolsCallByCall(symbols []string) {
 				if n.closed.Load() {
 					return
 				}
-				n.pollSingleSymbolWithRetry(symbol)
+				n.pollSingleSymbolWithRetry(symbol, emittedThisCycle)
 			}
 		}()
 	}
@@ -361,7 +365,7 @@ func (n *NSEConnector) pollSymbolsCallByCall(symbols []string) {
 	wg.Wait()
 }
 
-func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string) {
+func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string, emittedThisCycle *nseCycleEmitSet) {
 	var (
 		tradeSnapshot NSETradeSnapshot
 		qerr          error
@@ -388,6 +392,9 @@ func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string) {
 
 	event, ok := n.toMarketEvent(symbol, price)
 	if ok {
+		if emittedThisCycle != nil && !emittedThisCycle.markIfNew(symbol) {
+			return
+		}
 		select {
 		case n.events <- event:
 		default:
@@ -601,6 +608,32 @@ func (n *NSEConnector) FetchIndexConstituents(ctx context.Context, index string)
 type nseIndexSnapshot struct {
 	IndexName string
 	Payload   NSEIndexConstituents
+}
+
+type nseCycleEmitSet struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+func newNSECycleEmitSet(capHint int) *nseCycleEmitSet {
+	if capHint <= 0 {
+		capHint = 64
+	}
+	return &nseCycleEmitSet{seen: make(map[string]struct{}, capHint)}
+}
+
+func (s *nseCycleEmitSet) markIfNew(symbol string) bool {
+	key := strings.ToUpper(strings.TrimSpace(symbol))
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; ok {
+		return false
+	}
+	s.seen[key] = struct{}{}
+	return true
 }
 
 func (n *NSEConnector) fetchBatchIndexPrices(
