@@ -104,7 +104,7 @@ Primary datasets include:
 - security master/fundamentals: `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
 
 PostgreSQL security-master notes:
-- `instruments.exchange_id` is the canonical exchange reference (FK to `exchanges.exchange_id`).
+- exchange matching in runtime prefers normalized `exchange_id` when available and falls back to `instruments.exchange` (current India datasets commonly populate `exchange`).
 - `instruments.exchange` is a denormalized cache/display field.
 - `instrument_identifiers` supports US + India identifiers, including `bse_code`.
 - API/sync indexes include:
@@ -129,6 +129,9 @@ Universal book and stream-subscription policy:
 - Alpaca/Finnhub/NSE connector startup resolves subscription symbols from this universal book only.
 - If no active symbols are resolved for the provider exchange set, connector startup fails fast.
 - Realtime websocket runtime requires Kafka brokers (`KAFKA_BROKERS`) and runs Kafka-first fanout.
+- API startup bootstraps market runtime for enabled sources (`MARKET_RUNTIME_NSE_ENABLED`, `MARKET_RUNTIME_ALPACA_ENABLED`).
+- NSE realtime path emits derived trade events (event_type=t) with price>0, size=0, and no bid/ask.
+- NSE also publishes index heatmap payloads to `market.nse.indices` (Avro channel `indices`, schema id `1008`).
 - Manual `symbols` / `include_symbols` are constrained to symbols present in the universal book.
 - Exchange alias handling supports MIC/name variants (examples: `XNAS`/`NASDAQ`, `XNYS`/`NYSE`, `XASE`/`AMEX`, `ARCX`/`ARCA`).
 
@@ -201,3 +204,4 @@ Runtime note:
 ## 9. License
 No open-source license has been granted for this repository at this time.
 All rights are reserved by the project owner until a `LICENSE` file is added.
+

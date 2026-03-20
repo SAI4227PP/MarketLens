@@ -72,6 +72,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
   - Persists normalized REST records with inferred `exchange/currency` when missing.
 - `(*ClickHouseRecordStore).SaveTick(ctx, table, tick)`
   - Legacy raw-event insert path (compatibility mode).
+  - Tick payload includes `price`, `size`, `bid`, `ask`, `bid_size`, `ask_size`, and quality metadata.
 - Canonical bar storage:
   - `prices_intraday` for aggregated 1s/5s/1m/5m/15m/1h bars
   - `prices_daily` for daily OHLCV bars
@@ -101,6 +102,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 ### 4.1 Raw/Operational
 - `rest_data`: full REST payload archive with dimensions.
 - Legacy raw-event tables (`ticks*`) may still exist for compatibility.
+  - Tick schemas include `bid_size` and `ask_size` columns for quote depth sizing.
 - Canonical market bars:
   - `prices_intraday`
   - `prices_daily`
@@ -139,7 +141,6 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `nasdaq_stock_earnings`
 - `nasdaq_earnings_estimate`
 - `earnings_analytics`
-- `latest_market_cap`
 - `alpha_strategies` (strategy registry metadata and scores)
 - `strategy_returns` (daily strategy performance timeseries: return/drawdown/equity)
 - `strategy_genomes` (genetic lineage store: weights, parents, generation, mutation rate)
@@ -162,7 +163,6 @@ nasdaq_stock_earnings
    `- mv_earnings_analytics -> earnings_analytics
 
 nasdaq_earnings_calendar
-   `- mv_latest_market_cap -> latest_market_cap
 
 macro_data
    |- mv_macro_features_daily -> macro_features_daily
@@ -363,4 +363,5 @@ These support:
 - alpha selection pipelines
 - portfolio candidate generation
 - risk-aware universe pruning
+
 

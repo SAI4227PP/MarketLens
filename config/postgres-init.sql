@@ -350,7 +350,7 @@ CREATE INDEX IF NOT EXISTS idx_ratios_symbol_suffix ON ratios ((upper(split_part
 CREATE INDEX IF NOT EXISTS idx_ratios_date ON ratios(date DESC);
 
 CREATE TABLE IF NOT EXISTS prices_intraday (
-    id BIGSERIAL NOT NULL,
+    id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
     symbol VARCHAR(32) NOT NULL,
     bar_time TIMESTAMPTZ NOT NULL,
@@ -367,13 +367,11 @@ CREATE TABLE IF NOT EXISTS prices_intraday (
     exchange VARCHAR(16),
     currency VARCHAR(8),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- PostgreSQL partitioned PK/UNIQUE must include partition key columns.
-    PRIMARY KEY (id, bar_time),
-    UNIQUE (instrument_id, bar_time, interval)
-) PARTITION BY RANGE (bar_time);
+    UNIQUE (instrument_id, interval)
+);
 
 CREATE TABLE IF NOT EXISTS prices_daily (
-    id BIGSERIAL NOT NULL,
+    id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
     symbol VARCHAR(32) NOT NULL,
     trade_date DATE NOT NULL,
@@ -389,44 +387,8 @@ CREATE TABLE IF NOT EXISTS prices_daily (
     currency VARCHAR(8),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- PostgreSQL partitioned PK/UNIQUE must include partition key columns.
-    PRIMARY KEY (id, trade_date),
     UNIQUE (instrument_id, trade_date)
-) PARTITION BY RANGE (trade_date);
-
-DO $$
-DECLARE
-    month_start DATE;
-    month_end DATE;
-    base_start DATE := date_trunc('month', CURRENT_DATE - INTERVAL '1 month')::date;
-    base_end DATE := date_trunc('month', CURRENT_DATE + INTERVAL '36 months')::date;
-    suffix TEXT;
-BEGIN
-    month_start := base_start;
-    WHILE month_start < base_end LOOP
-        month_end := (month_start + INTERVAL '1 month')::date;
-        suffix := to_char(month_start, 'YYYY_MM');
-
-        EXECUTE format(
-            'CREATE TABLE IF NOT EXISTS prices_intraday_%s PARTITION OF prices_intraday FOR VALUES FROM (%L) TO (%L)',
-            suffix,
-            month_start::timestamptz,
-            month_end::timestamptz
-        );
-
-        EXECUTE format(
-            'CREATE TABLE IF NOT EXISTS prices_daily_%s PARTITION OF prices_daily FOR VALUES FROM (%L) TO (%L)',
-            suffix,
-            month_start,
-            month_end
-        );
-
-        month_start := month_end;
-    END LOOP;
-END $$;
-
-CREATE TABLE IF NOT EXISTS prices_intraday_default PARTITION OF prices_intraday DEFAULT;
-CREATE TABLE IF NOT EXISTS prices_daily_default PARTITION OF prices_daily DEFAULT;
+);
 
 DO $$
 BEGIN
@@ -490,6 +452,8 @@ CREATE INDEX IF NOT EXISTS idx_prices_daily_instrument_date ON prices_daily(inst
 CREATE INDEX IF NOT EXISTS idx_prices_intraday_brin ON prices_intraday USING brin (bar_time);
 CREATE INDEX IF NOT EXISTS idx_prices_daily_brin ON prices_daily USING brin (trade_date);
 CREATE INDEX IF NOT EXISTS idx_fundamentals_profile_gin ON fundamentals USING gin (profile);
+-- Keep only the table unique constraint on (instrument_id, interval).
+DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
 
 CREATE OR REPLACE FUNCTION cleanup_old_price_partitions(retention_months INTEGER DEFAULT 36)
 RETURNS VOID AS $$
@@ -802,13 +766,6 @@ CREATE TABLE IF NOT EXISTS earnings_analytics (
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS latest_market_cap (
-    id BIGSERIAL PRIMARY KEY,
-    symbol TEXT NOT NULL UNIQUE,
-    market_cap TEXT,
-    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
 CREATE TABLE IF NOT EXISTS macro_data (
     id BIGSERIAL PRIMARY KEY,
     date DATE NOT NULL,
@@ -885,8 +842,6 @@ ALTER TABLE nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS currency TEXT NOT 
 ALTER TABLE nasdaq_earnings_estimate ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
 ALTER TABLE earnings_analytics ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
 ALTER TABLE earnings_analytics ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
-ALTER TABLE latest_market_cap ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
-ALTER TABLE latest_market_cap ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
 ALTER TABLE macro_data ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
 ALTER TABLE macro_data ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
 ALTER TABLE macro_features_daily ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
@@ -897,6 +852,9 @@ ALTER TABLE asset_factors_daily ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL 
 ALTER TABLE asset_factors_daily ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
 ALTER TABLE daily_returns ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
 ALTER TABLE daily_returns ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
+
+-- Legacy cleanup: table removed from Postgres path (market cap is sourced from fundamentals).
+DROP TABLE IF EXISTS latest_market_cap CASCADE;
 \endif
 
 -- Columns for fundamentals and instrument_identifiers are defined in CREATE TABLE above.

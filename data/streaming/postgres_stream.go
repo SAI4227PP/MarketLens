@@ -18,6 +18,12 @@ type PostgresStream struct {
 	intraday map[string]*barState
 	daily    map[string]*barState
 	quotes   map[string]quoteState
+
+	stopCh      chan struct{}
+	flushWG     sync.WaitGroup
+	flushEvery  time.Duration
+	flushTimeout time.Duration
+	closeOnce   sync.Once
 }
 
 type intervalSpec struct {
@@ -47,6 +53,7 @@ type barState struct {
 	notional     float64
 	bid          float64
 	ask          float64
+	dirty        bool
 }
 
 var intradayIntervals = []intervalSpec{
@@ -58,17 +65,27 @@ var intradayIntervals = []intervalSpec{
 	{name: "1h", dur: time.Hour},
 }
 
+const (
+	defaultPostgresFlushEvery   = 5 * time.Second
+	defaultPostgresFlushTimeout = 5 * time.Second
+)
+
 func NewPostgresStream(ctx context.Context, dsn string) (*PostgresStream, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, err
 	}
-	return &PostgresStream{
+	p := &PostgresStream{
 		pool:     pool,
 		intraday: map[string]*barState{},
 		daily:    map[string]*barState{},
 		quotes:   map[string]quoteState{},
-	}, nil
+		stopCh:   make(chan struct{}),
+		flushEvery: defaultPostgresFlushEvery,
+		flushTimeout: defaultPostgresFlushTimeout,
+	}
+	p.startFlushLoop()
+	return p, nil
 }
 
 func (p *PostgresStream) Setup(ctx context.Context) error {
@@ -94,7 +111,7 @@ CREATE TABLE IF NOT EXISTS prices_intraday (
     exchange VARCHAR(20),
     currency VARCHAR(10),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (instrument_id, bar_time, interval)
+    UNIQUE (instrument_id, interval)
 );
 
 CREATE TABLE IF NOT EXISTS prices_daily (
@@ -120,6 +137,39 @@ CREATE TABLE IF NOT EXISTS prices_daily (
 CREATE INDEX IF NOT EXISTS idx_prices_intraday_instrument_time ON prices_intraday(instrument_id, bar_time DESC);
 CREATE INDEX IF NOT EXISTS idx_prices_intraday_interval ON prices_intraday(interval);
 CREATE INDEX IF NOT EXISTS idx_prices_daily_instrument_date ON prices_daily(instrument_id, trade_date DESC);
+
+-- Keep only the latest intraday row per instrument+interval (current snapshot semantics).
+DELETE FROM prices_intraday p
+USING (
+    SELECT id
+    FROM (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                   PARTITION BY instrument_id, interval
+                   ORDER BY bar_time DESC, created_at DESC, id DESC
+               ) AS rn
+        FROM prices_intraday
+    ) ranked
+    WHERE ranked.rn > 1
+) stale
+WHERE p.id = stale.id;
+
+-- Migrate legacy uniqueness (instrument_id, bar_time, interval) -> (instrument_id, interval).
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'prices_intraday_instrument_id_bar_time_interval_key'
+    ) THEN
+        ALTER TABLE prices_intraday
+            DROP CONSTRAINT prices_intraday_instrument_id_bar_time_interval_key;
+    END IF;
+END $$;
+
+-- Keep only the table-level unique constraint (prices_intraday_instrument_id_interval_key)
+-- to avoid duplicate unique indexes on the same key.
+DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
 
 DO $$
 BEGIN
@@ -157,6 +207,7 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	if p == nil || p.pool == nil {
 		return nil
 	}
+	_ = ctx
 	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	instrumentID := strings.TrimSpace(evt.InstrumentID)
 	if instrumentID == "" {
@@ -179,28 +230,23 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 		return nil
 	}
 
-    // Quant-grade path: persist only computed price bars.
-    if eventType == "q" {
-        p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
-        return nil
-    }
-
-    // Only trade events advance OHLC bars.
-    if eventType != "t" || evt.Price <= 0 {
-        return nil
-    }
-
-    intradayBars, dailyBar := p.aggregateBars(instrumentID, symbol, exchange, currency, evt)
-	for _, b := range intradayBars {
-		if err := p.upsertIntradayBar(ctx, b); err != nil {
-			return err
-		}
+	// Quant-grade path: persist only computed price bars.
+	if eventType == "q" {
+		p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
+		return nil
 	}
-	if dailyBar != nil {
-		if err := p.upsertDailyBar(ctx, dailyBar); err != nil {
-			return err
+
+	// NSE path: build OHLC from price updates (derived trade-like stream; size can be zero).
+	// Other sources (e.g. Alpaca) keep strict trade-only OHLC progression.
+	if source == "nse" {
+		if evt.Price <= 0 {
+			return nil
 		}
+	} else if eventType != "t" || evt.Price <= 0 {
+		return nil
 	}
+
+	_, _ = p.aggregateBars(instrumentID, symbol, exchange, currency, evt)
 	return nil
 }
 
@@ -325,6 +371,7 @@ func applyTradeToBar(b *barState, price float64, volume int64) {
 		b.tradesCount++
 		b.notional += price * float64(volume)
 	}
+	b.dirty = true
 }
 
 func cloneBar(b *barState) *barState {
@@ -351,9 +398,10 @@ INSERT INTO prices_intraday (
     $1, $2, $3, $4,
     $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW()
 )
-ON CONFLICT (instrument_id, bar_time, interval)
+ON CONFLICT (instrument_id, interval)
 DO UPDATE SET
     symbol = EXCLUDED.symbol,
+    bar_time = EXCLUDED.bar_time,
     open = EXCLUDED.open,
     high = EXCLUDED.high,
     low = EXCLUDED.low,
@@ -449,6 +497,160 @@ func (p *PostgresStream) Close() error {
 	if p == nil || p.pool == nil {
 		return nil
 	}
-	p.pool.Close()
+	p.closeOnce.Do(func() {
+		close(p.stopCh)
+		p.flushWG.Wait()
+		flushCtx, cancel := context.WithTimeout(context.Background(), p.flushTimeout)
+		_ = p.flushNow(flushCtx)
+		cancel()
+		p.pool.Close()
+	})
 	return nil
+}
+
+func (p *PostgresStream) startFlushLoop() {
+	if p == nil || p.pool == nil {
+		return
+	}
+	flushEvery := p.flushEvery
+	if flushEvery <= 0 {
+		flushEvery = defaultPostgresFlushEvery
+	}
+	p.flushWG.Add(1)
+	go func() {
+		defer p.flushWG.Done()
+		ticker := time.NewTicker(flushEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.stopCh:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), p.flushTimeout)
+				if err := p.flushNow(ctx); err != nil {
+					// Keep retrying on next cycle; avoid breaking realtime ingestion.
+					_ = err
+				}
+				cancel()
+			}
+		}
+	}()
+}
+
+func (p *PostgresStream) flushNow(ctx context.Context) error {
+	if p == nil || p.pool == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	intradayBars, dailyBars := p.collectDirtyBarsForFlush(now)
+	for _, b := range intradayBars {
+		if err := p.upsertIntradayBar(ctx, b); err != nil {
+			return err
+		}
+		p.markBarCleanIfUnchanged(b)
+	}
+	for _, b := range dailyBars {
+		if err := p.upsertDailyBar(ctx, b); err != nil {
+			return err
+		}
+		p.markBarCleanIfUnchanged(b)
+	}
+	return nil
+}
+
+func (p *PostgresStream) collectDirtyBarsForFlush(now time.Time) ([]*barState, []*barState) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	intradayBars := make([]*barState, 0, len(p.intraday))
+	for _, b := range p.intraday {
+		if b == nil || !b.dirty {
+			continue
+		}
+		intradayBars = append(intradayBars, cloneBar(b))
+	}
+
+	dailyBars := make([]*barState, 0, len(p.daily))
+	cutoff := now.AddDate(0, 0, -2)
+	for key, b := range p.daily {
+		if b == nil {
+			continue
+		}
+		if b.barTime.Before(cutoff) {
+			delete(p.daily, key)
+			continue
+		}
+		if !b.dirty {
+			continue
+		}
+		if !shouldFlushDailyBarAtEOD(now, b) {
+			continue
+		}
+		dailyBars = append(dailyBars, cloneBar(b))
+	}
+
+	return intradayBars, dailyBars
+}
+
+func (p *PostgresStream) markBarCleanIfUnchanged(snapshot *barState) {
+	if p == nil || snapshot == nil {
+		return
+	}
+	key := barKey(snapshot.instrumentID, snapshot.symbol, snapshot.interval, snapshot.barTime)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var current *barState
+	if snapshot.interval == "1d" {
+		current = p.daily[key]
+	} else {
+		current = p.intraday[key]
+	}
+	if current == nil {
+		return
+	}
+	// Clear dirty only if the in-memory state has not changed since we captured this snapshot.
+	if current.open == snapshot.open &&
+		current.high == snapshot.high &&
+		current.low == snapshot.low &&
+		current.close == snapshot.close &&
+		current.volume == snapshot.volume &&
+		current.tradesCount == snapshot.tradesCount &&
+		current.notional == snapshot.notional &&
+		current.bid == snapshot.bid &&
+		current.ask == snapshot.ask {
+		current.dirty = false
+	}
+}
+
+func shouldFlushDailyBarAtEOD(now time.Time, b *barState) bool {
+	if b == nil {
+		return false
+	}
+	loc := time.UTC
+	closeHour := 16
+	closeMinute := 0
+	if strings.EqualFold(strings.TrimSpace(b.exchange), "NSE") {
+		if nseLoc, err := time.LoadLocation("Asia/Kolkata"); err == nil {
+			loc = nseLoc
+		}
+		closeHour = 15
+		closeMinute = 30
+	} else {
+		if nyLoc, err := time.LoadLocation("America/New_York"); err == nil {
+			loc = nyLoc
+		}
+	}
+	nowLocal := now.In(loc)
+	barLocal := b.barTime.In(loc)
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	barDay := time.Date(barLocal.Year(), barLocal.Month(), barLocal.Day(), 0, 0, 0, 0, loc)
+	if barDay.Before(today) {
+		return true
+	}
+	if !barDay.Equal(today) {
+		return false
+	}
+	closeTime := time.Date(today.Year(), today.Month(), today.Day(), closeHour, closeMinute, 0, 0, loc)
+	return !nowLocal.Before(closeTime)
 }

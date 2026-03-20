@@ -94,6 +94,13 @@ export function Sidebar() {
   }, [searchOpen]);
 
   useEffect(() => {
+    // Warm up top-level routes for faster tab/page transitions.
+    router.prefetch("/");
+    router.prefetch("/market");
+    router.prefetch("/research");
+  }, [router]);
+
+  useEffect(() => {
     if (!searchOpen) return;
 
     const q = query.trim();

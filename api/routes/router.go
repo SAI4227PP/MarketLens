@@ -10,15 +10,8 @@ func NewMux() *http.ServeMux {
 
 func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", HealthHandler)
-
-	// Separate websocket ingestion controls.
-	mux.HandleFunc("/v1/ws/alpaca/start", AlpacaStartHandler)
-	mux.HandleFunc("/v1/ws/alpaca/stop", AlpacaStopHandler)
-	mux.HandleFunc("/v1/ws/alpaca/status", AlpacaStatusHandler)
-	mux.HandleFunc("/v1/ws/nse/start", NSEStartHandler)
-	mux.HandleFunc("/v1/ws/nse/stop", NSEStopHandler)
-	mux.HandleFunc("/v1/ws/nse/status", NSEStatusHandler)
-	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWSHandler)
+	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWebSocketHandler)
+	mux.HandleFunc("/v1/ws/market/metrics", MarketStreamMetricsHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)
@@ -38,7 +31,6 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/finnhub/economic", FinnhubEconomicHandler)
 
 	// Alpaca REST data endpoints.
-	mux.HandleFunc("/v1/alpaca/historical-bars", AlpacaHistoricalBarsHandler)
 	mux.HandleFunc("/v1/alpaca/snapshots", AlpacaSnapshotsHandler)
 	mux.HandleFunc("/v1/alpaca/assets", AlpacaAssetsHandler)
 
@@ -57,11 +49,11 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// SEC professional fundamentals engine endpoints. // done
 	mux.HandleFunc("/v1/financials-reported", CompanyFundamentalsFinancialsReportedHandler)
 	mux.HandleFunc("/v1/company-profile", CompanyFundamentalsCompanyProfileHandler)
-	mux.HandleFunc("/v1/metric", SECMetricHandler)
+	mux.HandleFunc("/v1/metric", CompanyFundamentalsMetricHandler)
 	mux.HandleFunc("/v1/ratios", CompanyFundamentalsRatiosHandler)
 	mux.HandleFunc("/v1/earnings", CompanyFundamentalsEarningsHandler)
-	mux.HandleFunc("/v1/fundamentals/timeseries", SECFundamentalsTimeseriesHandler)
-	mux.HandleFunc("/v1/stocks/screener", SECFactorsScreenerHandler)
+	mux.HandleFunc("/v1/fundamentals/timeseries", CompanyFundamentalsTimeseriesHandler)
+	mux.HandleFunc("/v1/stocks/screener", CompanyFundamentalsScreenerHandler)
 
 	// Legacy SEC-prefixed aliases.
 	mux.HandleFunc("/v1/sec/insider-transactions", SECInsiderTransactionsHandler)
@@ -87,12 +79,15 @@ func RegisterRoutes(mux *http.ServeMux) {
 	// Quant screener endpoints.  // done
 	mux.HandleFunc("/v1/screener", ScreenerHandler)
 	mux.HandleFunc("/v1/screener/cross-asset", CrossAssetScreenerHandler)
+
 	// Alpha signal generation endpoint.
 	mux.HandleFunc("/v1/alpha/signals", AlphaSignalsHandler)
+
 	// Factor library endpoints.
 	mux.HandleFunc("/v1/factors/definitions", FactorDefinitionsHandler)
 	mux.HandleFunc("/v1/factors/compute", FactorComputeHandler)
 	mux.HandleFunc("/v1/factors/compute-all", FactorComputeAllHandler)
+	
 	// Feature store endpoints.
 	mux.HandleFunc("/v1/features", FeatureStoreHandler)
 	mux.HandleFunc("/v1/features/compute-all", FeatureComputeAllHandler)
@@ -136,3 +131,4 @@ func HealthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }
+

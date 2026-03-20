@@ -360,36 +360,45 @@ Runtime execution note:
   - one-time tick table ensure uses per-table synchronized readiness (race-safe under concurrency)
 
 ### 17.5 Realtime Websocket Pipeline (Current)
-- Source:
-  - connector websocket loop (`alpaca`) plus poll-based source (`nse`)
-  - snapshot poller emits quote snapshots to Kafka snapshot topic
-  - snapshot polling is tiered (`fast/medium/slow`) with request-per-minute guard
-- Runtime requirement:
-  - `KAFKA_BROKERS` must be configured; websocket runtime fails fast otherwise
-- Kafka topics per source:
-  - `market.<source>.trades`
-  - `market.<source>.quotes`
-  - `market.<source>.snapshot`
-  - `market.<source>.bars`
-  - `market.<source>.meta`
-  - `market.<source>.raw` (pre-normalization replay)
-  - `market.<source>.invalid` (dead-letter for decode/validation/sink failures)
-- Stream processor/state:
-  - ingestor publishes raw events to `raw`, normalized events to canonical channels, and normalization rejects to `invalid`
+- Sources:
+  - Alpaca connector websocket loop (`alpaca`)
+  - NSE poll-based source (`nse`)
+  - NSE emits derived trade events (`event_type=t`) with `price>0`, `size=0`, no bid/ask
+- Runtime bootstrap:
+  - API startup calls market runtime bootstrap (`startMarketRealtimeRuntime(...)`)
+  - Source toggles:
+    - `MARKET_RUNTIME_ENABLED` (default `true`)
+    - `MARKET_RUNTIME_NSE_ENABLED` (default `true`)
+    - `MARKET_RUNTIME_ALPACA_ENABLED` (default `true`)
+  - `KAFKA_BROKERS` must be configured
+  - For NSE polling, backend container must have outbound DNS+HTTPS egress to `www.nseindia.com`
+  - Cloudflare Tunnel is ingress-only and does not satisfy outbound connector requirements
+- Kafka topics:
+  - canonical topics: `market.<source>.trades|quotes|snapshots|bars|meta`
+  - NSE index heatmap topic: `market.nse.indices`
+- Processor channel subscriptions:
+  - `source=nse` -> `trades`, `indices`
+  - `source=alpaca` -> `trades`, `quotes`, `meta`, `snapshots`
+  - (avoids binding to channels that provider does not publish)
+- Stream processor behavior:
   - `kafka_market_processor` consumes source topics and fans out to sinks
-  - `market_state_engine` keeps latest per `exchange|symbol`
-  - subscribers receive live updates for fan-out
+  - accepts `size=0` trade events only for `source=nse`
+  - `indices` uses Avro schema `NSEHeatmapIndexV1` (`schema_id=1008`)
+  - `indices` is decoded/validated and forwarded to Redis heatmap path (not persisted as tick rows)
+- Redis realtime contract:
+  - tick pub/sub: `market.price.latest:updates`
+  - candle pub/sub channels: `market.price.latest:candles:updates:<source>:<kind>:<interval>`
+  - trade payloads carry `price`/`size`; quote payloads carry `bid`/`ask`
 - Sinks:
   - Redis latest-price cache
   - Postgres bar storage (`prices_intraday`, `prices_daily`)
   - ClickHouse stream sink
 - Client delivery:
   - `/v1/ws/market/stream` returns initial snapshot + live updates
-- Runtime metrics exposure:
-  - `/v1/ws/<provider>/status` includes:
-  - `snapshot_metrics` (batches/events/errors/lag/tier coverage)
-  - `connector_metrics` (events/reconnects/rest calls)
-  - `processor_metrics` (decoded/decode errors/publish errors/invalid count/kafka lag)
+  - tick live message types: `trade_update`, `quote_update`, `snapshot_update`
+  - websocket flow subscribes first, then sends snapshot, then drains buffered live updates
+- Runtime/WebSocket metrics:
+  - `/v1/ws/market/metrics` exposes connection and stream delivery counters
 
 ### 17.8 Security Master Startup Cache (Current)
 - Universe bootstrap loader uses a two-layer cache before hitting PostgreSQL:
@@ -440,7 +449,7 @@ Production storage currently includes:
   - `feature_definitions`, `feature_store`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`
-  - `earnings_analytics`, `latest_market_cap`
+  - `earnings_analytics`
 - Macro:
   - `macro_data`, `macro_features_daily`, `macro_signals_daily`
 - Search:
@@ -453,3 +462,6 @@ Production storage currently includes:
   - `strategy_metrics`
   - `strategy_allocations`
   - `strategy_health`
+
+
+

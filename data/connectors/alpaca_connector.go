@@ -115,7 +115,9 @@ type alpacaStreamEvent struct {
 	Size      float64 `json:"s"`
 	Timestamp string  `json:"t"`
 	Bid       float64 `json:"bp"`
+	BidSize   float64 `json:"bs"`
 	Ask       float64 `json:"ap"`
+	AskSize   float64 `json:"as"`
 	Open      float64 `json:"o"`
 	High      float64 `json:"h"`
 	Low       float64 `json:"l"`
@@ -128,7 +130,9 @@ type AlpacaSnapshot struct {
 	LatestPrice float64 `json:"latestPrice"`
 	Volume      float64 `json:"volume"`
 	Bid         float64 `json:"bid"`
+	BidSize     float64 `json:"bidSize"`
 	Ask         float64 `json:"ask"`
+	AskSize     float64 `json:"askSize"`
 }
 
 type AlpacaAsset struct {
@@ -458,7 +462,7 @@ func (a *AlpacaConnector) resolveHybridUniverses(ctx context.Context) ([]string,
 	} else {
 		loadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		rows, err := loadSecurityMasterUniverse(loadCtx, a.cfg.PostgresDSN, []string{"NASDAQ", "NYSE", "AMEX", "ARCA"}, a.cfg.MaxSymbols)
+		rows, err := loadSecurityMasterUniverse(loadCtx, a.cfg.PostgresDSN, []string{"XNAS", "XNYS", "XASE", "ARCX"}, a.cfg.MaxSymbols)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -831,6 +835,8 @@ func (a *AlpacaConnector) toMarketEvent(e alpacaStreamEvent) (MarketEvent, bool)
 	size := e.Size
 	bid := e.Bid
 	ask := e.Ask
+	bidSize := e.BidSize
+	askSize := e.AskSize
 	switch e.EventType {
 	case "t":
 		if price <= 0 || size <= 0 {
@@ -838,6 +844,8 @@ func (a *AlpacaConnector) toMarketEvent(e alpacaStreamEvent) (MarketEvent, bool)
 		}
 		bid = 0
 		ask = 0
+		bidSize = 0
+		askSize = 0
 	case "q":
 		if e.Bid <= 0 || e.Ask <= 0 || e.Ask < e.Bid {
 			return MarketEvent{}, false
@@ -874,6 +882,8 @@ func (a *AlpacaConnector) toMarketEvent(e alpacaStreamEvent) (MarketEvent, bool)
 		Size:       size,
 		Bid:        bid,
 		Ask:        ask,
+		BidSize:    bidSize,
+		AskSize:    askSize,
 		Quality:    qualityForEventType(e.EventType),
 	}, true
 }
@@ -973,6 +983,8 @@ func (a *AlpacaConnector) snapshotLoop() {
 				Size:         0,
 				Bid:          snap.Bid,
 				Ask:          snap.Ask,
+				BidSize:      snap.BidSize,
+				AskSize:      snap.AskSize,
 				Quality:      "snapshot",
 			})
 		}
@@ -1026,6 +1038,12 @@ func (a *AlpacaConnector) FetchSnapshots(ctx context.Context, symbols []string) 
 				}
 				if v, ok := latestQuote["ap"].(float64); ok {
 					s.Ask = v
+				}
+				if v, ok := latestQuote["bs"].(float64); ok {
+					s.BidSize = v
+				}
+				if v, ok := latestQuote["as"].(float64); ok {
+					s.AskSize = v
 				}
 			}
 			out[symbol] = s

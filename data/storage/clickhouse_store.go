@@ -5,8 +5,11 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -18,11 +21,15 @@ type ClickHouseRecordStore struct {
 	database  string
 	restTable string
 	client    *http.Client
+	username  string
+	password  string
 	tickReady sync.Map // table -> struct{}
 	tickInit  sync.Map // table -> *sync.Mutex
+	tickInitBlockedUntil sync.Map // table -> unix milli
 }
 
 type ClickHouseTick struct {
+	InstrumentID string  `json:"instrument_id"`
 	Symbol     string  `json:"symbol"`
 	Exchange   string  `json:"exchange"`
 	Source     string  `json:"source"`
@@ -35,10 +42,16 @@ type ClickHouseTick struct {
 	Size       float64 `json:"size"`
 	Bid        float64 `json:"bid"`
 	Ask        float64 `json:"ask"`
+	BidSize    float64 `json:"bid_size"`
+	AskSize    float64 `json:"ask_size"`
 	Quality    string  `json:"quality"`
 }
 
 func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseRecordStore {
+	return NewClickHouseRecordStoreWithAuth(endpoint, database, restTable, "", "")
+}
+
+func NewClickHouseRecordStoreWithAuth(endpoint, database, restTable, username, password string) *ClickHouseRecordStore {
 	if endpoint == "" {
 		endpoint = "http://localhost:8123"
 	}
@@ -48,11 +61,37 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 	if restTable == "" {
 		restTable = "rest_data"
 	}
+	rawEndpoint := strings.TrimRight(endpoint, "/")
+	username = strings.TrimSpace(username)
+	password = strings.TrimSpace(password)
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+	}
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USERNAME"))
+	}
+	if password == "" {
+		password = strings.TrimSpace(os.Getenv("CLICKHOUSE_PASSWORD"))
+	}
+	if u, err := url.Parse(rawEndpoint); err == nil && u != nil {
+		if u.User != nil {
+			if username == "" {
+				username = u.User.Username()
+			}
+			if pw, ok := u.User.Password(); ok && password == "" {
+				password = pw
+			}
+			u.User = nil
+			rawEndpoint = strings.TrimRight(u.String(), "/")
+		}
+	}
 	return &ClickHouseRecordStore{
-		endpoint:  strings.TrimRight(endpoint, "/"),
+		endpoint:  rawEndpoint,
 		database:  database,
 		restTable: restTable,
 		client:    &http.Client{Timeout: 15 * time.Second},
+		username:  username,
+		password:  password,
 	}
 }
 
@@ -421,15 +460,6 @@ earnings_momentum Float64 CODEC(ZSTD(3)),
 confidence Float64 CODEC(ZSTD(3)),
 earnings_edge Float64 CODEC(ZSTD(3)),
 earnings_drift Float64 CODEC(ZSTD(3)),
-ingested_at DateTime CODEC(Delta(4), ZSTD(3))
-) ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY (exchange, symbol)
-SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.latest_market_cap (
-exchange LowCardinality(String) CODEC(ZSTD(3)),
-currency LowCardinality(String) CODEC(ZSTD(3)),
-symbol String CODEC(ZSTD(3)),
-market_cap String CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 ORDER BY (exchange, symbol)
@@ -894,17 +924,6 @@ if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS ea
 ) AS earnings_drift,
 now() AS ingested_at
 FROM %s.nasdaq_stock_earnings
-GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_latest_market_cap
-TO %s.latest_market_cap AS
-SELECT
-exchange,
-currency,
-symbol,
-argMax(market_cap, date) AS market_cap,
-now() AS ingested_at
-FROM %s.nasdaq_earnings_calendar
-WHERE market_cap != ''
 GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_features_daily
 TO %s.macro_features_daily AS
@@ -1784,12 +1803,20 @@ ADD INDEX IF NOT EXISTS idx_strategy_health_score decay_score TYPE minmax GRANUL
 ADD INDEX IF NOT EXISTS idx_strategy_health_updated updated_at TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
 ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
@@ -1925,6 +1952,8 @@ func (c *ClickHouseRecordStore) migrateFeatureStoreOrderKeyIfEnabled(ctx context
 	}
 	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
 		Endpoint:            c.endpoint,
+		Username:            c.username,
+		Password:            c.password,
 		RequestTimeout:      30 * time.Second,
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 4,
@@ -2020,6 +2049,10 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 
 func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick ClickHouseTick) error {
 	tick.Symbol = strings.ToUpper(strings.TrimSpace(tick.Symbol))
+	tick.InstrumentID = strings.TrimSpace(tick.InstrumentID)
+	if tick.InstrumentID == "" {
+		tick.InstrumentID = tick.Symbol
+	}
 	tick.Exchange = strings.ToUpper(strings.TrimSpace(tick.Exchange))
 	tick.Source = strings.ToLower(strings.TrimSpace(tick.Source))
 	tick.Currency = strings.ToUpper(strings.TrimSpace(tick.Currency))
@@ -2031,6 +2064,9 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	}
 	table = resolveTickTable(table, tick.Exchange)
 	if err := c.ensureTickTableOnce(ctx, table); err != nil {
+		if isClickHouseAuthError(err) || isTickInitCooldownError(err) {
+			return nil
+		}
 		return err
 	}
 	b, err := json.Marshal(tick)
@@ -2038,7 +2074,13 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 		return err
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", c.database, table)
-	return c.exec(ctx, query, append(b, '\n'))
+	if err := c.exec(ctx, query, append(b, '\n')); err != nil {
+		if isClickHouseAuthError(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func resolveTickTable(table, exchange string) string {
@@ -2154,6 +2196,15 @@ func normalizeRecordDimensions(record MarketDataRecord) (string, string, string)
 }
 
 func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table string) error {
+	if untilAny, ok := c.tickInitBlockedUntil.Load(table); ok {
+		if untilMs, okMs := untilAny.(int64); okMs && untilMs > 0 {
+			nowMs := time.Now().UTC().UnixMilli()
+			if nowMs < untilMs {
+				return &tickInitCooldownError{Table: table, UntilUnixMs: untilMs}
+			}
+			c.tickInitBlockedUntil.Delete(table)
+		}
+	}
 	if _, ok := c.tickReady.Load(table); ok {
 		return nil
 	}
@@ -2168,6 +2219,9 @@ func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table s
 	}
 
 	if err := c.EnsureTickTable(ctx, table); err != nil {
+		if isClickHouseAuthError(err) {
+			c.tickInitBlockedUntil.Store(table, time.Now().UTC().Add(5*time.Minute).UnixMilli())
+		}
 		return err
 	}
 
@@ -2177,6 +2231,7 @@ func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table s
 
 func (c *ClickHouseRecordStore) EnsureTickTable(ctx context.Context, table string) error {
 	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+instrument_id String,
 symbol String,
 exchange LowCardinality(String),
 source LowCardinality(String),
@@ -2189,13 +2244,28 @@ price Float64,
 size Float64,
 bid Float64,
 ask Float64,
+bid_size Float64,
+ask_size Float64,
 quality String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
 ORDER BY (exchange, symbol, event_time, sequence)
 TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192`, c.database, table)
-	return c.exec(ctx, query, nil)
+	if err := c.exec(ctx, query, nil); err != nil {
+		return err
+	}
+	alters := []string{
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database, table),
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS bid_size Float64 AFTER ask`, c.database, table),
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS ask_size Float64 AFTER bid_size`, c.database, table),
+	}
+	for _, alter := range alters {
+		if err := c.exec(ctx, alter, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {
@@ -2217,11 +2287,15 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.username) != "" {
+		req.SetBasicAuth(c.username, c.password)
+	}
 	if isGzipped {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
+	q.Set("allow_experimental_json_type", "1")
 	req.URL.RawQuery = q.Encode()
 
 	resp, err := c.client.Do(req)
@@ -2230,7 +2304,13 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("clickhouse request failed status=%d query=%s", resp.StatusCode, query)
+		body, _ := io.ReadAll(resp.Body)
+		bodyText := strings.TrimSpace(string(body))
+		const maxBodyLen = 2048
+		if len(bodyText) > maxBodyLen {
+			bodyText = bodyText[:maxBodyLen]
+		}
+		return &clickHouseHTTPError{StatusCode: resp.StatusCode, Query: query, Body: bodyText}
 	}
 	return nil
 }
@@ -2272,6 +2352,8 @@ func (c *ClickHouseRecordStore) FetchFundamentalsProfile(ctx context.Context, sy
 	}
 	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
 		Endpoint:       c.endpoint,
+		Username:       c.username,
+		Password:       c.password,
 		RequestTimeout: 10 * time.Second,
 	})
 	query := fmt.Sprintf(`SELECT
@@ -2355,6 +2437,44 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+type clickHouseHTTPError struct {
+	StatusCode int
+	Query      string
+	Body       string
+}
+
+func (e *clickHouseHTTPError) Error() string {
+	if strings.TrimSpace(e.Body) == "" {
+		return fmt.Sprintf("clickhouse request failed status=%d query=%s", e.StatusCode, e.Query)
+	}
+	return fmt.Sprintf("clickhouse request failed status=%d query=%s body=%s", e.StatusCode, e.Query, e.Body)
+}
+
+func isClickHouseAuthError(err error) bool {
+	var httpErr *clickHouseHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+type tickInitCooldownError struct {
+	Table       string
+	UntilUnixMs int64
+}
+
+func (e *tickInitCooldownError) Error() string {
+	if e == nil {
+		return "clickhouse tick init cooldown active"
+	}
+	return fmt.Sprintf("clickhouse tick init cooldown active table=%s until=%s", strings.TrimSpace(e.Table), time.UnixMilli(e.UntilUnixMs).UTC().Format(time.RFC3339))
+}
+
+func isTickInitCooldownError(err error) bool {
+	var cdErr *tickInitCooldownError
+	return errors.As(err, &cdErr)
 }
 
 func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Context) error {
