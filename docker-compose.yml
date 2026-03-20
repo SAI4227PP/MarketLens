@@ -41,6 +41,8 @@ services:
       - COINGECKO_CLICKHOUSE_DATABASE=coingecko_market
       - MARKET_DATA_POSTGRES_DSN=postgres://marketlens:marketlens@postgres:5432/market_data?sslmode=disable
       - SEARCH_POSTGRES_DSN=postgres://marketlens:marketlens@postgres:5432/market_data?sslmode=disable
+    volumes:
+      - ./config:/app/config:ro
     depends_on:
       postgres:
         condition: service_healthy

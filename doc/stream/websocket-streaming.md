@@ -22,17 +22,23 @@
 
 ## Quick URLs
 Production (`wss`):
-- Ticker: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=ticker`
-- Candle: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=candle&interval=1m`
-- Heatmap (global): `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap`
-- Heatmap (index): `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
+- NSE Ticker: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=ticker`
+- NSE Candle: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=candle&interval=1m`
+- NSE Heatmap (global): `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap`
+- NSE Heatmap (index): `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
+- Alpaca Ticker: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=alpaca&stream=ticker`
+- Alpaca Candle: `wss://backend.trackeatfit.me/v1/ws/market/stream?provider=alpaca&stream=candle&interval=1m`
 
 Local (`ws`):
-- Ticker: `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=ticker`
-- Candle: `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=candle&interval=1m`
-- Heatmap (global): `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=heatmap`
-- Heatmap (index): `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
+- NSE Ticker: `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=ticker`
+- NSE Candle: `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=candle&interval=1m`
+- NSE Heatmap (global): `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=heatmap`
+- NSE Heatmap (index): `ws://localhost:8080/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
+- Alpaca Ticker: `ws://localhost:8080/v1/ws/market/stream?provider=alpaca&stream=ticker`
+- Alpaca Candle: `ws://localhost:8080/v1/ws/market/stream?provider=alpaca&stream=candle&interval=1m`
 
+Notes:
+- Heatmap URLs above are NSE-focused; use `ticks`/`candles` for Alpaca validation.
 ## Runtime Behavior
 - Active connection cap: `20000` (above this returns `503`)
 - Write timeout per message: `2s`
@@ -204,7 +210,10 @@ Notes:
   - Upstream connector/processor path has no fresh events in Redis yet.
   - Verify runtime startup logs for market runtime started source=<provider>.
   - Verify Redis hash size for active stream key (for example HLEN market.price.latest).
-- Browser websocket tool shows generic connect error while backend works in wscat:
+- Alpaca stream connected but no data is arriving:
+  - Check runtime status: `GET /v1/ws/alpaca/status`.
+  - If stopped, start runtime: `POST /v1/ws/alpaca/start`.
+  - Reconnect client to `/v1/ws/market/stream?provider=alpaca&stream=ticks` or `...&stream=candles&interval=1m` and verify snapshot/live envelopes.- Browser websocket tool shows generic connect error while backend works in wscat:
   - Tool may be enforcing browser-origin constraints; verify with a native WS client.
   - Backend WS handler now allows cross-origin upgrades for market stream clients.
 - NSE connector logs DNS lookup errors:
@@ -214,4 +223,7 @@ Notes:
   - Tunnel is ingress-only; backend still needs outbound DNS/HTTPS access to NSE endpoints.
 - NSE connector logs repeated upstream fetch failures:
   - Ensure request headers are browser-like (User-Agent, Origin, Referer, Sec-Fetch-*).
+
+
+
 
