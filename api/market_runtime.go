@@ -108,9 +108,9 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 }
 
 func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPrefix string) {
-	apiKey, apiSecret := loadAlpacaCredentialsFromFile()
+	apiKey, apiSecret := loadAlpacaCredentials()
 	if apiKey == "" || apiSecret == "" {
-		log.Print("market runtime alpaca skipped: config/alpaca.yaml missing api_key/api_secret (or key_env/secret_env)")
+		log.Print("market runtime alpaca skipped: missing ALPACA_API_KEY/ALPACA_API_SECRET or config/alpaca.yaml api_key/api_secret (or key_env/secret_env)")
 		return
 	}
 
@@ -424,24 +424,50 @@ func loadNSEMarketScheduleConfig() (string, string, string) {
 	return start, end, tz
 }
 
-func loadAlpacaCredentialsFromFile() (string, string) {
+func loadAlpacaCredentials() (string, string) {
+	key := strings.TrimSpace(envOrDefault("ALPACA_API_KEY", ""))
+	secret := strings.TrimSpace(envOrDefault("ALPACA_API_SECRET", ""))
+	if key != "" && secret != "" {
+		return key, secret
+	}
+
 	raw, err := os.ReadFile("config/alpaca.yaml")
 	if err != nil {
-		return "", ""
+		return key, secret
 	}
 
 	var cfg alpacaFileConfig
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return "", ""
+		return key, secret
 	}
 
-	key := strings.TrimSpace(cfg.Alpaca.APIKey)
-	secret := strings.TrimSpace(cfg.Alpaca.APISecret)
 	if key == "" {
-		key = strings.TrimSpace(cfg.Alpaca.KeyEnv)
+		key = strings.TrimSpace(cfg.Alpaca.APIKey)
 	}
 	if secret == "" {
-		secret = strings.TrimSpace(cfg.Alpaca.SecretEnv)
+		secret = strings.TrimSpace(cfg.Alpaca.APISecret)
+	}
+	if key == "" {
+		rawKey := strings.TrimSpace(cfg.Alpaca.KeyEnv)
+		if rawKey != "" {
+			if envValue := strings.TrimSpace(os.Getenv(rawKey)); envValue != "" {
+				key = envValue
+			} else {
+				// Backward compatible fallback for deployments that store literal key in key_env.
+				key = rawKey
+			}
+		}
+	}
+	if secret == "" {
+		rawSecret := strings.TrimSpace(cfg.Alpaca.SecretEnv)
+		if rawSecret != "" {
+			if envValue := strings.TrimSpace(os.Getenv(rawSecret)); envValue != "" {
+				secret = envValue
+			} else {
+				// Backward compatible fallback for deployments that store literal secret in secret_env.
+				secret = rawSecret
+			}
+		}
 	}
 	return key, secret
 }
