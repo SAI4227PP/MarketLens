@@ -360,28 +360,29 @@ Runtime execution note:
   - one-time tick table ensure uses per-table synchronized readiness (race-safe under concurrency)
 
 ### 17.5 Realtime Websocket Pipeline (Current)
-- Source:
-  - connector websocket loop (`alpaca`) plus poll-based source (`nse`)
+- Sources:
+  - Alpaca connector websocket loop (`alpaca`)
+  - NSE poll-based source (`nse`)
   - NSE emits derived trade events (`event_type=t`) with `price>0`, `size=0`, no bid/ask
-  - snapshot polling is tiered (`fast/medium/slow`) with request-per-minute guard
-- Runtime requirement:
-  - `KAFKA_BROKERS` must be configured; websocket runtime fails fast otherwise
-- Kafka topics per source:
-  - `market.<source>.trades`
-  - `market.<source>.quotes`
-  - `market.<source>.snapshots`
-  - `market.<source>.bars`
-  - `market.<source>.meta`
-  - `market.<source>.indices` (NSE heatmap stream)
-  - `market.<source>.raw` (pre-normalization replay)
-  - `market.<source>.invalid` (dead-letter for decode/validation/sink failures)
-- Stream processor/state:
-  - ingestor publishes raw events to `raw`, normalized events to canonical channels, and normalization rejects to `invalid`
+- Runtime bootstrap:
+  - API startup calls market runtime bootstrap (`startMarketRealtimeRuntime(...)`)
+  - Source toggles:
+    - `MARKET_RUNTIME_ENABLED` (default `true`)
+    - `MARKET_RUNTIME_NSE_ENABLED` (default `true`)
+    - `MARKET_RUNTIME_ALPACA_ENABLED` (default `true`)
+  - `KAFKA_BROKERS` must be configured
+- Kafka topics:
+  - canonical topics: `market.<source>.trades|quotes|snapshots|bars|meta`
+  - NSE index heatmap topic: `market.nse.indices`
+- Processor channel subscriptions:
+  - `source=nse` -> `trades`, `indices`
+  - `source=alpaca` -> `trades`, `quotes`, `meta`, `snapshots`
+  - (avoids binding to channels that provider does not publish)
+- Stream processor behavior:
   - `kafka_market_processor` consumes source topics and fans out to sinks
-  - kafka validation accepts `size=0` trade events only for `source=nse`
-  - `indices` channel uses Avro schema `NSEHeatmapIndexV1` (`schema_id=1008`) and carries:
-  - `index_name`, `timestamp`, `constituents[]` with price/change/volume/value/ffmc/day/year ranges + `meta.industry`
-  - processor validates/decode-counts `indices` and does not fan it into Redis/ClickHouse/Postgres tick sinks
+  - accepts `size=0` trade events only for `source=nse`
+  - `indices` uses Avro schema `NSEHeatmapIndexV1` (`schema_id=1008`)
+  - `indices` is decoded/validated and forwarded to Redis heatmap path (not persisted as tick rows)
 - Redis realtime contract:
   - tick pub/sub: `market.price.latest:updates`
   - candle pub/sub channels: `market.price.latest:candles:updates:<source>:<kind>:<interval>`
@@ -394,11 +395,8 @@ Runtime execution note:
   - `/v1/ws/market/stream` returns initial snapshot + live updates
   - tick live message types: `trade_update`, `quote_update`, `snapshot_update`
   - websocket flow subscribes first, then sends snapshot, then drains buffered live updates
-- Runtime metrics exposure:
-  - `/v1/ws/<provider>/status` includes:
-  - `snapshot_metrics` (batches/events/errors/lag/tier coverage)
-  - `connector_metrics` (events/reconnects/rest calls)
-  - `processor_metrics` (decoded/decode errors/publish errors/invalid count/kafka lag/indices decoded)
+- Runtime/WebSocket metrics:
+  - `/v1/ws/market/metrics` exposes connection and stream delivery counters
 
 ### 17.8 Security Master Startup Cache (Current)
 - Universe bootstrap loader uses a two-layer cache before hitting PostgreSQL:

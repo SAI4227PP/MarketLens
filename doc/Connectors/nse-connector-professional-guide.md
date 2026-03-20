@@ -10,6 +10,7 @@ Primary implementation:
 - [kafka_stream.go](c:\MarketLens\data\streaming\kafka_stream.go)
 - [kafka_market_processor.go](c:\MarketLens\data\streaming\kafka_market_processor.go)
 - [redis_stream.go](c:\MarketLens\data\streaming\redis_stream.go)
+- [market_runtime.go](c:\MarketLens\api\market_runtime.go)
 
 ## 2. Universe and Symbol Selection
 - Universe is loaded from security master tables (`instruments`, identifiers, exchanges mapping).
@@ -21,13 +22,20 @@ Primary implementation:
 - Connector is REST-poll based (no NSE websocket feed in this connector).
 - Poll loop:
   - checks `/marketStatus` for capital market open/closed state
-  - attempts one-shot index pull (`/equity-stockIndices?index=NIFTY 50`) for batched price extraction
-  - falls back to per-symbol `/quote-equity` for symbols missing from index snapshot
+  - attempts index-first pull (`/allIndices` + `/equity-stockIndices`) for batched price extraction
+  - falls back to per-symbol `/quote-equity` for symbols missing from index snapshots
 - Fallback calls are rate-smoothed with delay + jitter.
 - `401/403` responses trigger NSE cookie warmup (`https://www.nseindia.com`) and retry.
 
+Request headers are browser-like to improve NSE endpoint acceptance:
+- full Chromium-style `User-Agent`
+- `Accept`, `Accept-Language`
+- `Origin`, `Referer`
+- `Sec-Fetch-*`
+- `Cache-Control`, `Pragma`
+
 ## 4. Event Contract (Current)
-NSE emits **derived trade-style** events:
+NSE emits derived trade-style events:
 - `event_type = "t"`
 - `quality = "derived_trade"`
 - `price > 0`
@@ -87,26 +95,43 @@ Kafka processor compatibility:
 - `size <= 0` is allowed for source `nse`
 - non-NSE trade sources still require `size > 0`
 - `indices` channel is decoded/validated by processor and tracked via `indices_decoded_total`
-- `indices` payloads are not converted into `MarketEvent` and are not fanned out to Redis/ClickHouse/Postgres sinks in current implementation
+- `indices` payloads are not converted into `MarketEvent`; they are forwarded to Redis heatmap publish path
+- processor subscription for `source=nse` is scoped to `trades` + `indices`
 
-## 7. Redis and WebSocket Path
-- Kafka processor fans out decoded events to Redis sink (`RedisStream.Publish`).
+## 7. Runtime Bootstrap
+API startup bootstraps market runtime via `startMarketRealtimeRuntime(...)`.
+
+Runtime toggles:
+- `MARKET_RUNTIME_ENABLED` (default `true`)
+- `MARKET_RUNTIME_NSE_ENABLED` (default `true`)
+
+Runtime components started for NSE:
+- NSE connector producer loop (REST poll -> Kafka)
+- NSE Kafka processor loop (Kafka -> Redis/ClickHouse/Postgres + heatmap path)
+
+Group id:
+- `KAFKA_MARKET_PROCESSOR_NSE_GROUP_ID` (default `marketlens_stream_processor_nse`)
+
+## 8. Redis and WebSocket Path
+- Kafka processor fans out decoded trade events to Redis sink (`RedisStream.Publish`).
 - Redis latest tick payload for NSE carries trade fields (`price`, `size=0`) and omits bid/ask for trade events.
 - `/v1/ws/market/stream?provider=nse&stream=ticks` reads from Redis snapshot + Redis pub/sub updates.
+- Heatmap websocket stream uses Redis heatmap channels and replay buffers.
 
-## 8. Reliability Characteristics
+## 9. Reliability Characteristics
 - market-open gate prevents unnecessary closed-market polling
 - index-first strategy reduces request fan-out
 - symbol-level fallback maintains continuity when batch index path is partial/unavailable
 - per-request timeout guards and bounded channels protect process stability
 
-## 9. Operational Notes
-- Ensure `KAFKA_BROKERS` is configured when running Kafka-first realtime flow.
-- Ensure Redis key/address env for NSE stream are configured:
+## 10. Operational Notes
+- Ensure `KAFKA_BROKERS` is configured for realtime flow.
+- Ensure Redis env for NSE stream is configured:
   - `NSE_REDIS_ADDR` (fallback `REDIS_ADDR`)
   - `NSE_TRADE_STREAM_KEY` (fallback `MARKET_STREAM_KEY`)
+- Ensure container DNS can resolve `www.nseindia.com` reliably.
 - Monitor:
   - index-path hit ratio vs fallback ratio
   - NSE request failures and warmup retry frequency
   - Kafka invalid topic volume for `market.nse.invalid`
-
+  - websocket metrics endpoint `/v1/ws/market/metrics`

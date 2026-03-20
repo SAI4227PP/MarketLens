@@ -9,7 +9,7 @@
 - `stream`: `ticks` | `candles` | `heatmap`
 - Stream aliases accepted by server:
   - `ticker` / `tick` -> `ticks`
-  - `candle`  -> `candles`
+  - `candle` / `condle` -> `candles`
 - `index`: optional for heatmap (`NIFTY 50`)
 - `topic`: optional heatmap topic selector
   - `/global`
@@ -172,4 +172,17 @@ Notes:
 ## Notes
 - Heatmap updates are Redis pub/sub backed with Redis Stream replay buffers for reconnect gap coverage.
 - Kafka market processor must be running for fresh heatmap data.
+
+
+## Troubleshooting
+- Connected but snapshot is empty (quotes/snapshots/trades all empty):
+  - Upstream connector/processor path has no fresh events in Redis yet.
+  - Verify runtime startup logs for market runtime started source=<provider>.
+  - Verify Redis hash size for active stream key (for example HLEN market.price.latest).
+- Browser websocket tool shows generic connect error while backend works in wscat:
+  - Tool may be enforcing browser-origin constraints; verify with a native WS client.
+- NSE connector logs DNS lookup errors:
+  - Set stable DNS resolvers for backend container in docker-compose.yml.
+- NSE connector logs repeated upstream fetch failures:
+  - Ensure request headers are browser-like (User-Agent, Origin, Referer, Sec-Fetch-*).
 

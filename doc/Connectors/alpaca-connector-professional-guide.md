@@ -143,6 +143,22 @@ Producer runtime characteristics:
 - snappy compression
 - batch size and timeout tuned for throughput
 
+Processor subscription behavior:
+- `source=alpaca` processor subscription is scoped to:
+  - `trades`, `quotes`, `meta`, `snapshots`
+- this avoids binding to channels that Alpaca path does not publish in current runtime
+
+## 8.1 Runtime Bootstrap
+- API startup bootstraps market runtime via `startMarketRealtimeRuntime(...)`.
+- Runtime toggles:
+  - `MARKET_RUNTIME_ENABLED` (default `true`)
+  - `MARKET_RUNTIME_ALPACA_ENABLED` (default `true`)
+- startup skips Alpaca path if credentials are missing:
+  - `ALPACA_API_KEY`
+  - `ALPACA_API_SECRET`
+- Kafka processor group id:
+  - `KAFKA_MARKET_PROCESSOR_ALPACA_GROUP_ID` (default `marketlens_stream_processor_alpaca`)
+
 ## 9. Reliability Characteristics
 - reconnect on socket read failure with fixed delay
 - heartbeat ping with timeout guard

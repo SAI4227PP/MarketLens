@@ -129,6 +129,7 @@ Universal book and stream-subscription policy:
 - Alpaca/Finnhub/NSE connector startup resolves subscription symbols from this universal book only.
 - If no active symbols are resolved for the provider exchange set, connector startup fails fast.
 - Realtime websocket runtime requires Kafka brokers (`KAFKA_BROKERS`) and runs Kafka-first fanout.
+- API startup bootstraps market runtime for enabled sources (`MARKET_RUNTIME_NSE_ENABLED`, `MARKET_RUNTIME_ALPACA_ENABLED`).
 - NSE realtime path emits derived trade events (event_type=t) with price>0, size=0, and no bid/ask.
 - NSE also publishes index heatmap payloads to `market.nse.indices` (Avro channel `indices`, schema id `1008`).
 - Manual `symbols` / `include_symbols` are constrained to symbols present in the universal book.

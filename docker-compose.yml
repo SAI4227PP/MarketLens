@@ -5,6 +5,12 @@ services:
       dockerfile: Dockerfile.backend
     restart: unless-stopped
     ports: []
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
+      - 8.8.8.8
+    dns_opt:
+      - use-vc
     environment:
       - API_ADDR=:8080
       - REDIS_ADDR=redis:6379
