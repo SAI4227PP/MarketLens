@@ -27,6 +27,8 @@ services:
       - KAFKA_BROKERS=kafka:9092
       - KAFKA_TOPIC_PREFIX=market
       - CLICKHOUSE_ENDPOINT=http://clickhouse:8123
+      - CLICKHOUSE_USER=marketlens
+      - CLICKHOUSE_PASSWORD=marketlens
       - CLICKHOUSE_DATABASE=market_stream
       - CLICKHOUSE_TICKS_TABLE=ticks
       - FINNHUB_POSTGRES_DSN=postgres://marketlens:marketlens@postgres:5432/finnhub_market?sslmode=disable
