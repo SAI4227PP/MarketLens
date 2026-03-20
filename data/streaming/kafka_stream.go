@@ -330,7 +330,7 @@ func (k *KafkaStream) encodeAvroConfluentNative(channel string, record map[strin
 
 func buildKafkaRecordByChannel(channel string, evt connectors.MarketEvent) map[string]any {
 	base := map[string]any{
-		"instrument_id": evt.InstrumentID,
+		"instrument_id": avroNullableString(evt.InstrumentID),
 		"symbol":        evt.Symbol,
 		"exchange":      evt.Exchange,
 		"source":        evt.Source,
@@ -372,6 +372,15 @@ func buildKafkaRecordByChannel(channel string, evt connectors.MarketEvent) map[s
 		base["ask_size"] = evt.AskSize
 		return base
 	}
+}
+
+func avroNullableString(v string) any {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return nil
+	}
+	// goavro expects union values in native form as {"string": "..."}.
+	return map[string]any{"string": s}
 }
 
 func (k *KafkaStream) codecForChannel(channel string) (*goavro.Codec, error) {

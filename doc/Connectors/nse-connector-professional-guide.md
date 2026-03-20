@@ -21,9 +21,10 @@ Primary implementation:
 ## 3. Polling Model
 - Connector is REST-poll based (no NSE websocket feed in this connector).
 - Poll loop:
-  - checks `/marketStatus` for capital market open/closed state
-  - attempts index-first pull using static `topIndices` via `/equity-stockIndices` for batched price extraction
-  - falls back to per-symbol `/quote-equity` for symbols missing from index snapshots
+  - 1) checks `/marketStatus` for capital market open/closed state
+  - 2) if market-status call fails, cycle is skipped (no further NSE API calls in that cycle)
+  - 3) if market is open, calls index snapshots first using static `topIndices` via `/equity-stockIndices`
+  - 4) only then falls back to per-symbol `/quote-equity` for symbols missing from index snapshots
 - Fallback calls are rate-smoothed with delay + jitter.
 - `401/403` responses trigger NSE cookie warmup (`https://www.nseindia.com`) and retry.
 

@@ -246,24 +246,28 @@ func (n *NSEConnector) pollLoop() {
 	defer ticker.Stop()
 
 	for !n.closed.Load() {
+		// Poll order (strict):
+		// 1) /marketStatus
+		// 2) index snapshots from topIndices via /equity-stockIndices
+		// 3) /quote-equity only for symbols still missing after index pass
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), nsePerRequestTimeout)
 		statusPayload, marketOpen, statusErr := n.fetchCapitalMarketStatus(statusCtx)
 		statusCancel()
 		if statusErr != nil {
-			// Fail-open on status lookup errors so ingestion does not stall on transient endpoint issues.
+			// Fail-closed for safety: do not call downstream NSE APIs if market status is unknown.
 			n.emitErr(fmt.Errorf("nse market status check failed: %w", statusErr))
-			marketOpen = true
-		} else {
-			if err := n.persistWithCategory(context.Background(), "market", "/marketStatus", "CAPITAL MARKET", statusPayload); err != nil {
-				n.emitErr(err)
-			}
+			<-ticker.C
+			continue
+		}
+		if err := n.persistWithCategory(context.Background(), "market", "/marketStatus", "CAPITAL MARKET", statusPayload); err != nil {
+			n.emitErr(err)
 		}
 		if !marketOpen {
 			<-ticker.C
 			continue
 		}
 
-		// Prefer all-indices discovery + targeted index snapshots to reduce per-symbol fan-out.
+		// Prefer index-first snapshots to reduce per-symbol fan-out.
 		batchCtx, batchCancel := context.WithTimeout(context.Background(), 3*nsePerRequestTimeout)
 		indexPayloads, prices, err := n.fetchBatchIndexPrices(batchCtx, symbolSet)
 		batchCancel()
