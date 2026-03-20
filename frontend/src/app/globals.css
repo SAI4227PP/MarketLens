@@ -1,3 +1,4 @@
+@import "tailwindcss";
 @import url("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap");
 
 :root {
@@ -1511,3 +1512,4 @@ html[data-theme="light"] .overview-pro .overview-panel.right {
   background: #ffffff;
   border-color: #d9e5df;
 }
+
