@@ -58,7 +58,9 @@ func NewRedisStream(addr, key string) *RedisStream {
 		finalCandlePrefix:    base + ":candle_final",
 		updatesChannel:       base + ":updates",
 		candleUpdatesPrefix:  base + ":candles:updates",
-		hashTTL:              time.Hour,
+		// Keep latest cache indefinitely. This prevents false "market closed/no data"
+		// behavior when upstream is temporarily blocked (e.g. NSE 403).
+		hashTTL:              0,
 		client: redis.NewClient(&redis.Options{
 			Addr:         addr,
 			PoolSize:     50,
@@ -148,30 +150,25 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	if err != nil {
 		return err
 	}
-	fieldKey := redisInstrumentFieldKey(instrumentID)
+	fieldKey := redisMarketFieldKey(source, instrumentID)
 	if fieldKey == "" {
 		return nil
 	}
-	raw, err := r.client.HGet(ctx, r.Key, fieldKey).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
+	legacyFieldKey := redisInstrumentFieldKey(instrumentID)
+	shouldWrite, err := r.shouldUpsertByEventWithLegacy(ctx, r.Key, fieldKey, legacyFieldKey, evt.EventTime, evt.Sequence)
+	if err != nil {
 		return err
 	}
-	if raw != "" {
-		prev := map[string]any{}
-		if jsonErr := json.Unmarshal([]byte(raw), &prev); jsonErr == nil {
-			prevEventTime := int64(toFloat(prev["event_time"]))
-			prevSeq := int64(toFloat(prev["sequence"]))
-			if prevEventTime > evt.EventTime {
-				return nil
-			}
-			if prevEventTime == evt.EventTime && prevSeq > evt.Sequence {
-				return nil
-			}
-		}
+	if !shouldWrite {
+		return nil
 	}
 
 	pipe := r.client.Pipeline()
 	pipe.HSet(ctx, r.Key, fieldKey, packed)
+	if legacyFieldKey != "" && legacyFieldKey != fieldKey {
+		pipe.HDel(ctx, r.Key, legacyFieldKey)
+	}
+	pipe.Persist(ctx, r.Key)
 	r.queueHashExpiry(ctx, pipe, r.Key)
 	pipe.Publish(ctx, r.updatesChannel, packed)
 	_, err = pipe.Exec(ctx)
@@ -535,11 +532,12 @@ func (r *RedisStream) publishLTP(
 	if price <= 0 || strings.TrimSpace(symbol) == "" {
 		return nil
 	}
-	fieldKey := redisInstrumentFieldKey(instrumentID)
+	fieldKey := redisMarketFieldKey(source, instrumentID)
 	if fieldKey == "" {
 		return nil
 	}
-	shouldWrite, err := r.shouldUpsertByEvent(ctx, r.ltpKey, fieldKey, eventTime, sequence)
+	legacyFieldKey := redisInstrumentFieldKey(instrumentID)
+	shouldWrite, err := r.shouldUpsertByEventWithLegacy(ctx, r.ltpKey, fieldKey, legacyFieldKey, eventTime, sequence)
 	if err != nil {
 		return err
 	}
@@ -566,6 +564,10 @@ func (r *RedisStream) publishLTP(
 	}
 	pipe := r.client.Pipeline()
 	pipe.HSet(ctx, r.ltpKey, fieldKey, packed)
+	if legacyFieldKey != "" && legacyFieldKey != fieldKey {
+		pipe.HDel(ctx, r.ltpKey, legacyFieldKey)
+	}
+	pipe.Persist(ctx, r.ltpKey)
 	r.queueHashExpiry(ctx, pipe, r.ltpKey)
 	_, err = pipe.Exec(ctx)
 	return err
@@ -592,11 +594,12 @@ func (r *RedisStream) publishBidAsk(
 	if bid <= 0 || ask <= 0 || ask < bid || strings.TrimSpace(symbol) == "" {
 		return nil
 	}
-	fieldKey := redisInstrumentFieldKey(instrumentID)
+	fieldKey := redisMarketFieldKey(source, instrumentID)
 	if fieldKey == "" {
 		return nil
 	}
-	shouldWrite, err := r.shouldUpsertByEvent(ctx, r.bboKey, fieldKey, eventTime, sequence)
+	legacyFieldKey := redisInstrumentFieldKey(instrumentID)
+	shouldWrite, err := r.shouldUpsertByEventWithLegacy(ctx, r.bboKey, fieldKey, legacyFieldKey, eventTime, sequence)
 	if err != nil {
 		return err
 	}
@@ -623,6 +626,10 @@ func (r *RedisStream) publishBidAsk(
 	}
 	pipe := r.client.Pipeline()
 	pipe.HSet(ctx, r.bboKey, fieldKey, packed)
+	if legacyFieldKey != "" && legacyFieldKey != fieldKey {
+		pipe.HDel(ctx, r.bboKey, legacyFieldKey)
+	}
+	pipe.Persist(ctx, r.bboKey)
 	r.queueHashExpiry(ctx, pipe, r.bboKey)
 	_, err = pipe.Exec(ctx)
 	return err
@@ -671,6 +678,54 @@ func (r *RedisStream) shouldUpsertByEvent(ctx context.Context, key string, field
 	return true, nil
 }
 
+func (r *RedisStream) shouldUpsertByEventWithLegacy(
+	ctx context.Context,
+	key string,
+	fieldKey string,
+	legacyFieldKey string,
+	eventTime int64,
+	sequence int64,
+) (bool, error) {
+	shouldWrite, err := r.shouldUpsertByEvent(ctx, key, fieldKey, eventTime, sequence)
+	if err != nil || !shouldWrite {
+		return shouldWrite, err
+	}
+	legacy := strings.ToUpper(strings.TrimSpace(legacyFieldKey))
+	field := strings.ToUpper(strings.TrimSpace(fieldKey))
+	if legacy == "" || legacy == field {
+		return true, nil
+	}
+	raw, err := r.client.HGet(ctx, key, legacy).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return true, nil
+		}
+		return false, err
+	}
+	prevEventTime, prevSeq, ok := redisExtractEventOrder(raw)
+	if !ok {
+		return true, nil
+	}
+	if prevEventTime > eventTime {
+		return false, nil
+	}
+	if prevEventTime == eventTime && prevSeq > sequence {
+		return false, nil
+	}
+	return true, nil
+}
+
+func redisExtractEventOrder(raw string) (int64, int64, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, 0, false
+	}
+	prev := map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+		return 0, 0, false
+	}
+	return int64(toFloat(prev["event_time"])), int64(toFloat(prev["sequence"])), true
+}
+
 func (r *RedisStream) Close() error {
 	if r.client == nil {
 		return nil
@@ -717,6 +772,9 @@ func (r *RedisStream) PublishHeatmapViews(
 	if ttlSec <= 0 {
 		ttlSec = 1
 	}
+	// Keep latest heatmap snapshots in Redis even when upstream is temporarily blocked.
+	// Payload ttl_sec remains for client-side staleness heuristics.
+	storeTTL := time.Duration(0)
 
 	indexKey := "heatmap:index:" + suffix
 	summaryKey := "heatmap:summary:" + suffix
@@ -845,10 +903,14 @@ func (r *RedisStream) PublishHeatmapViews(
 		}
 		pipe := r.client.TxPipeline()
 		if shouldWriteSnapshot {
-			pipe.Set(redisCtx, indexKey, compressedSnapshot, ttl)
+			pipe.Set(redisCtx, indexKey, compressedSnapshot, storeTTL)
 		}
-		pipe.Set(redisCtx, heatmapGlobalSectorKey, compressedSector, ttl)
-		pipe.Set(redisCtx, summaryKey, compressedSummary, ttl)
+		pipe.Set(redisCtx, heatmapGlobalSectorKey, compressedSector, storeTTL)
+		pipe.Set(redisCtx, summaryKey, compressedSummary, storeTTL)
+		// Ensure any legacy TTLs are removed from older deployments.
+		pipe.Persist(redisCtx, indexKey)
+		pipe.Persist(redisCtx, heatmapGlobalSectorKey)
+		pipe.Persist(redisCtx, summaryKey)
 		pipe.SAdd(redisCtx, heatmapIndexesSetKey, suffix)
 		_, execErr := pipe.Exec(redisCtx)
 		if execErr != nil {
@@ -1577,6 +1639,18 @@ func redisAsString(v any) string {
 
 func redisInstrumentFieldKey(instrumentID string) string {
 	return strings.ToUpper(strings.TrimSpace(instrumentID))
+}
+
+func redisMarketFieldKey(source, instrumentID string) string {
+	id := redisInstrumentFieldKey(instrumentID)
+	if id == "" {
+		return ""
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	return src + "|" + id
 }
 
 func (r *RedisStream) candleUpdateChannel(source, kind, interval string) string {

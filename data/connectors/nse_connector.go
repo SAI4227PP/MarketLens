@@ -60,6 +60,9 @@ type NSEConnector struct {
 	kafkaPublishToChannel func(context.Context, MarketEvent, string, string) error
 	kafkaPublishJSONToChannel func(context.Context, any, string, string) error
 	cycleSeq atomic.Int64
+	warmupMu sync.Mutex
+	warmupCooldownUntil atomic.Int64
+	warmupConsecutive403 atomic.Int64
 }
 
 type nseSymbolMeta struct {
@@ -91,6 +94,10 @@ const (
 	nseDefaultCycleLogEvery       = 5
 	nseDefaultPollIndex  = "NIFTY 50"
 	nseMaxIndexFanout    = 12
+	nseWarmupMaxAttempts  = 3
+	nseWarmupBaseBackoff  = 750 * time.Millisecond
+	nseWarmupCooldownBase = 30 * time.Second
+	nseWarmupCooldownMax  = 5 * time.Minute
 )
 
 var topIndices = []string{
@@ -929,7 +936,7 @@ func (n *NSEConnector) doRequest(ctx context.Context, urlStr string) (*http.Resp
 	_ = resp.Body.Close()
 
 	// NSE APIs can require an initial cookie-bearing request.
-	if err := n.warmupSession(ctx); err != nil {
+	if err := n.ensureWarmupSession(ctx); err != nil {
 		return nil, err
 	}
 
@@ -939,6 +946,46 @@ func (n *NSEConnector) doRequest(ctx context.Context, urlStr string) (*http.Resp
 	}
 	n.setNSEHeaders(retryReq)
 	return n.client.Do(retryReq)
+}
+
+func (n *NSEConnector) ensureWarmupSession(ctx context.Context) error {
+	if err := n.warmupCooldownErr(); err != nil {
+		return err
+	}
+	n.warmupMu.Lock()
+	defer n.warmupMu.Unlock()
+	if err := n.warmupCooldownErr(); err != nil {
+		return err
+	}
+	var lastErr error
+	for attempt := 1; attempt <= nseWarmupMaxAttempts; attempt++ {
+		if err := n.warmupSession(ctx); err != nil {
+			lastErr = err
+			if statusErr, ok := err.(*nseHTTPStatusError); ok && statusErr.StatusCode == http.StatusForbidden {
+				cooldown := n.nextWarmupCooldown()
+				n.warmupCooldownUntil.Store(time.Now().UTC().Add(cooldown).UnixMilli())
+			}
+			if attempt < nseWarmupMaxAttempts {
+				backoff := nseWarmupBaseBackoff * time.Duration(attempt)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
+			return err
+		}
+		n.warmupConsecutive403.Store(0)
+		n.warmupCooldownUntil.Store(0)
+		return nil
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("nse warmup failed")
 }
 
 func (n *NSEConnector) warmupSession(ctx context.Context) error {
@@ -955,9 +1002,49 @@ func (n *NSEConnector) warmupSession(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("nse session warmup failed status=%d", resp.StatusCode)
+		return &nseHTTPStatusError{Op: "session warmup", StatusCode: resp.StatusCode}
 	}
 	return nil
+}
+
+func (n *NSEConnector) warmupCooldownErr() error {
+	untilMs := n.warmupCooldownUntil.Load()
+	if untilMs <= 0 {
+		return nil
+	}
+	nowMs := time.Now().UTC().UnixMilli()
+	if nowMs >= untilMs {
+		n.warmupCooldownUntil.Store(0)
+		return nil
+	}
+	until := time.UnixMilli(untilMs).UTC().Format(time.RFC3339)
+	return fmt.Errorf("nse session warmup cooldown active until=%s", until)
+}
+
+func (n *NSEConnector) nextWarmupCooldown() time.Duration {
+	count := n.warmupConsecutive403.Add(1)
+	if count < 1 {
+		count = 1
+	}
+	factor := time.Duration(1)
+	maxFactor := nseWarmupCooldownMax / nseWarmupCooldownBase
+	for i := int64(1); i < count && factor < maxFactor; i++ {
+		factor *= 2
+	}
+	cooldown := nseWarmupCooldownBase * factor
+	if cooldown > nseWarmupCooldownMax {
+		cooldown = nseWarmupCooldownMax
+	}
+	return cooldown
+}
+
+type nseHTTPStatusError struct {
+	Op         string
+	StatusCode int
+}
+
+func (e *nseHTTPStatusError) Error() string {
+	return fmt.Sprintf("nse %s failed status=%d", strings.TrimSpace(e.Op), e.StatusCode)
 }
 
 func (n *NSEConnector) setNSEHeaders(req *http.Request) {
