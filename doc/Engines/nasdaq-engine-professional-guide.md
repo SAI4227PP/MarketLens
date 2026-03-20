@@ -178,7 +178,7 @@ Sample response:
 - `earningsEdge` uses a guarded denominator (`stdSurprise > 0.0001`) and is clamped to `[-10, 10]`
 - `earningsDrift = meanSurprise * confidence`
 - for ClickHouse-served estimate payloads, `marketCapitalization` is populated from:
-- `latest_market_cap` materialized table (primary path)
+- `fundamentals.market_cap` (primary market-cap source)
 - fallback query to latest row in `nasdaq_earnings_calendar`
 - top-level `earningsEdge`
 - top-level `earningsDrift`
@@ -324,8 +324,7 @@ Defined in `ClickHouseRecordStore.Setup`:
 - `mv_earnings_analytics` (materialized view into `earnings_analytics`)
 - `prices_daily` (symbol daily close series)
 - `mv_prices_daily` (materialized view from `factor_timeseries`)
-- `latest_market_cap` (precomputed latest market cap per symbol)
-- `mv_latest_market_cap` (materialized view into `latest_market_cap`)
+- `fundamentals.market_cap` (latest by `updated_at`)
 
 Schema characteristics:
 - `ReplacingMergeTree(ingested_at)`
@@ -386,3 +385,4 @@ Analytics read strategy:
 - ClickHouse structured insert success rate
 - Composite store write success per backend
 - range query hit ratio from ClickHouse vs Nasdaq fetch fallback
+

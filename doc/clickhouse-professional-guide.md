@@ -141,7 +141,6 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `nasdaq_stock_earnings`
 - `nasdaq_earnings_estimate`
 - `earnings_analytics`
-- `latest_market_cap`
 - `alpha_strategies` (strategy registry metadata and scores)
 - `strategy_returns` (daily strategy performance timeseries: return/drawdown/equity)
 - `strategy_genomes` (genetic lineage store: weights, parents, generation, mutation rate)
@@ -164,7 +163,6 @@ nasdaq_stock_earnings
    `- mv_earnings_analytics -> earnings_analytics
 
 nasdaq_earnings_calendar
-   `- mv_latest_market_cap -> latest_market_cap
 
 macro_data
    |- mv_macro_features_daily -> macro_features_daily

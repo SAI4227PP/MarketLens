@@ -449,7 +449,7 @@ Production storage currently includes:
   - `feature_definitions`, `feature_store`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`
-  - `earnings_analytics`, `latest_market_cap`
+  - `earnings_analytics`
 - Macro:
   - `macro_data`, `macro_features_daily`, `macro_signals_daily`
 - Search:
