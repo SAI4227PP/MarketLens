@@ -73,7 +73,9 @@ const nseEventQualityDerivedTrade = "derived_trade"
 
 const (
 	nsePerRequestTimeout = 5 * time.Second
-	nseSymbolCallDelay   = 200 * time.Millisecond
+	nseSymbolRetryDelay  = 120 * time.Millisecond
+	nseSymbolWorkers     = 8
+	nseSymbolMaxRetries  = 2
 	nseDefaultPollIndex  = "NIFTY 50"
 	nseMaxIndexFanout    = 12
 )
@@ -151,7 +153,10 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 	if pgErr == nil {
 		if err := pgStore.Setup(context.Background()); err != nil {
 			initErr = fmt.Errorf("nse postgres setup failed: %w", err)
+			composed = storage.NewCompositeStore(redisStore)
 		} else {
+			// Default to Redis + Postgres; add ClickHouse only when setup succeeds.
+			composed = storage.NewCompositeStore(redisStore, pgStore)
 			if err := chStore.Setup(context.Background()); err != nil {
 				initErr = fmt.Errorf("nse clickhouse setup failed: %w", err)
 			} else {
@@ -160,9 +165,10 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 		}
 	} else {
 		initErr = fmt.Errorf("nse postgres init failed: %w", pgErr)
+		composed = storage.NewCompositeStore(redisStore)
 	}
-	if initErr == nil && composed == nil {
-		composed = storage.NewCompositeStore(redisStore, pgStore)
+	if composed == nil {
+		composed = storage.NewCompositeStore(redisStore)
 	}
 
 	return &NSEConnector{
@@ -228,6 +234,7 @@ func (n *NSEConnector) Next(ctx context.Context) (MarketEvent, error) {
 }
 
 func (n *NSEConnector) pollLoop() {
+	// Load master-instrument universe once before entering realtime polling cycles.
 	symbols, err := n.buildSubscriptionUniverse(context.Background())
 	if err != nil {
 		n.emitErr(err)
@@ -246,10 +253,11 @@ func (n *NSEConnector) pollLoop() {
 	defer ticker.Stop()
 
 	for !n.closed.Load() {
-		// Poll order (strict):
+		// Poll order per cycle (strict):
 		// 1) /marketStatus
 		// 2) index snapshots from topIndices via /equity-stockIndices
-		// 3) /quote-equity only for symbols still missing after index pass
+		// 3) /quote-equity only for symbols still missing after index pass (with retries)
+		// 4) cycle ends; wait for next ticker interval
 		statusCtx, statusCancel := context.WithTimeout(context.Background(), nsePerRequestTimeout)
 		statusPayload, marketOpen, statusErr := n.fetchCapitalMarketStatus(statusCtx)
 		statusCancel()
@@ -267,29 +275,29 @@ func (n *NSEConnector) pollLoop() {
 			continue
 		}
 
-		// Prefer index-first snapshots to reduce per-symbol fan-out.
+		// Prefer index-first snapshots (topIndices, one-by-one) to reduce per-symbol fan-out.
 		batchCtx, batchCancel := context.WithTimeout(context.Background(), 3*nsePerRequestTimeout)
-		indexPayloads, prices, err := n.fetchBatchIndexPrices(batchCtx, symbolSet)
-		batchCancel()
-		remaining := append([]string(nil), symbols...)
-		if err == nil {
-			if len(prices) > 0 {
-				remaining = remaining[:0]
+		seenFromIndices := make(map[string]struct{}, len(symbols))
+		_, _, err = n.fetchBatchIndexPrices(batchCtx, symbolSet, func(snap nseIndexSnapshot, idxPrices map[string]float64) {
+			// Persist/publish each index snapshot immediately.
+			if perr := n.persistWithCategory(context.Background(), "trade", "/equity-stockIndices", snap.IndexName, snap.Payload); perr != nil {
+				n.emitErr(perr)
 			}
-			for _, symbol := range symbols {
-				if n.closed.Load() {
-					return
+			n.publishHeatmapSnapshotToKafka(snap.IndexName, snap.Payload)
+
+			// Emit symbol ticks immediately per index (do not wait for full fanout completion).
+			for symbol, price := range idxPrices {
+				if _, done := seenFromIndices[symbol]; done {
+					continue
 				}
-				price, ok := prices[symbol]
-				if !ok || price <= 0 {
-					remaining = append(remaining, symbol)
+				if price <= 0 {
 					continue
 				}
 				event, ok := n.toMarketEvent(symbol, price)
 				if !ok {
-					remaining = append(remaining, symbol)
 					continue
 				}
+				seenFromIndices[symbol] = struct{}{}
 				select {
 				case n.events <- event:
 				default:
@@ -299,13 +307,16 @@ func (n *NSEConnector) pollLoop() {
 					n.emitErr(perr)
 				}
 			}
-			for _, snap := range indexPayloads {
-				if err := n.persistWithCategory(context.Background(), "trade", "/equity-stockIndices", snap.IndexName, snap.Payload); err != nil {
-					n.emitErr(err)
-				}
-				n.publishHeatmapSnapshotToKafka(snap.IndexName, snap.Payload)
+		})
+		batchCancel()
+		remaining := make([]string, 0, len(symbols))
+		for _, symbol := range symbols {
+			if _, ok := seenFromIndices[symbol]; ok {
+				continue
 			}
-		} else {
+			remaining = append(remaining, symbol)
+		}
+		if err != nil && len(seenFromIndices) == 0 {
 			n.emitErr(err)
 		}
 		n.pollSymbolsCallByCall(remaining)
@@ -315,40 +326,76 @@ func (n *NSEConnector) pollLoop() {
 }
 
 func (n *NSEConnector) pollSymbolsCallByCall(symbols []string) {
+	if len(symbols) == 0 {
+		return
+	}
+	workers := nseSymbolWorkers
+	if workers <= 0 {
+		workers = 1
+	}
+	if workers > len(symbols) {
+		workers = len(symbols)
+	}
+
+	jobs := make(chan string, len(symbols))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for symbol := range jobs {
+				if n.closed.Load() {
+					return
+				}
+				n.pollSingleSymbolWithRetry(symbol)
+			}
+		}()
+	}
 	for _, symbol := range symbols {
 		if n.closed.Load() {
+			break
+		}
+		jobs <- symbol
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string) {
+	var (
+		tradeSnapshot NSETradeSnapshot
+		qerr          error
+	)
+	for attempt := 0; attempt <= nseSymbolMaxRetries; attempt++ {
+		reqCtx, cancel := context.WithTimeout(context.Background(), nsePerRequestTimeout)
+		tradeSnapshot, qerr = n.fetchTradeSnapshot(reqCtx, symbol)
+		cancel()
+		if qerr == nil {
+			break
+		}
+		if attempt == nseSymbolMaxRetries {
+			n.emitErr(qerr)
 			return
 		}
+		time.Sleep(nseSymbolRetryDelay + time.Duration(rand.Intn(80))*time.Millisecond)
+	}
 
-		reqCtx, cancel := context.WithTimeout(context.Background(), nsePerRequestTimeout)
-		tradeSnapshot, qerr := n.fetchTradeSnapshot(reqCtx, symbol)
-		cancel()
-		if qerr != nil {
-			n.emitErr(qerr)
-			time.Sleep(nseSymbolCallDelay + time.Duration(rand.Intn(100))*time.Millisecond)
-			continue
+	price, ok := lastPriceFromNSETradeSnapshot(tradeSnapshot)
+	if !ok {
+		n.emitErr(fmt.Errorf("nse lastPrice missing or invalid for symbol=%s", strings.ToUpper(symbol)))
+		return
+	}
+
+	event, ok := n.toMarketEvent(symbol, price)
+	if ok {
+		select {
+		case n.events <- event:
+		default:
 		}
-
-		price, ok := lastPriceFromNSETradeSnapshot(tradeSnapshot)
-		if !ok {
-			n.emitErr(fmt.Errorf("nse lastPrice missing or invalid for symbol=%s", strings.ToUpper(symbol)))
-			time.Sleep(nseSymbolCallDelay + time.Duration(rand.Intn(100))*time.Millisecond)
-			continue
+		n.publishEventToKafka(event)
+		if perr := n.persistWithCategory(context.Background(), "trade", "/ws/trade", event.Symbol, n.strictNSEPayload(event, tradeSnapshot)); perr != nil {
+			n.emitErr(perr)
 		}
-
-		event, ok := n.toMarketEvent(symbol, price)
-		if ok {
-			select {
-			case n.events <- event:
-			default:
-			}
-			n.publishEventToKafka(event)
-			if perr := n.persistWithCategory(context.Background(), "trade", "/ws/trade", event.Symbol, n.strictNSEPayload(event, tradeSnapshot)); perr != nil {
-				n.emitErr(perr)
-			}
-		}
-
-		time.Sleep(nseSymbolCallDelay + time.Duration(rand.Intn(100))*time.Millisecond)
 	}
 }
 
@@ -559,6 +606,7 @@ type nseIndexSnapshot struct {
 func (n *NSEConnector) fetchBatchIndexPrices(
 	ctx context.Context,
 	symbols map[string]struct{},
+	onIndex func(nseIndexSnapshot, map[string]float64),
 ) ([]nseIndexSnapshot, map[string]float64, error) {
 	indexNames := append([]string(nil), topIndices...)
 	if len(indexNames) == 0 {
@@ -579,6 +627,9 @@ func (n *NSEConnector) fetchBatchIndexPrices(
 			continue
 		}
 		snapshots = append(snapshots, nseIndexSnapshot{IndexName: indexName, Payload: payload})
+		if onIndex != nil {
+			onIndex(nseIndexSnapshot{IndexName: indexName, Payload: payload}, idxPrices)
+		}
 		for sym, px := range idxPrices {
 			if px <= 0 {
 				continue
@@ -1140,9 +1191,6 @@ func (n *NSEConnector) persist(ctx context.Context, endpoint, symbol string, pay
 }
 
 func (n *NSEConnector) persistWithCategory(ctx context.Context, category, endpoint, symbol string, payload any) error {
-	if n.initErr != nil {
-		return n.initErr
-	}
 	if n.store == nil {
 		return errors.New("nse store is not initialized")
 	}
