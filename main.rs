@@ -10,8 +10,6 @@ mod market_structure;
 mod regime_detection;
 #[path = "data/storage/clickhouse_client.rs"]
 mod clickhouse_client;
-#[path = "data/storage/redis_cache.rs"]
-mod redis_cache;
 #[path = "monitoring/latency_monitor.rs"]
 mod latency_monitor;
 #[path = "services/analysis_service.rs"]

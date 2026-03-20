@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -1941,6 +1942,8 @@ func (c *ClickHouseRecordStore) migrateFeatureStoreOrderKeyIfEnabled(ctx context
 	}
 	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
 		Endpoint:            c.endpoint,
+		Username:            c.username,
+		Password:            c.password,
 		RequestTimeout:      30 * time.Second,
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 4,
@@ -2290,7 +2293,13 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return &clickHouseHTTPError{StatusCode: resp.StatusCode, Query: query}
+		body, _ := io.ReadAll(resp.Body)
+		bodyText := strings.TrimSpace(string(body))
+		const maxBodyLen = 2048
+		if len(bodyText) > maxBodyLen {
+			bodyText = bodyText[:maxBodyLen]
+		}
+		return &clickHouseHTTPError{StatusCode: resp.StatusCode, Query: query, Body: bodyText}
 	}
 	return nil
 }
@@ -2332,6 +2341,8 @@ func (c *ClickHouseRecordStore) FetchFundamentalsProfile(ctx context.Context, sy
 	}
 	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
 		Endpoint:       c.endpoint,
+		Username:       c.username,
+		Password:       c.password,
 		RequestTimeout: 10 * time.Second,
 	})
 	query := fmt.Sprintf(`SELECT
@@ -2420,10 +2431,14 @@ func envBoolOrDefault(key string, fallback bool) bool {
 type clickHouseHTTPError struct {
 	StatusCode int
 	Query      string
+	Body       string
 }
 
 func (e *clickHouseHTTPError) Error() string {
-	return fmt.Sprintf("clickhouse request failed status=%d query=%s", e.StatusCode, e.Query)
+	if strings.TrimSpace(e.Body) == "" {
+		return fmt.Sprintf("clickhouse request failed status=%d query=%s", e.StatusCode, e.Query)
+	}
+	return fmt.Sprintf("clickhouse request failed status=%d query=%s body=%s", e.StatusCode, e.Query, e.Body)
 }
 
 func isClickHouseAuthError(err error) bool {

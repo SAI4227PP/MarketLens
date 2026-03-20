@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 )
 
 type ClickHouseQueryClientConfig struct {
 	Endpoint            string
+	Username            string
+	Password            string
 	RequestTimeout      time.Duration
 	MaxIdleConns        int
 	MaxIdleConnsPerHost int
@@ -22,6 +26,8 @@ type ClickHouseQueryClientConfig struct {
 
 type ClickHouseQueryClient struct {
 	endpoint string
+	username string
+	password string
 	client   *http.Client
 }
 
@@ -48,6 +54,30 @@ func ResolveClickHouseDefaults(endpoint, database string, timeout, defaultTimeou
 
 func NewClickHouseQueryClient(cfg ClickHouseQueryClientConfig) *ClickHouseQueryClient {
 	endpoint, _, _ := ResolveClickHouseDefaults(cfg.Endpoint, "", 0, 0)
+	username := strings.TrimSpace(cfg.Username)
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+	}
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USERNAME"))
+	}
+	password := strings.TrimSpace(cfg.Password)
+	if password == "" {
+		password = strings.TrimSpace(os.Getenv("CLICKHOUSE_PASSWORD"))
+	}
+	normalizedEndpoint := strings.TrimRight(endpoint, "/")
+	if u, err := url.Parse(normalizedEndpoint); err == nil && u != nil {
+		if u.User != nil {
+			if username == "" {
+				username = u.User.Username()
+			}
+			if pw, ok := u.User.Password(); ok && password == "" {
+				password = pw
+			}
+			u.User = nil
+			normalizedEndpoint = strings.TrimRight(u.String(), "/")
+		}
+	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 15 * time.Second
 	}
@@ -66,7 +96,9 @@ func NewClickHouseQueryClient(cfg ClickHouseQueryClientConfig) *ClickHouseQueryC
 		IdleConnTimeout:     cfg.IdleConnTimeout,
 	}
 	return &ClickHouseQueryClient{
-		endpoint: strings.TrimRight(endpoint, "/"),
+		endpoint: normalizedEndpoint,
+		username: username,
+		password: password,
 		client: &http.Client{
 			Timeout:   cfg.RequestTimeout,
 			Transport: transport,
@@ -81,6 +113,9 @@ func (c *ClickHouseQueryClient) QueryJSONEachRow(ctx context.Context, query stri
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, nil)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(c.username) != "" {
+		req.SetBasicAuth(c.username, c.password)
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
@@ -124,6 +159,9 @@ func (c *ClickHouseQueryClient) Execute(ctx context.Context, query string, param
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(c.username) != "" {
+		req.SetBasicAuth(c.username, c.password)
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
