@@ -153,11 +153,24 @@ Processor subscription behavior:
 - Runtime toggles:
   - `MARKET_RUNTIME_ENABLED` (default `true`)
   - `MARKET_RUNTIME_ALPACA_ENABLED` (default `true`)
-- startup skips Alpaca path if credentials are missing:
-  - `ALPACA_API_KEY`
-  - `ALPACA_API_SECRET`
+- credential resolution order for runtime bootstrap:
+  - environment: `ALPACA_API_KEY`, `ALPACA_API_SECRET`
+  - config file: `config/alpaca.yaml` -> `alpaca.api_key`, `alpaca.api_secret`
+  - legacy compatibility: `alpaca.key_env`, `alpaca.secret_env` (env-var name lookup first, then literal fallback)
+- startup skips Alpaca path only when credentials are still missing after all sources.
 - Kafka processor group id:
   - `KAFKA_MARKET_PROCESSOR_ALPACA_GROUP_ID` (default `marketlens_stream_processor_alpaca`)
+- market session window controls (used by connector snapshot polling):
+  - `ALPACA_MARKET_START_TIME` (default `09:30`)
+  - `ALPACA_MARKET_END_TIME` (default `16:00`)
+  - `ALPACA_MARKET_TIMEZONE` (default `America/New_York`)
+  - `ALPACA_CYCLE_LOG_EVERY` (default `5`)
+  - YAML equivalents under `alpaca`:
+    - `market_start_time`
+    - `market_end_time`
+    - `market_timezone`
+- when outside configured window, connector logs:
+  - `alpaca market status market=closed reason=window now=<RFC3339> timezone=<tz> window=<start>-<end>`
 
 ## 9. Reliability Characteristics
 - reconnect on socket read failure with fixed delay

@@ -42,6 +42,10 @@ type AlpacaConfig struct {
 	MaxSymbols          int
 	SnapshotPollInterval time.Duration
 	UniverseRefreshInterval time.Duration
+	MarketStartTime     string
+	MarketEndTime       string
+	MarketTimezone      string
+	CycleLogEvery       int
 }
 
 type AlpacaConnector struct {
@@ -162,6 +166,10 @@ func NewAlpacaConnector(seed int64, universeCfg UniverseConfig) *AlpacaConnector
 		MaxSymbols:          300,
 		SnapshotPollInterval: 15 * time.Second,
 		UniverseRefreshInterval: 10 * time.Minute,
+		MarketStartTime:     "09:30",
+		MarketEndTime:       "16:00",
+		MarketTimezone:      "America/New_York",
+		CycleLogEvery:       5,
 	})
 }
 
@@ -211,6 +219,18 @@ func NewAlpacaConnectorWithConfig(cfg AlpacaConfig) *AlpacaConnector {
 	}
 	if cfg.UniverseRefreshInterval <= 0 {
 		cfg.UniverseRefreshInterval = 10 * time.Minute
+	}
+	if strings.TrimSpace(cfg.MarketStartTime) == "" {
+		cfg.MarketStartTime = "09:30"
+	}
+	if strings.TrimSpace(cfg.MarketEndTime) == "" {
+		cfg.MarketEndTime = "16:00"
+	}
+	if strings.TrimSpace(cfg.MarketTimezone) == "" {
+		cfg.MarketTimezone = "America/New_York"
+	}
+	if cfg.CycleLogEvery <= 0 {
+		cfg.CycleLogEvery = 5
 	}
 	runCtx, runCancel := context.WithCancel(context.Background())
 	interval := time.Second / time.Duration(cfg.RESTRequestsPerSec)
@@ -920,12 +940,28 @@ func (a *AlpacaConnector) snapshotLoop() {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	windowCheckSeq := int64(0)
 
 	for !a.closed.Load() {
 		select {
 		case <-a.runCtx.Done():
 			return
 		case <-ticker.C:
+		}
+
+		now := time.Now()
+		if !a.isWithinConfiguredMarketWindow(now) {
+			windowCheckSeq++
+			if a.cfg.CycleLogEvery > 0 && windowCheckSeq%int64(a.cfg.CycleLogEvery) == 0 {
+				log.Printf(
+					"alpaca market status market=closed reason=window now=%s timezone=%s window=%s-%s",
+					now.Format(time.RFC3339),
+					strings.TrimSpace(a.cfg.MarketTimezone),
+					strings.TrimSpace(a.cfg.MarketStartTime),
+					strings.TrimSpace(a.cfg.MarketEndTime),
+				)
+			}
+			continue
 		}
 
 		symbols, err := a.SnapshotUniverse(a.runCtx)
@@ -1012,6 +1048,35 @@ func (a *AlpacaConnector) snapshotLoop() {
 		a.enqueueEventBatch(batch)
 		a.maybeRebalanceRealtimeUniverse(a.runCtx, rebalanceInterval)
 	}
+}
+
+func (a *AlpacaConnector) isWithinConfiguredMarketWindow(now time.Time) bool {
+	startMin, okStart := parseHHMMToMinute(a.cfg.MarketStartTime)
+	endMin, okEnd := parseHHMMToMinute(a.cfg.MarketEndTime)
+	if !okStart || !okEnd {
+		// Fail-open on invalid config to avoid dead connector.
+		return true
+	}
+
+	loc := time.Local
+	if tz := strings.TrimSpace(a.cfg.MarketTimezone); tz != "" {
+		loaded, err := time.LoadLocation(tz)
+		if err == nil {
+			loc = loaded
+		}
+	}
+	t := now.In(loc)
+	switch t.Weekday() {
+	case time.Saturday, time.Sunday:
+		return false
+	}
+
+	current := t.Hour()*60 + t.Minute()
+	if startMin <= endMin {
+		return current >= startMin && current < endMin
+	}
+	// Overnight session window support.
+	return current >= startMin || current < endMin
 }
 
 func (a *AlpacaConnector) FetchSnapshots(ctx context.Context, symbols []string) (map[string]AlpacaSnapshot, error) {

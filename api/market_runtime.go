@@ -117,6 +117,7 @@ func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPref
 	sinks := buildMarketRuntimeSinks(ctx, "ALPACA")
 	groupID := envOrDefault("KAFKA_MARKET_PROCESSOR_ALPACA_GROUP_ID", "marketlens_stream_processor_alpaca")
 	startKafkaProcessorLoop(ctx, brokers, topicPrefix, "alpaca", groupID, sinks.redisStream, sinks.clickhouseStream, sinks.postgresStream)
+	marketStart, marketEnd, marketTz := loadAlpacaMarketScheduleConfig()
 
 	kafkaStream := streaming.NewKafkaStream(brokers, topicPrefix)
 	alpacaConnector := connectors.NewAlpacaConnectorWithConfig(connectors.AlpacaConfig{
@@ -135,6 +136,10 @@ func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPref
 		MaxSymbols:              intEnvOrDefault("ALPACA_MAX_SYMBOLS", loadAlpacaMaxSymbolsFromFile(300)),
 		SnapshotPollInterval:    durationSecondsEnvOrDefault("ALPACA_SNAPSHOT_POLL_INTERVAL_SECONDS", 15),
 		UniverseRefreshInterval: durationSecondsEnvOrDefault("ALPACA_UNIVERSE_REFRESH_SECONDS", 600),
+		MarketStartTime:         strings.TrimSpace(envOrDefault("ALPACA_MARKET_START_TIME", marketStart)),
+		MarketEndTime:           strings.TrimSpace(envOrDefault("ALPACA_MARKET_END_TIME", marketEnd)),
+		MarketTimezone:          strings.TrimSpace(envOrDefault("ALPACA_MARKET_TIMEZONE", marketTz)),
+		CycleLogEvery:           intEnvOrDefault("ALPACA_CYCLE_LOG_EVERY", 5),
 	})
 	alpacaConnector.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
 
@@ -394,7 +399,34 @@ type alpacaFileConfig struct {
 		SecretEnv string `yaml:"secret_env"`
 		MaxSymbols int   `yaml:"max_symbols"`
 		RealtimeSymbols int `yaml:"realtime_symbols"`
+		MarketStartTime string `yaml:"market_start_time"`
+		MarketEndTime   string `yaml:"market_end_time"`
+		MarketTimezone  string `yaml:"market_timezone"`
 	} `yaml:"alpaca"`
+}
+
+func loadAlpacaMarketScheduleConfig() (string, string, string) {
+	start := "09:30"
+	end := "16:00"
+	tz := "America/New_York"
+
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err == nil {
+		var cfg alpacaFileConfig
+		if uerr := yaml.Unmarshal(raw, &cfg); uerr == nil {
+			if v := strings.TrimSpace(cfg.Alpaca.MarketStartTime); v != "" {
+				start = v
+			}
+			if v := strings.TrimSpace(cfg.Alpaca.MarketEndTime); v != "" {
+				end = v
+			}
+			if v := strings.TrimSpace(cfg.Alpaca.MarketTimezone); v != "" {
+				tz = v
+			}
+		}
+	}
+
+	return start, end, tz
 }
 
 func loadNSEMarketScheduleConfig() (string, string, string) {
@@ -425,8 +457,8 @@ func loadNSEMarketScheduleConfig() (string, string, string) {
 }
 
 func loadAlpacaCredentials() (string, string) {
-	key := strings.TrimSpace(envOrDefault("ALPACA_API_KEY", ""))
-	secret := strings.TrimSpace(envOrDefault("ALPACA_API_SECRET", ""))
+	key := strings.TrimSpace(envOrDefault("ALPACA_API_KEY", "PKT5BQXWB2PMLPJHLYY2GRX2DD"))
+	secret := strings.TrimSpace(envOrDefault("ALPACA_API_SECRET", "BrHBAt9sMwALRZqXSEWaHWxVuaCrLuXk4VEoEyYXmjXu"))
 	if key != "" && secret != "" {
 		return key, secret
 	}
