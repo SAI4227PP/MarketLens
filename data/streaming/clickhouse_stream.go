@@ -13,7 +13,11 @@ type ClickHouseStream struct {
 }
 
 func NewClickHouseStream(endpoint, database, table string) *ClickHouseStream {
-	s := storage.NewClickHouseRecordStore(endpoint, database, "rest_data")
+	return NewClickHouseStreamWithAuth(endpoint, database, table, "", "")
+}
+
+func NewClickHouseStreamWithAuth(endpoint, database, table, username, password string) *ClickHouseStream {
+	s := storage.NewClickHouseRecordStoreWithAuth(endpoint, database, "rest_data", username, password)
 	return &ClickHouseStream{
 		store: s,
 		table: table,

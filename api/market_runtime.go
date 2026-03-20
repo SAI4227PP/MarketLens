@@ -173,7 +173,15 @@ func buildMarketRuntimeSinks(ctx context.Context, sourcePrefix string) marketRun
 	clickhouseEndpoint := envOrDefault(prefix+"_CLICKHOUSE_ENDPOINT", envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123"))
 	clickhouseDatabase := envOrDefault(prefix+"_CLICKHOUSE_DATABASE", envOrDefault("CLICKHOUSE_DATABASE", "market_data"))
 	clickhouseTable := envOrDefault(prefix+"_CLICKHOUSE_TICKS_TABLE", envOrDefault("CLICKHOUSE_TICKS_TABLE", "ticks"))
-	clickhouseStream := streaming.NewClickHouseStream(clickhouseEndpoint, clickhouseDatabase, clickhouseTable)
+	clickhouseUser := envOrDefault("CLICKHOUSE_USER", envOrDefault("CLICKHOUSE_USERNAME", ""))
+	clickhousePassword := envOrDefault("CLICKHOUSE_PASSWORD", "")
+	clickhouseStream := streaming.NewClickHouseStreamWithAuth(
+		clickhouseEndpoint,
+		clickhouseDatabase,
+		clickhouseTable,
+		clickhouseUser,
+		clickhousePassword,
+	)
 	setupCtx, setupCancel := context.WithTimeout(ctx, 30*time.Second)
 	if err := clickhouseStream.Setup(setupCtx); err != nil {
 		log.Printf("market runtime clickhouse setup warning source=%s: %v", strings.ToLower(prefix), err)

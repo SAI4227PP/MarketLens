@@ -48,6 +48,10 @@ type ClickHouseTick struct {
 }
 
 func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseRecordStore {
+	return NewClickHouseRecordStoreWithAuth(endpoint, database, restTable, "", "")
+}
+
+func NewClickHouseRecordStoreWithAuth(endpoint, database, restTable, username, password string) *ClickHouseRecordStore {
 	if endpoint == "" {
 		endpoint = "http://localhost:8123"
 	}
@@ -58,11 +62,17 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 		restTable = "rest_data"
 	}
 	rawEndpoint := strings.TrimRight(endpoint, "/")
-	username := strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+	username = strings.TrimSpace(username)
+	password = strings.TrimSpace(password)
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+	}
 	if username == "" {
 		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USERNAME"))
 	}
-	password := strings.TrimSpace(os.Getenv("CLICKHOUSE_PASSWORD"))
+	if password == "" {
+		password = strings.TrimSpace(os.Getenv("CLICKHOUSE_PASSWORD"))
+	}
 	if u, err := url.Parse(rawEndpoint); err == nil && u != nil {
 		if u.User != nil {
 			if username == "" {
