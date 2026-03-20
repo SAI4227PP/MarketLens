@@ -159,7 +159,7 @@ GET /v1/ws/market/metrics
 ### Topic-Segmented Heatmap
 Use `topic` for selective subscriptions:
 - Global: `/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/global`
-- Sector: `/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/sector/IT`
+- Sector: `/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/sector/Telecom`
 - Index: `/v1/ws/market/stream?provider=nse&stream=heatmap&topic=/index/NIFTY%2050`
 
 Notes:
@@ -169,6 +169,31 @@ Notes:
 - `/sector/<name>` maps to `heatmap:sector:<SECTOR_KEY>`.
 - `/index/<name>` maps to `heatmap:index:<INDEX_KEY>`.
 
+### Sector Taxonomy
+Current heatmap sector mapping includes:
+- Auto
+- Banking
+- IT
+- Pharma
+- FMCG
+- Energy
+- Utilities
+- Telecom
+- Metals & Mining
+- Capital Goods / Industrials
+- Construction & Infrastructure
+- Real Estate
+- Consumer Durables
+- Consumer Services / Retail
+- Chemicals
+- Logistics & Transportation
+- Aerospace & Defense
+- Exchange / Market Infrastructure
+- Others
+
+Notes:
+- Utilities is intentionally separate from Energy.
+- NSE index pseudo rows like NIFTY 50 are filtered at ingest and are not emitted as sector tiles.
 ## Notes
 - Heatmap updates are Redis pub/sub backed with Redis Stream replay buffers for reconnect gap coverage.
 - Kafka market processor must be running for fresh heatmap data.
@@ -189,6 +214,4 @@ Notes:
   - Tunnel is ingress-only; backend still needs outbound DNS/HTTPS access to NSE endpoints.
 - NSE connector logs repeated upstream fetch failures:
   - Ensure request headers are browser-like (User-Agent, Origin, Referer, Sec-Fetch-*).
-
-
 

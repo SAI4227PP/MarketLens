@@ -429,6 +429,11 @@ func (h *HeatmapEngine) IngestRecordWithDeltas(record map[string]any) (HeatmapSn
 		if symbol == "" {
 			continue
 		}
+		// NSE index payloads can include index-level pseudo rows (e.g. "NIFTY 50")
+		// alongside stock constituents. Exclude those from heatmap tiles.
+		if isIndexPseudoSymbol(symbol) {
+			continue
+		}
 
 		lastPrice, ok := anyToFloatStrict(row["lastPrice"])
 		if !ok || lastPrice <= 0 {
@@ -863,21 +868,54 @@ func normalizeSector(industry string) string {
 	}
 
 	switch {
-	case strings.Contains(i, "bank"), strings.Contains(i, "financial"), strings.Contains(i, "finance"), strings.Contains(i, "insurance"), strings.Contains(i, "nbfc"):
+	case containsAny(i, "bank", "financial", "finance", "insurance", "nbfc", "housing finance", "microfinance"):
 		return "Banking"
-	case strings.Contains(i, "it"), strings.Contains(i, "software"), strings.Contains(i, "tech"), strings.Contains(i, "information technology"):
-		return "IT"
-	case strings.Contains(i, "pharma"), strings.Contains(i, "healthcare"), strings.Contains(i, "hospital"), strings.Contains(i, "drug"):
-		return "Pharma"
-	case strings.Contains(i, "auto"), strings.Contains(i, "vehicle"), strings.Contains(i, "tyre"), strings.Contains(i, "wheel"):
-		return "Auto"
-	case strings.Contains(i, "fmcg"), strings.Contains(i, "consumer"), strings.Contains(i, "food"), strings.Contains(i, "beverage"), strings.Contains(i, "paint"):
-		return "FMCG"
-	case strings.Contains(i, "oil"), strings.Contains(i, "gas"), strings.Contains(i, "energy"), strings.Contains(i, "power"), strings.Contains(i, "refiner"), strings.Contains(i, "petroleum"):
+	case containsAny(i, "exchange", "depositor", "clearing", "market infrastructure", "stockbroking", "data platform"):
+		return "Exchange / Market Infrastructure"
+	case containsAny(i, "telecom"):
+		return "Telecom"
+	case containsAny(i, "aerospace", "defense"):
+		return "Aerospace & Defense"
+	case containsAny(i, "logistics", "shipping", "railway", "wagon", "port", "airport", "transport"):
+		return "Logistics & Transportation"
+	case containsAny(i, "real estate", "residential commercial projects", "property"):
+		return "Real Estate"
+	case containsAny(i, "construction", "civil", "cement", "infrastructure"):
+		return "Construction & Infrastructure"
+	case containsAny(i, "steel", "aluminium", "zinc", "copper", "iron", "metal", "mining", "coal", "minerals"):
+		return "Metals & Mining"
+	case containsAny(i, "chemical", "agrochemical", "fertilizer", "carbon black", "petrochemical"):
+		return "Chemicals"
+	case containsAny(i, "power", "utilities", "utility", "transmission", "distribution", "electricity", "renewable"):
+		return "Utilities"
+	case containsAny(i, "oil", "gas", "energy", "refiner", "petroleum", "lpg", "cng", "png", "lng", "exploration"):
 		return "Energy"
+	case containsAny(i, "appliances", "consumer electronics", "electrical equipment", "electricals", "durables"):
+		return "Consumer Durables"
+	case containsAny(i, "retail", "e-commerce", "internet", "catalogue", "hotel", "resort", "restaurant", "travel", "airline", "leisure"):
+		return "Consumer Services / Retail"
+	case containsAny(i, "industrial products", "industrial", "machinery", "heavy electrical equipment", "compressor", "pump", "cables", "engineering"):
+		return "Capital Goods / Industrials"
+	case containsAny(i, "software", "information technology", "it enabled", "it services", "computers"):
+		return "IT"
+	case containsAny(i, "pharma", "healthcare", "hospital", "drug"):
+		return "Pharma"
+	case containsAny(i, "auto", "vehicle", "tyre", "wheel"):
+		return "Auto"
+	case containsAny(i, "fmcg", "consumer", "food", "beverage", "paint", "personal care", "packaged foods"):
+		return "FMCG"
 	default:
 		return "Others"
 	}
+}
+
+func containsAny(s string, terms ...string) bool {
+	for _, t := range terms {
+		if t != "" && strings.Contains(s, t) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *HeatmapEngine) Metrics() map[string]int64 {
@@ -1696,6 +1734,14 @@ func heatmapNearlyEqual(a, b float64) bool {
 
 
 
+func isIndexPseudoSymbol(symbol string) bool {
+	s := strings.ToUpper(strings.TrimSpace(symbol))
+	if s == "" {
+		return false
+	}
+	return strings.HasPrefix(s, "NIFTY ")
+}
+
 func borrowHeatmapDeltaSlice(sizeHint int) []HeatmapDelta {
 	bufPtr := heatmapDeltaSlicePool.Get().(*[]HeatmapDelta)
 	buf := (*bufPtr)[:0]
@@ -1729,4 +1775,6 @@ func releaseSectorHeatmapSlice(buf []SectorHeatmap) {
 	buf = buf[:0]
 	heatmapSectorSlicePool.Put(&buf)
 }
+
+
 

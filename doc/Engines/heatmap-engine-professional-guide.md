@@ -116,6 +116,38 @@ This avoids full dirty-sector rebuild scans from buckets on each update path.
 
 ---
 
+## 7A. Sector Mapping
+
+`normalizeSector(...)` maps industries into these sectors:
+- Auto
+- Banking
+- IT
+- Pharma
+- FMCG
+- Energy
+- Utilities
+- Telecom
+- Metals & Mining
+- Capital Goods / Industrials
+- Construction & Infrastructure
+- Real Estate
+- Consumer Durables
+- Consumer Services / Retail
+- Chemicals
+- Logistics & Transportation
+- Aerospace & Defense
+- Exchange / Market Infrastructure
+- Others
+
+Mapping notes:
+- Utilities and Energy are intentionally separate.
+- Broad substring pitfalls are avoided (for example no generic contains("it") rule).
+
+## 7B. Pseudo Row Filtering
+NSE index payloads can contain index-level pseudo rows (NIFTY 50, NIFTY BANK, etc.) alongside real constituents.
+These pseudo rows are filtered during ingest (isIndexPseudoSymbol) and are not emitted as tiles in sector views.
+
+---
 ## 8. Caching and Performance
 To reduce repeated recomputation:
 - Engine maintains:

@@ -20,6 +20,31 @@ For `NIFTY 50` (`NIFTY_50`):
 - `heatmap:indexes` (Redis set via `SADD`)
 - `heatmap:sector:ALL` (gzip + versioned global merged sectors)
 
+## Heatmap Sector Taxonomy
+Global/sector heatmap views are emitted using this sector set:
+- Auto
+- Banking
+- IT
+- Pharma
+- FMCG
+- Energy
+- Utilities
+- Telecom
+- Metals & Mining
+- Capital Goods / Industrials
+- Construction & Infrastructure
+- Real Estate
+- Consumer Durables
+- Consumer Services / Retail
+- Chemicals
+- Logistics & Transportation
+- Aerospace & Defense
+- Exchange / Market Infrastructure
+- Others
+
+Notes:
+- Utilities is separate from Energy.
+- NSE index pseudo rows (for example NIFTY 50) are filtered before tile generation.
 ## Heatmap Pub/Sub Channels
 - Per index: `heatmap:index:<INDEX_KEY>` (example `heatmap:index:NIFTY_50`)
 - Global channel: `heatmap:global`
