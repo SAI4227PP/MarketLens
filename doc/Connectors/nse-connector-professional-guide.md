@@ -21,17 +21,19 @@ Primary implementation:
 ## 3. Polling Model
 - Connector is REST-poll based (no NSE websocket feed in this connector).
 - Poll loop:
-  - 1) checks `/marketStatus` for capital market open/closed state
-  - 2) if market-status call fails, cycle is skipped (no further NSE API calls in that cycle)
-  - 3) if market is open, calls index snapshots first using static `topIndices` via `/equity-stockIndices` (one-by-one in order)
-  - 4) emits ticks as each index snapshot is processed (no wait for full index fanout)
-  - 5) each symbol is emitted at most once per cycle even if present in multiple indices
+  - 1) checks configured market time window (`market_start_time`/`market_end_time` in configured timezone); if outside window, cycle is skipped
+  - 2) checks `/marketStatus` for capital market open/closed state
+  - 3) if market-status call fails, cycle is skipped (no further NSE API calls in that cycle)
+  - 4) if market is open, calls index snapshots first using static `topIndices` via `/equity-stockIndices` (one-by-one in order)
+  - 5) emits ticks as each index snapshot is processed (no wait for full index fanout)
+  - 6) each symbol is emitted at most once per cycle even if present in multiple indices
   - index fetch latency controls: per-index request timeout is short and total index-phase budget is bounded per cycle
-  - 6) then falls back to per-symbol `/quote-equity` for symbols missing from index snapshots, with up to 2 retries per symbol in the same cycle
-  - 7) missing-symbol fallback is processed concurrently with a bounded worker pool for lower end-to-end cycle latency
-  - 8) cycle ends and waits for next poll interval
+  - 7) then falls back to per-symbol `/quote-equity` for symbols missing from index snapshots, with up to 2 retries per symbol in the same cycle
+  - 8) missing-symbol fallback is processed concurrently with a bounded worker pool for lower end-to-end cycle latency
+  - 9) cycle ends and waits for next poll interval
 - Fallback calls are rate-smoothed with delay + jitter.
 - `401/403` responses trigger NSE cookie warmup (`https://www.nseindia.com`) and retry.
+- Weekend guard: Saturday/Sunday are treated as closed by schedule gate.
 
 Request headers are browser-like to improve NSE endpoint acceptance:
 - full Chromium-style `User-Agent`
@@ -133,6 +135,16 @@ Group id:
 ## 10. Operational Notes
 - Ensure `KAFKA_BROKERS` is configured for realtime flow.
 - Runtime config source order: environment variables override `config/nse.yaml` values, which override built-in defaults.
+- Market schedule configuration:
+  - YAML (`config/nse.yaml`, under `nse:`):
+    - `market_start_time` (format `HH:MM`, default `09:15`)
+    - `market_end_time` (format `HH:MM`, default `15:30`)
+    - `market_timezone` (IANA TZ, default `Asia/Kolkata`)
+  - Runtime env overrides:
+    - `NSE_MARKET_START_TIME`
+    - `NSE_MARKET_END_TIME`
+    - `NSE_MARKET_TIMEZONE`
+  - Note: invalid time format fails open (connector continues polling instead of deadlocking).
 - Ensure Redis env for NSE stream is configured:
   - `NSE_REDIS_ADDR` (fallback `REDIS_ADDR`)
   - `NSE_TRADE_STREAM_KEY` (fallback `MARKET_STREAM_KEY`)

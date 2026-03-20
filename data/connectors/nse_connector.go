@@ -38,6 +38,9 @@ type NSEConfig struct {
 	ClickHouseDatabase  string
 	ClickHouseRestTable string
 	PollInterval        time.Duration
+	MarketStartTime     string
+	MarketEndTime       string
+	MarketTimezone      string
 }
 
 type NSEConnector struct {
@@ -143,6 +146,9 @@ func NewNSEConnector(seed int64, universeCfg UniverseConfig) *NSEConnector {
 		ClickHouseDatabase:  "market_data",
 		ClickHouseRestTable: "rest_data",
 		PollInterval:        nseMinPollInterval,
+		MarketStartTime:     "09:15",
+		MarketEndTime:       "15:30",
+		MarketTimezone:      "Asia/Kolkata",
 	})
 }
 
@@ -183,6 +189,15 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 	}
 	if cfg.PollInterval < nseMinPollInterval {
 		cfg.PollInterval = nseMinPollInterval
+	}
+	if strings.TrimSpace(cfg.MarketStartTime) == "" {
+		cfg.MarketStartTime = "09:15"
+	}
+	if strings.TrimSpace(cfg.MarketEndTime) == "" {
+		cfg.MarketEndTime = "15:30"
+	}
+	if strings.TrimSpace(cfg.MarketTimezone) == "" {
+		cfg.MarketTimezone = "Asia/Kolkata"
 	}
 	if cfg.RedisAddr == "" {
 		cfg.RedisAddr = "localhost:6379"
@@ -313,6 +328,10 @@ func (n *NSEConnector) pollLoop() {
 	defer ticker.Stop()
 
 	for !n.closed.Load() {
+		if !n.isWithinConfiguredMarketWindow(time.Now()) {
+			<-ticker.C
+			continue
+		}
 		cycleStart := time.Now()
 		cycleID := n.cycleSeq.Add(1)
 		// Poll order per cycle (strict):
@@ -1226,6 +1245,64 @@ func (n *NSEConnector) emitErr(err error) {
 	case n.errs <- err:
 	default:
 	}
+}
+
+func (n *NSEConnector) isWithinConfiguredMarketWindow(now time.Time) bool {
+	startMin, okStart := parseHHMMToMinute(n.cfg.MarketStartTime)
+	endMin, okEnd := parseHHMMToMinute(n.cfg.MarketEndTime)
+	if !okStart || !okEnd {
+		// Fail-open on invalid config to avoid dead connector.
+		return true
+	}
+
+	loc := time.Local
+	if tz := strings.TrimSpace(n.cfg.MarketTimezone); tz != "" {
+		loaded, err := time.LoadLocation(tz)
+		if err == nil {
+			loc = loaded
+		}
+	}
+	t := now.In(loc)
+	switch t.Weekday() {
+	case time.Saturday, time.Sunday:
+		return false
+	}
+
+	current := t.Hour()*60 + t.Minute()
+	if startMin <= endMin {
+		return current >= startMin && current < endMin
+	}
+	// Overnight session window support (not used by NSE cash, but safe).
+	return current >= startMin || current < endMin
+}
+
+func parseHHMMToMinute(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) != 2 {
+		return 0, false
+	}
+	hh, okH := nseAnyToInt(parts[0])
+	mm, okM := nseAnyToInt(parts[1])
+	if !okH || !okM || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, false
+	}
+	return hh*60 + mm, true
+}
+
+func nseAnyToInt(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	v, err := json.Number(s).Int64()
+	if err != nil {
+		return 0, false
+	}
+	return int(v), true
 }
 
 func (n *NSEConnector) publishHeatmapSnapshotToKafka(indexName string, snapshot NSEIndexConstituents) {

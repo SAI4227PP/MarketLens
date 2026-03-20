@@ -350,7 +350,7 @@ CREATE INDEX IF NOT EXISTS idx_ratios_symbol_suffix ON ratios ((upper(split_part
 CREATE INDEX IF NOT EXISTS idx_ratios_date ON ratios(date DESC);
 
 CREATE TABLE IF NOT EXISTS prices_intraday (
-    id BIGSERIAL NOT NULL,
+    id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
     symbol VARCHAR(32) NOT NULL,
     bar_time TIMESTAMPTZ NOT NULL,
@@ -367,13 +367,11 @@ CREATE TABLE IF NOT EXISTS prices_intraday (
     exchange VARCHAR(16),
     currency VARCHAR(8),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- PostgreSQL partitioned PK/UNIQUE must include partition key columns.
-    PRIMARY KEY (id, bar_time),
-    UNIQUE (instrument_id, bar_time, interval)
-) PARTITION BY RANGE (bar_time);
+    UNIQUE (instrument_id, interval)
+);
 
 CREATE TABLE IF NOT EXISTS prices_daily (
-    id BIGSERIAL NOT NULL,
+    id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
     symbol VARCHAR(32) NOT NULL,
     trade_date DATE NOT NULL,
@@ -389,44 +387,8 @@ CREATE TABLE IF NOT EXISTS prices_daily (
     currency VARCHAR(8),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- PostgreSQL partitioned PK/UNIQUE must include partition key columns.
-    PRIMARY KEY (id, trade_date),
     UNIQUE (instrument_id, trade_date)
-) PARTITION BY RANGE (trade_date);
-
-DO $$
-DECLARE
-    month_start DATE;
-    month_end DATE;
-    base_start DATE := date_trunc('month', CURRENT_DATE - INTERVAL '1 month')::date;
-    base_end DATE := date_trunc('month', CURRENT_DATE + INTERVAL '36 months')::date;
-    suffix TEXT;
-BEGIN
-    month_start := base_start;
-    WHILE month_start < base_end LOOP
-        month_end := (month_start + INTERVAL '1 month')::date;
-        suffix := to_char(month_start, 'YYYY_MM');
-
-        EXECUTE format(
-            'CREATE TABLE IF NOT EXISTS prices_intraday_%s PARTITION OF prices_intraday FOR VALUES FROM (%L) TO (%L)',
-            suffix,
-            month_start::timestamptz,
-            month_end::timestamptz
-        );
-
-        EXECUTE format(
-            'CREATE TABLE IF NOT EXISTS prices_daily_%s PARTITION OF prices_daily FOR VALUES FROM (%L) TO (%L)',
-            suffix,
-            month_start,
-            month_end
-        );
-
-        month_start := month_end;
-    END LOOP;
-END $$;
-
-CREATE TABLE IF NOT EXISTS prices_intraday_default PARTITION OF prices_intraday DEFAULT;
-CREATE TABLE IF NOT EXISTS prices_daily_default PARTITION OF prices_daily DEFAULT;
+);
 
 DO $$
 BEGIN

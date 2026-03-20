@@ -1595,15 +1595,21 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symb
 }
 
 func (n *NasdaqEarningsEngine) fetchLatestMarketCapFromClickHouse(ctx context.Context, symbol string) string {
-	mvRows, mvErr := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
+	// Primary source: fundamentals table (canonical market cap source).
+	fundRows, fundErr := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
 market_cap
-FROM %s.latest_market_cap
-WHERE symbol = {symbol:String}
+FROM %s.fundamentals
+WHERE (upper(ticker) = upper({symbol:String})
+   OR upper(instrument_id) = upper({symbol:String})
+   OR upper(arrayElement(splitByChar(':', instrument_id), 2)) = upper({symbol:String}))
+  AND market_cap > 0
+ORDER BY updated_at DESC
 LIMIT 1
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symbol})
-	if mvErr == nil && len(mvRows) > 0 {
-		return asString(mvRows[0]["market_cap"])
+	if fundErr == nil && len(fundRows) > 0 {
+		return asString(fundRows[0]["market_cap"])
 	}
+
 	rows, err := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
 market_cap
 FROM %s.nasdaq_earnings_calendar

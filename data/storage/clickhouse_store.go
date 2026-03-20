@@ -453,15 +453,6 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 ORDER BY (exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.latest_market_cap (
-exchange LowCardinality(String) CODEC(ZSTD(3)),
-currency LowCardinality(String) CODEC(ZSTD(3)),
-symbol String CODEC(ZSTD(3)),
-market_cap String CODEC(ZSTD(3)),
-ingested_at DateTime CODEC(Delta(4), ZSTD(3))
-) ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY (exchange, symbol)
-SETTINGS index_granularity = 8192`, c.database),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.macro_data (
 exchange LowCardinality(String) CODEC(ZSTD(3)),
 currency LowCardinality(String) CODEC(ZSTD(3)),
@@ -922,17 +913,6 @@ if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS ea
 ) AS earnings_drift,
 now() AS ingested_at
 FROM %s.nasdaq_stock_earnings
-GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_latest_market_cap
-TO %s.latest_market_cap AS
-SELECT
-exchange,
-currency,
-symbol,
-argMax(market_cap, date) AS market_cap,
-now() AS ingested_at
-FROM %s.nasdaq_earnings_calendar
-WHERE market_cap != ''
 GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_features_daily
 TO %s.macro_features_daily AS

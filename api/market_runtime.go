@@ -6,8 +6,11 @@ import (
 	"log"
 	"marketlens/data/connectors"
 	"marketlens/data/streaming"
+	"os"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type marketRuntimeSinks struct {
@@ -47,6 +50,7 @@ func startMarketRealtimeRuntime(ctx context.Context) {
 
 func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix string) {
 	sinks := buildMarketRuntimeSinks(ctx, "NSE")
+	startTime, endTime, tz := loadNSEMarketScheduleConfig()
 	groupID := envOrDefault("KAFKA_MARKET_PROCESSOR_NSE_GROUP_ID", "marketlens_stream_processor_nse")
 	startKafkaProcessorLoop(ctx, brokers, topicPrefix, "nse", groupID, sinks.redisStream, sinks.clickhouseStream, sinks.postgresStream)
 
@@ -69,6 +73,9 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 		ClickHouseDatabase:  envOrDefault("NSE_CLICKHOUSE_DATABASE", envOrDefault("CLICKHOUSE_DATABASE", "market_data")),
 		ClickHouseRestTable: envOrDefault("NSE_CLICKHOUSE_REST_TABLE", "rest_data"),
 		PollInterval:        durationSecondsEnvOrDefault("NSE_POLL_INTERVAL_SECONDS", 60),
+		MarketStartTime:     startTime,
+		MarketEndTime:       endTime,
+		MarketTimezone:      tz,
 	})
 	nseConnector.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
 	nseConnector.SetKafkaJSONChannelPublisher(func(c context.Context, payload any, channel, key string) error {
@@ -362,6 +369,41 @@ func durationMillisEnvOrDefault(key string, fallback int) time.Duration {
 		ms = fallback
 	}
 	return time.Duration(ms) * time.Millisecond
+}
+
+type nseFileConfig struct {
+	NSE struct {
+		MarketStartTime string `yaml:"market_start_time"`
+		MarketEndTime   string `yaml:"market_end_time"`
+		MarketTimezone  string `yaml:"market_timezone"`
+	} `yaml:"nse"`
+}
+
+func loadNSEMarketScheduleConfig() (string, string, string) {
+	start := "09:15"
+	end := "15:30"
+	tz := "Asia/Kolkata"
+
+	raw, err := os.ReadFile("config/nse.yaml")
+	if err == nil {
+		var cfg nseFileConfig
+		if uerr := yaml.Unmarshal(raw, &cfg); uerr == nil {
+			if v := strings.TrimSpace(cfg.NSE.MarketStartTime); v != "" {
+				start = v
+			}
+			if v := strings.TrimSpace(cfg.NSE.MarketEndTime); v != "" {
+				end = v
+			}
+			if v := strings.TrimSpace(cfg.NSE.MarketTimezone); v != "" {
+				tz = v
+			}
+		}
+	}
+
+	start = strings.TrimSpace(envOrDefault("NSE_MARKET_START_TIME", start))
+	end = strings.TrimSpace(envOrDefault("NSE_MARKET_END_TIME", end))
+	tz = strings.TrimSpace(envOrDefault("NSE_MARKET_TIMEZONE", tz))
+	return start, end, tz
 }
 
 func csvList(raw string) []string {

@@ -9,6 +9,9 @@ nse:
   symbol_max_retries: 1
   symbol_retry_delay_ms: 100
   cycle_log_every: 1
+  market_start_time: "09:15"
+  market_end_time: "15:30"
+  market_timezone: "Asia/Kolkata"
   redis_addr: "localhost:6379"
   redis_ttl_seconds: 21600
   postgres_dsn: "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"
