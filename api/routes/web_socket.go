@@ -107,7 +107,11 @@ func MarketStreamWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	heatmapTopic := strings.TrimSpace(r.URL.Query().Get("topic"))
 	heatmapSub := parseHeatmapSubscription(heatmapTopic, heatmapIndex)
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		// Allow cross-origin websocket clients (web apps, mobile webviews, API tools).
+		// This avoids browser-origin handshake failures for externally hosted frontends.
+		InsecureSkipVerify: true,
+	})
 	if err != nil {
 		return
 	}
