@@ -595,35 +595,6 @@ func (n *NSEConnector) fetchBatchIndexPrices(
 	return snapshots, prices, nil
 }
 
-func extractNSEIndexNames(all NSEAllIndices) []string {
-	rawRows, ok := all["data"].([]any)
-	if !ok || len(rawRows) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(rawRows))
-	seen := map[string]struct{}{}
-	for _, row := range rawRows {
-		item, ok := row.(map[string]any)
-		if !ok {
-			continue
-		}
-		name := strings.TrimSpace(anyToString(item["index"]))
-		if name == "" {
-			name = strings.TrimSpace(anyToString(item["indexSymbol"]))
-		}
-		if name == "" {
-			continue
-		}
-		key := strings.ToUpper(name)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, name)
-	}
-	return out
-}
-
 func prioritizeIndexName(indexes []string, target string) []string {
 	t := strings.ToUpper(strings.TrimSpace(target))
 	if t == "" || len(indexes) == 0 {

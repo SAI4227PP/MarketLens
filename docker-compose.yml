@@ -9,8 +9,6 @@ services:
       - 1.1.1.1
       - 1.0.0.1
       - 8.8.8.8
-    dns_opt:
-      - use-vc
     environment:
       - API_ADDR=:8080
       - REDIS_ADDR=redis:6379
@@ -42,6 +40,7 @@ services:
         condition: service_healthy
     networks:
       - marketlens_internal
+      - marketlens_edge
 
   nginx:
     image: nginx:1.27-alpine
@@ -71,8 +70,6 @@ services:
       - 1.1.1.1
       - 1.0.0.1
       - 8.8.8.8
-    dns_opt:
-      - use-vc
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:2000/ready | grep -q OK"]
       interval: 15s
@@ -178,6 +175,5 @@ volumes:
 networks:
   marketlens_internal:
     driver: bridge
-    internal: true
   marketlens_edge:
     driver: bridge
