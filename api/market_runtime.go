@@ -1,0 +1,373 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"marketlens/data/connectors"
+	"marketlens/data/streaming"
+	"strings"
+	"time"
+)
+
+type marketRuntimeSinks struct {
+	redisAddr        string
+	redisKey         string
+	postgresDSN      string
+	redisStream      *streaming.RedisStream
+	clickhouseStream *streaming.ClickHouseStream
+	postgresStream   *streaming.PostgresStream
+}
+
+func startMarketRealtimeRuntime(ctx context.Context) {
+	if !boolEnvOrDefault("MARKET_RUNTIME_ENABLED", true) {
+		log.Print("market runtime disabled")
+		return
+	}
+
+	brokers := csvList(envOrDefault("KAFKA_BROKERS", ""))
+	if len(brokers) == 0 {
+		log.Print("market runtime disabled: KAFKA_BROKERS is empty")
+		return
+	}
+	topicPrefix := envOrDefault("KAFKA_TOPIC_PREFIX", "market")
+
+	if boolEnvOrDefault("MARKET_RUNTIME_NSE_ENABLED", true) {
+		startNSERealtimeRuntime(ctx, brokers, topicPrefix)
+	} else {
+		log.Print("market runtime nse source disabled")
+	}
+
+	if boolEnvOrDefault("MARKET_RUNTIME_ALPACA_ENABLED", true) {
+		startAlpacaRealtimeRuntime(ctx, brokers, topicPrefix)
+	} else {
+		log.Print("market runtime alpaca source disabled")
+	}
+}
+
+func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix string) {
+	sinks := buildMarketRuntimeSinks(ctx, "NSE")
+	groupID := envOrDefault("KAFKA_MARKET_PROCESSOR_NSE_GROUP_ID", "marketlens_stream_processor_nse")
+	startKafkaProcessorLoop(ctx, brokers, topicPrefix, "nse", groupID, sinks.redisStream, sinks.clickhouseStream, sinks.postgresStream)
+
+	kafkaStream := streaming.NewKafkaStream(brokers, topicPrefix)
+	nseConnector := connectors.NewNSEConnectorWithConfig(connectors.NSEConfig{
+		BaseURL:             envOrDefault("NSE_BASE_URL", "https://www.nseindia.com/api"),
+		Universe:            loadNSEUniverseConfig(),
+		MaxSymbols:          intEnvOrDefault("NSE_MAX_SYMBOLS", 50),
+		RedisAddr:           sinks.redisAddr,
+		RedisTTL:            durationSecondsEnvOrDefault("NSE_REDIS_TTL_SECONDS", 21600),
+		PostgresDSN:         sinks.postgresDSN,
+		ClickHouseEndpoint:  envOrDefault("NSE_CLICKHOUSE_ENDPOINT", envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123")),
+		ClickHouseDatabase:  envOrDefault("NSE_CLICKHOUSE_DATABASE", envOrDefault("CLICKHOUSE_DATABASE", "market_data")),
+		ClickHouseRestTable: envOrDefault("NSE_CLICKHOUSE_REST_TABLE", "rest_data"),
+		PollInterval:        durationSecondsEnvOrDefault("NSE_POLL_INTERVAL_SECONDS", 5),
+	})
+	nseConnector.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
+	nseConnector.SetKafkaJSONChannelPublisher(func(c context.Context, payload any, channel, key string) error {
+		record, ok := payload.(map[string]any)
+		if !ok {
+			return fmt.Errorf("nse indices payload must be map[string]any")
+		}
+		return kafkaStream.PublishNativeToSourceChannelWithKey(c, "nse", channel, key, record)
+	})
+
+	consumeConnectorLoop(ctx, nseConnector, "nse")
+
+	go func() {
+		<-ctx.Done()
+		_ = nseConnector.Close()
+		_ = kafkaStream.Close()
+		if sinks.postgresStream != nil {
+			_ = sinks.postgresStream.Close()
+		}
+		_ = sinks.clickhouseStream.Close()
+	}()
+
+	log.Printf(
+		"market runtime started source=nse brokers=%d topic_prefix=%s redis=%s stream_key=%s",
+		len(brokers),
+		topicPrefix,
+		sinks.redisAddr,
+		sinks.redisKey,
+	)
+}
+
+func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPrefix string) {
+	apiKey := strings.TrimSpace(envOrDefault("ALPACA_API_KEY", ""))
+	apiSecret := strings.TrimSpace(envOrDefault("ALPACA_API_SECRET", ""))
+	if apiKey == "" || apiSecret == "" {
+		log.Print("market runtime alpaca skipped: ALPACA_API_KEY/ALPACA_API_SECRET missing")
+		return
+	}
+
+	sinks := buildMarketRuntimeSinks(ctx, "ALPACA")
+	groupID := envOrDefault("KAFKA_MARKET_PROCESSOR_ALPACA_GROUP_ID", "marketlens_stream_processor_alpaca")
+	startKafkaProcessorLoop(ctx, brokers, topicPrefix, "alpaca", groupID, sinks.redisStream, sinks.clickhouseStream, sinks.postgresStream)
+
+	kafkaStream := streaming.NewKafkaStream(brokers, topicPrefix)
+	alpacaConnector := connectors.NewAlpacaConnectorWithConfig(connectors.AlpacaConfig{
+		StreamEndpoint:          envOrDefault("ALPACA_WS_ENDPOINT", "wss://stream.data.alpaca.markets/v2/iex"),
+		RESTEndpoint:            envOrDefault("ALPACA_REST_ENDPOINT", "https://data.alpaca.markets"),
+		TradingRESTEndpoint:     envOrDefault("ALPACA_TRADING_REST_ENDPOINT", "https://api.alpaca.markets"),
+		APIKey:                  apiKey,
+		APISecret:               apiSecret,
+		PostgresDSN:             sinks.postgresDSN,
+		StreamChannels:          loadAlpacaStreamChannels(),
+		RESTRequestsPerSec:      intEnvOrDefault("ALPACA_REST_REQUESTS_PER_SEC", 3),
+		RealtimeSymbols:         intEnvOrDefault("ALPACA_REALTIME_SYMBOLS", 30),
+		KafkaPublishWorkers:     intEnvOrDefault("ALPACA_KAFKA_PUBLISH_WORKERS", 0),
+		KafkaQueueSize:          intEnvOrDefault("ALPACA_KAFKA_QUEUE_SIZE", 8192),
+		Universe:                loadAlpacaUniverseConfig(),
+		MaxSymbols:              intEnvOrDefault("ALPACA_MAX_SYMBOLS", 300),
+		SnapshotPollInterval:    durationSecondsEnvOrDefault("ALPACA_SNAPSHOT_POLL_INTERVAL_SECONDS", 15),
+		UniverseRefreshInterval: durationSecondsEnvOrDefault("ALPACA_UNIVERSE_REFRESH_SECONDS", 600),
+	})
+	alpacaConnector.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
+
+	consumeConnectorLoop(ctx, alpacaConnector, "alpaca")
+
+	go func() {
+		<-ctx.Done()
+		_ = alpacaConnector.Close()
+		_ = kafkaStream.Close()
+		if sinks.postgresStream != nil {
+			_ = sinks.postgresStream.Close()
+		}
+		_ = sinks.clickhouseStream.Close()
+	}()
+
+	log.Printf(
+		"market runtime started source=alpaca brokers=%d topic_prefix=%s redis=%s stream_key=%s",
+		len(brokers),
+		topicPrefix,
+		sinks.redisAddr,
+		sinks.redisKey,
+	)
+}
+
+func buildMarketRuntimeSinks(ctx context.Context, sourcePrefix string) marketRuntimeSinks {
+	prefix := strings.ToUpper(strings.TrimSpace(sourcePrefix))
+	if prefix == "" {
+		prefix = "MARKET"
+	}
+
+	redisAddr := envOrDefault(prefix+"_REDIS_ADDR", envOrDefault("REDIS_ADDR", "localhost:6379"))
+	redisKey := envOrDefault(prefix+"_TRADE_STREAM_KEY", envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+	redisStream := streaming.NewRedisStream(redisAddr, redisKey)
+
+	clickhouseEndpoint := envOrDefault(prefix+"_CLICKHOUSE_ENDPOINT", envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123"))
+	clickhouseDatabase := envOrDefault(prefix+"_CLICKHOUSE_DATABASE", envOrDefault("CLICKHOUSE_DATABASE", "market_data"))
+	clickhouseTable := envOrDefault(prefix+"_CLICKHOUSE_TICKS_TABLE", envOrDefault("CLICKHOUSE_TICKS_TABLE", "ticks"))
+	clickhouseStream := streaming.NewClickHouseStream(clickhouseEndpoint, clickhouseDatabase, clickhouseTable)
+	setupCtx, setupCancel := context.WithTimeout(ctx, 30*time.Second)
+	if err := clickhouseStream.Setup(setupCtx); err != nil {
+		log.Printf("market runtime clickhouse setup warning source=%s: %v", strings.ToLower(prefix), err)
+	}
+	setupCancel()
+
+	postgresDSN := envOrDefault(
+		prefix+"_POSTGRES_DSN",
+		envOrDefault(
+			"MARKET_DATA_POSTGRES_DSN",
+			envOrDefault("POSTGRES_DSN", "postgres://marketlens:marketlens@postgres:5432/market_data?sslmode=disable"),
+		),
+	)
+	var postgresStream *streaming.PostgresStream
+	if strings.TrimSpace(postgresDSN) == "" {
+		log.Printf("market runtime postgres setup skipped source=%s: DSN empty", strings.ToLower(prefix))
+	} else {
+		pg, err := streaming.NewPostgresStream(ctx, postgresDSN)
+		if err != nil {
+			log.Printf("market runtime postgres init warning source=%s: %v", strings.ToLower(prefix), err)
+		} else {
+			setupCtx, setupCancel := context.WithTimeout(ctx, 30*time.Second)
+			if setupErr := pg.Setup(setupCtx); setupErr != nil {
+				log.Printf("market runtime postgres setup warning source=%s: %v", strings.ToLower(prefix), setupErr)
+			} else {
+				postgresStream = pg
+			}
+			setupCancel()
+			if postgresStream == nil {
+				_ = pg.Close()
+			}
+		}
+	}
+
+	return marketRuntimeSinks{
+		redisAddr:        redisAddr,
+		redisKey:         redisKey,
+		postgresDSN:      postgresDSN,
+		redisStream:      redisStream,
+		clickhouseStream: clickhouseStream,
+		postgresStream:   postgresStream,
+	}
+}
+
+func startKafkaProcessorLoop(
+	ctx context.Context,
+	brokers []string,
+	topicPrefix string,
+	source string,
+	groupID string,
+	redisStream *streaming.RedisStream,
+	clickhouseStream *streaming.ClickHouseStream,
+	postgresStream *streaming.PostgresStream,
+) {
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			processor, err := streaming.NewKafkaMarketProcessor(
+				brokers,
+				topicPrefix,
+				source,
+				groupID,
+				redisStream,
+				clickhouseStream,
+				postgresStream,
+			)
+			if err != nil {
+				log.Printf("market runtime processor init failed source=%s: %v", source, err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(3 * time.Second):
+					continue
+				}
+			}
+
+			err = processor.Run(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("market runtime processor stopped source=%s: %v", source, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+}
+
+func consumeConnectorLoop(ctx context.Context, connector connectors.Connector, source string) {
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			_, err := connector.Next(ctx)
+			if err == nil {
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("market runtime connector warning source=%s: %v", source, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+}
+
+func loadNSEUniverseConfig() connectors.UniverseConfig {
+	symbolMode := strings.ToLower(strings.TrimSpace(envOrDefault("NSE_SYMBOL_MODE", "all")))
+	if symbolMode == "" {
+		symbolMode = "all"
+	}
+	cfg := connectors.UniverseConfig{
+		SymbolMode: symbolMode,
+		MaxSymbols: intEnvOrDefault("NSE_MAX_SYMBOLS", 50),
+	}
+	if symbols := csvList(envOrDefault("NSE_SYMBOLS", "")); len(symbols) > 0 {
+		cfg.Symbols = symbols
+	}
+	if include := csvList(envOrDefault("NSE_INCLUDE_SYMBOLS", "")); len(include) > 0 {
+		cfg.IncludeSymbols = include
+	}
+	if exclude := csvList(envOrDefault("NSE_EXCLUDE_SYMBOLS", "")); len(exclude) > 0 {
+		cfg.UniverseFilters.ExcludeSymbols = exclude
+	}
+	return cfg
+}
+
+func loadAlpacaUniverseConfig() connectors.UniverseConfig {
+	symbolMode := strings.ToLower(strings.TrimSpace(envOrDefault("ALPACA_SYMBOL_MODE", "all")))
+	if symbolMode == "" {
+		symbolMode = "all"
+	}
+	cfg := connectors.UniverseConfig{
+		SymbolMode: symbolMode,
+		MaxSymbols: intEnvOrDefault("ALPACA_MAX_SYMBOLS", 300),
+	}
+	if symbols := csvList(envOrDefault("ALPACA_SYMBOLS", "")); len(symbols) > 0 {
+		cfg.Symbols = symbols
+	}
+	if include := csvList(envOrDefault("ALPACA_INCLUDE_SYMBOLS", "")); len(include) > 0 {
+		cfg.IncludeSymbols = include
+	}
+	if exclude := csvList(envOrDefault("ALPACA_EXCLUDE_SYMBOLS", "")); len(exclude) > 0 {
+		cfg.UniverseFilters.ExcludeSymbols = exclude
+	}
+	return cfg
+}
+
+func loadAlpacaStreamChannels() []string {
+	channels := csvList(envOrDefault("ALPACA_STREAM_CHANNELS", "trades,quotes"))
+	if len(channels) == 0 {
+		return []string{"trades", "quotes"}
+	}
+	out := make([]string, 0, len(channels))
+	seen := map[string]struct{}{}
+	for _, raw := range channels {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return []string{"trades", "quotes"}
+	}
+	return out
+}
+
+func durationSecondsEnvOrDefault(key string, fallback int) time.Duration {
+	seconds := intEnvOrDefault(key, fallback)
+	if seconds <= 0 {
+		seconds = fallback
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func csvList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	seen := map[string]struct{}{}
+	for _, p := range parts {
+		v := strings.TrimSpace(p)
+		if v == "" {
+			continue
+		}
+		key := strings.ToUpper(v)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}

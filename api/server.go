@@ -17,6 +17,7 @@ func main() {
 	defer rootCancel()
 
 	startFeatureFactorAutomation(rootCtx, loadAutomationConfig())
+	startMarketRealtimeRuntime(rootCtx)
 
 	mux := routes.NewMux()
 

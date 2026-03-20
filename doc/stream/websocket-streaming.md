@@ -129,6 +129,8 @@ WebSocket writes use pre-encoded JSON via pooled buffers:
 - `ws_connections_total`
 - `ws_disconnects_total`
 - `ws_errors_total`
+- `ticks_updates_sent_total`
+- `candles_updates_sent_total`
 - `heatmap_updates_sent_total`
 - `ws_slow_client_drops_total`
 

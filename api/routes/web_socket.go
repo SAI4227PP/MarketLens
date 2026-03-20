@@ -44,6 +44,8 @@ var (
 	wsConnections       int64
 	wsDisconnects       int64
 	wsErrors            int64
+	ticksUpdatesSent    int64
+	candlesUpdatesSent  int64
 	heatmapUpdatesSent  int64
 	wsSlowClientDrops   int64
 	wsWriteStateMu      sync.Mutex
@@ -773,9 +775,7 @@ func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream st
 			}
 			return err
 		}
-		if isHeatmapWSMessageType(batch[0].Type) {
-			atomic.AddInt64(&heatmapUpdatesSent, 1)
-		}
+		trackWSUpdatesSent(stream, batch)
 		return nil
 	}
 	payload := WSBatchMessage{
@@ -796,7 +796,20 @@ func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream st
 		}
 		return err
 	}
-	if strings.EqualFold(stream, "heatmap") {
+	trackWSUpdatesSent(stream, batch)
+	return nil
+}
+
+func trackWSUpdatesSent(stream string, batch []WSMessage) {
+	if len(batch) == 0 {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(stream)) {
+	case "ticks":
+		atomic.AddInt64(&ticksUpdatesSent, int64(len(batch)))
+	case "candles":
+		atomic.AddInt64(&candlesUpdatesSent, int64(len(batch)))
+	case "heatmap":
 		var sent int64
 		for i := range batch {
 			if isHeatmapWSMessageType(batch[i].Type) {
@@ -807,7 +820,6 @@ func flushWSBatch(ctx context.Context, conn *websocket.Conn, provider, stream st
 			atomic.AddInt64(&heatmapUpdatesSent, sent)
 		}
 	}
-	return nil
 }
 
 func isHeatmapWSMessageType(t string) bool {
@@ -1014,6 +1026,8 @@ func MarketWSMetrics() map[string]int64 {
 		"ws_connections_total":       atomic.LoadInt64(&wsConnections),
 		"ws_disconnects_total":       atomic.LoadInt64(&wsDisconnects),
 		"ws_errors_total":            atomic.LoadInt64(&wsErrors),
+		"ticks_updates_sent_total":   atomic.LoadInt64(&ticksUpdatesSent),
+		"candles_updates_sent_total": atomic.LoadInt64(&candlesUpdatesSent),
 		"heatmap_updates_sent_total": atomic.LoadInt64(&heatmapUpdatesSent),
 		"ws_slow_client_drops_total": atomic.LoadInt64(&wsSlowClientDrops),
 	}
@@ -1073,11 +1087,11 @@ func providerToSource(provider string) string {
 
 func parseMarketStreamMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "candles":
+	case "candles", "candle", "condle":
 		return "candles"
 	case "heatmap":
 		return "heatmap"
-	case "ticks":
+	case "ticks", "tick", "ticker":
 		return "ticks"
 	default:
 		return defaultMarketStreamMode

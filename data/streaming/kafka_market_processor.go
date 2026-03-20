@@ -66,6 +66,15 @@ func NewKafkaMarketProcessor(
 	}
 
 	channels := []string{"trades", "quotes", "bars", "meta", "snapshots", "indices"}
+	if src == "nse" {
+		// NSE connector publishes derived trades + index heatmap payloads.
+		// Avoid binding consumers to channels that may never be created.
+		channels = []string{"trades", "indices"}
+	} else if src == "alpaca" {
+		// Alpaca connector publishes trades/quotes/snapshots/meta.
+		// Avoid binding to channels that are not produced.
+		channels = []string{"trades", "quotes", "meta", "snapshots"}
+	}
 	readers := make([]*kafka.Reader, 0, len(channels))
 	for _, channel := range channels {
 		topic := fmt.Sprintf("%s.%s.%s", topicPrefix, src, channel)
