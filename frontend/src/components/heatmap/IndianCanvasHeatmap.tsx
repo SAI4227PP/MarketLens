@@ -33,9 +33,12 @@ type ThemeTokens = {
   neutralTileColor: string;
   textColor: string;
   sectorHeaderBg: string;
+  sectorHeaderHoverBg: string;
   sectorBorderColor: string;
   sectorTextColor: string;
   tileBorderColor: string;
+  hoverOutlineColor: string;
+  sectorHoverFillColor: string;
 };
 
 const TOKENS: Record<"dark" | "light", ThemeTokens> = {
@@ -52,9 +55,12 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
     neutralTileColor: "#2A2E39",
     textColor: "#ffffff",
     sectorHeaderBg: "#0d111a",
-    sectorBorderColor: "#000000",
+    sectorHeaderHoverBg: "#3b82f6",
+    sectorBorderColor: "#1e293b",
     sectorTextColor: "#d1d4dc",
-    tileBorderColor: "#1e293b"
+    tileBorderColor: "#1e293b",
+    hoverOutlineColor: "#3b82f6",
+    sectorHoverFillColor: "rgba(59,130,246,0.08)"
   },
   light: {
     containerBackground: "#ffffff",
@@ -69,9 +75,12 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
     neutralTileColor: "#e9ecef",
     textColor: "#131722",
     sectorHeaderBg: "#f3f4f6",
-    sectorBorderColor: "#d1d5db",
+    sectorHeaderHoverBg: "#2563eb",
+    sectorBorderColor: "#ffffff",
     sectorTextColor: "#111827",
-    tileBorderColor: "#1e293b"
+    tileBorderColor: "#ffffff",
+    hoverOutlineColor: "#2563eb",
+    sectorHoverFillColor: "rgba(37,99,235,0.08)"
   }
 };
 
@@ -131,18 +140,18 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   const containerRef = useRef<HTMLDivElement | null>(null);
   const nodesRef = useRef<HeatmapCanvasNode[]>([]);
   const sectorsRef = useRef<HeatmapSectorNode[]>([]);
+  const nodeGridRef = useRef<Map<string, HeatmapCanvasNode[]>>(new Map());
+  const sectorGridRef = useRef<Map<string, HeatmapSectorNode[]>>(new Map());
+  const hoveredNodeRef = useRef<HeatmapCanvasNode | null>(null);
+  const hoveredSectorRef = useRef<string | null>(null);
   const drawCacheRef = useRef<DrawCache>(new Map());
   const rafRef = useRef<number | null>(null);
-  const hoverMoveRafRef = useRef<number | null>(null);
 
   const previousSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const previousSymbolsRef = useRef<string>("");
 
   const [size, setSize] = useState({ width: 0, height });
-  const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
-  const [hoveredSector, setHoveredSector] = useState<string | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; data: HeatmapCanvasPoint } | null>(null);
-  const hoveredDataRef = useRef<HeatmapCanvasPoint | null>(null);
 
   const logoImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const failedLogosRef = useRef<Set<string>>(new Set());
@@ -201,43 +210,87 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     return ctx;
   }, []);
 
+  const GRID_CELL_SIZE = 24;
+
+  const gridKey = useCallback((x: number, y: number) => `${x}:${y}`, []);
+
+  const buildGrid = useCallback(
+    <T extends { x0: number; y0: number; x1: number; y1: number }>(items: T[]) => {
+      const map = new Map<string, T[]>();
+      for (const item of items) {
+        const minX = Math.floor(item.x0 / GRID_CELL_SIZE);
+        const maxX = Math.floor(Math.max(item.x1 - 1, item.x0) / GRID_CELL_SIZE);
+        const minY = Math.floor(item.y0 / GRID_CELL_SIZE);
+        const maxY = Math.floor(Math.max(item.y1 - 1, item.y0) / GRID_CELL_SIZE);
+
+        for (let cx = minX; cx <= maxX; cx += 1) {
+          for (let cy = minY; cy <= maxY; cy += 1) {
+            const key = gridKey(cx, cy);
+            const bucket = map.get(key);
+            if (bucket) bucket.push(item);
+            else map.set(key, [item]);
+          }
+        }
+      }
+      return map;
+    },
+    [gridKey]
+  );
+
+  const hitTestGrid = useCallback(
+    <T extends { x0: number; y0: number; x1: number; y1: number }>(grid: Map<string, T[]>, x: number, y: number) => {
+      const key = gridKey(Math.floor(x / GRID_CELL_SIZE), Math.floor(y / GRID_CELL_SIZE));
+      const bucket = grid.get(key);
+      if (!bucket) return null;
+      return bucket.find((node) => x >= node.x0 && x <= node.x1 && y >= node.y0 && y <= node.y1) ?? null;
+    },
+    [gridKey]
+  );
+  const rebuildLayout = useCallback(() => {
+    if (size.width <= 0 || size.height <= 0) return;
+    const tree = buildTreemap(renderRows, size.width, size.height);
+    nodesRef.current = tree.leafNodes;
+    sectorsRef.current = tree.sectorNodes;
+    nodeGridRef.current = buildGrid(tree.leafNodes);
+    sectorGridRef.current = buildGrid(tree.sectorNodes);
+    previousSizeRef.current = { width: size.width, height: size.height };
+    previousSymbolsRef.current = renderRows.map((row) => row.symbol).join("|");
+  }, [buildGrid, renderRows, size.height, size.width]);
+
   const redraw = useCallback(() => {
     const ctx = syncCanvasSize(size.width, size.height);
     if (!ctx) return;
 
-    const tree = buildTreemap(renderRows, size.width, size.height);
-    nodesRef.current = tree.leafNodes;
-    sectorsRef.current = tree.sectorNodes;
+    if (nodesRef.current.length === 0 && renderRows.length > 0) {
+      rebuildLayout();
+    }
 
-    const currentSymbols = renderRows.map((row) => row.symbol).join("|");
-
-    // Full redraw avoids tile-hole artifacts from incremental clearRect updates.
     const forceFullRedraw = true;
     ctx.fillStyle = tokens.chartBackground;
     ctx.fillRect(0, 0, size.width, size.height);
 
-    drawCacheRef.current = drawHeatmap(ctx, tree.leafNodes, {
-      hoveredSymbol,
-      hoveredSector,
+    drawCacheRef.current = drawHeatmap(ctx, nodesRef.current, {
+      hoveredSymbol: hoveredNodeRef.current?.data.symbol ?? null,
+      hoveredSector: hoveredSectorRef.current,
       previousCache: drawCacheRef.current,
       forceFullRedraw,
       textColor: tokens.textColor,
       neutralColor: tokens.neutralTileColor,
       logoImages: logoImagesRef.current,
       logoTheme: theme,
-      sectorNodes: tree.sectorNodes,
+      sectorNodes: sectorsRef.current,
       sectorHeaderBg: tokens.sectorHeaderBg,
+      sectorHeaderHoverBg: tokens.sectorHeaderHoverBg,
       sectorBorderColor: tokens.sectorBorderColor,
       sectorTextColor: tokens.sectorTextColor,
-      tileBorderColor: tokens.tileBorderColor
+      tileBorderColor: tokens.tileBorderColor,
+      hoverOutlineColor: tokens.hoverOutlineColor,
+      sectorHoverFillColor: tokens.sectorHoverFillColor,
+      backgroundColor: tokens.chartBackground
     });
-
-    previousSizeRef.current = { width: size.width, height: size.height };
-    previousSymbolsRef.current = currentSymbols;
   }, [
-    hoveredSymbol,
-    hoveredSector,
-    renderRows,
+    rebuildLayout,
+    renderRows.length,
     size.height,
     size.width,
     syncCanvasSize,
@@ -246,9 +299,12 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     tokens.neutralTileColor,
     tokens.sectorBorderColor,
     tokens.sectorHeaderBg,
+    tokens.sectorHeaderHoverBg,
     tokens.sectorTextColor,
     tokens.textColor,
-    tokens.tileBorderColor
+    tokens.tileBorderColor,
+    tokens.hoverOutlineColor,
+    tokens.sectorHoverFillColor
   ]);
 
   useEffect(() => {
@@ -268,6 +324,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   }, [height]);
 
   useEffect(() => {
+    rebuildLayout();
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(() => {
       redraw();
@@ -280,108 +337,64 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
         rafRef.current = null;
       }
     };
-  }, [redraw, logoVersion]);
-  useEffect(() => {
-    redraw();
-  }, [hoveredSymbol, hoveredSector, redraw]);
-
+  }, [rebuildLayout, redraw, logoVersion]);
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const onMouseMove = (event: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
-
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
 
-      console.log("nodes:", nodesRef.current.length);
       if (!nodesRef.current.length) return;
 
-      if (hoverMoveRafRef.current !== null) {
-        cancelAnimationFrame(hoverMoveRafRef.current);
+      const hovered = hitTestGrid(nodeGridRef.current, x, y);
+      if (hovered) {
+        const changed =
+          hoveredNodeRef.current?.data.symbol !== hovered.data.symbol ||
+          hoveredSectorRef.current !== (hovered.data.sector ?? null);
+
+        hoveredNodeRef.current = hovered;
+        hoveredSectorRef.current = hovered.data.sector ?? null;
+        setHoverInfo({ x: event.clientX, y: event.clientY, data: hovered.data });
+        if (changed) redraw();
+        return;
       }
 
-      hoverMoveRafRef.current = requestAnimationFrame(() => {
-        hoverMoveRafRef.current = null;
-
-        const hovered = nodesRef.current.find(
-          (node) => x >= node.x0 && x <= node.x1 && y >= node.y0 && y <= node.y1
-        );
-
-        if (hovered) {
-          setHoveredSymbol(hovered.data.symbol);
-          setHoveredSector(hovered.data.sector ?? null);
-          hoveredDataRef.current = hovered.data;
-
-          setHoverInfo({
-            x: event.clientX,
-            y: event.clientY,
-            data: hovered.data
-          });
-
-          return;
-        }
-
-        // sector hover ONLY if no stock hover
-        const hoveredSectorNode = sectorsRef.current.find(
-          (sector) =>
-            x >= sector.x0 &&
-            x <= sector.x1 &&
-            y >= sector.y0 &&
-            y <= sector.y1
-        );
-
-        if (hoveredSectorNode) {
-          setHoveredSymbol(null);
-          setHoveredSector(hoveredSectorNode.data.name);
-          hoveredDataRef.current = null;
-          setHoverInfo(null);
-          return;
-        }
-
-        // reset
-        setHoveredSymbol(null);
-        setHoveredSector(null);
-        hoveredDataRef.current = null;
+      const hoveredSectorNode = hitTestGrid(sectorGridRef.current, x, y);
+      if (hoveredSectorNode) {
+        const changed = hoveredNodeRef.current !== null || hoveredSectorRef.current !== hoveredSectorNode.data.name;
+        hoveredNodeRef.current = null;
+        hoveredSectorRef.current = hoveredSectorNode.data.name;
         setHoverInfo(null);
-      });
-    };
-    const onMouseLeave = () => {
-      if (hoverMoveRafRef.current !== null) {
-        cancelAnimationFrame(hoverMoveRafRef.current);
-        hoverMoveRafRef.current = null;
+        if (changed) redraw();
+        return;
       }
-      setHoveredSymbol(null);
-      setHoveredSector(null);
-      hoveredDataRef.current = null;
+
+      const changed = hoveredNodeRef.current !== null || hoveredSectorRef.current !== null;
+      hoveredNodeRef.current = null;
+      hoveredSectorRef.current = null;
       setHoverInfo(null);
+      if (changed) redraw();
+    };
+
+    const onMouseLeave = () => {
+      const changed = hoveredNodeRef.current !== null || hoveredSectorRef.current !== null;
+      hoveredNodeRef.current = null;
+      hoveredSectorRef.current = null;
+      setHoverInfo(null);
+      if (changed) redraw();
     };
 
     canvas.addEventListener("mousemove", onMouseMove);
     canvas.addEventListener("mouseleave", onMouseLeave);
 
     return () => {
-      if (hoverMoveRafRef.current !== null) {
-        cancelAnimationFrame(hoverMoveRafRef.current);
-        hoverMoveRafRef.current = null;
-      }
       canvas.removeEventListener("mousemove", onMouseMove);
       canvas.removeEventListener("mouseleave", onMouseLeave);
     };
-  }, []);
-
-  useEffect(() => {
-    if (!hoveredSymbol) return;
-
-    const exists = renderRows.some((row) => row.symbol === hoveredSymbol);
-    if (!exists) {
-      setHoveredSymbol(null);
-      hoveredDataRef.current = null;
-      setHoverInfo(null);
-      setHoveredSector(null);
-    }
-  }, [hoveredSymbol, renderRows]);
+  }, [hitTestGrid, redraw]);
 
   const hoverCardPosition = useMemo(() => {
     if (!hoverInfo) return null;
@@ -418,14 +431,12 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
           <canvas ref={canvasRef} className="block h-full w-full" style={{ cursor: "pointer" }} />
         )}
 
-        {hoverInfo && hoverCardPosition && (
+        {hoverInfo && (
           <div
-            className="pointer-events-none fixed z-[1000] flex items-center gap-6 rounded-xl border px-5 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+            className="pointer-events-none absolute bottom-5 left-1/2 z-[1000] flex items-center gap-6 rounded-xl border px-6 py-4 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
             style={{
-              left: hoverCardPosition.left,
-              top: hoverCardPosition.top,
-              minWidth: 180,
-              transition: "transform 0.08s ease-out",
+              transform: "translateX(-50%)",
+              minWidth: 280,
               borderColor: tokens.tooltipBorder,
               background: tokens.tooltipBackground,
               color: tokens.tooltipText
@@ -457,4 +468,15 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     </section>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
 

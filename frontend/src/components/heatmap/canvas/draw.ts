@@ -34,9 +34,12 @@ type DrawOptions = {
   logoTheme?: "dark" | "light";
   sectorNodes?: HeatmapSectorNode[];
   sectorHeaderBg?: string;
+  sectorHeaderHoverBg?: string;
   sectorBorderColor?: string;
   sectorTextColor?: string;
   tileBorderColor?: string;
+  hoverOutlineColor?: string;
+  sectorHoverFillColor?: string;
   backgroundColor?: string;
   sectorBorderWidth?: number;
 };
@@ -253,6 +256,28 @@ function drawStackedContent(
   }
 }
 
+function strokeRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number
+) {
+  const safeRadius = Math.max(0, Math.min(radius, width / 2, height / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + safeRadius, y);
+  ctx.lineTo(x + width - safeRadius, y);
+  ctx.arcTo(x + width, y, x + width, y + safeRadius, safeRadius);
+  ctx.lineTo(x + width, y + height - safeRadius);
+  ctx.arcTo(x + width, y + height, x + width - safeRadius, y + height, safeRadius);
+  ctx.lineTo(x + safeRadius, y + height);
+  ctx.arcTo(x, y + height, x, y + height - safeRadius, safeRadius);
+  ctx.lineTo(x, y + safeRadius);
+  ctx.arcTo(x, y, x + safeRadius, y, safeRadius);
+  ctx.closePath();
+  ctx.stroke();
+}
 function drawSectorOverlays(ctx: CanvasRenderingContext2D, options: DrawOptions) {
   const sectors = options.sectorNodes ?? [];
   if (sectors.length === 0) return;
@@ -267,12 +292,18 @@ function drawSectorOverlays(ctx: CanvasRenderingContext2D, options: DrawOptions)
 
 
     const isHoveredSector = options.hoveredSector === sector.data.name;
-    ctx.strokeStyle = isHoveredSector ? "#3b82f6" : options.sectorBorderColor ?? "#000000";
+    ctx.strokeStyle = isHoveredSector ? options.hoverOutlineColor ?? "#3b82f6" : options.sectorBorderColor ?? "#000000";
     ctx.lineWidth = isHoveredSector ? 2 : options.sectorBorderWidth ?? 1;
-    ctx.strokeRect(x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0));
+    if (isHoveredSector) {
+      strokeRoundedRect(ctx, x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0), 8);
+    } else {
+      ctx.strokeRect(x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0));
+    }
 
     const headerHeight = HEADER_HEIGHT;
-    ctx.fillStyle = options.sectorHeaderBg ?? "#0b1220";
+    ctx.fillStyle = isHoveredSector
+      ? options.sectorHeaderHoverBg ?? options.hoverOutlineColor ?? "#3b82f6"
+      : options.sectorHeaderBg ?? "#0b1220";
     ctx.fillRect(x, y, Math.max(width, 0), Math.max(headerHeight, 0));
 
     if (width < 60) continue;
@@ -316,7 +347,7 @@ function drawSectorBackgrounds(ctx: CanvasRenderingContext2D, options: DrawOptio
 
     const isHoveredSector = options.hoveredSector === sector.data.name;
     ctx.fillStyle = isHoveredSector
-      ? "rgba(59,130,246,0.25)"
+      ? options.sectorHoverFillColor ?? "rgba(59,130,246,0.08)"
       : options.backgroundColor ?? "#0b0f14";
     ctx.fillRect(x, y, width, height);
   }
@@ -329,7 +360,8 @@ function drawTile(
   hovered: boolean,
   logoImages?: Map<string, HTMLImageElement>,
   logoTheme: "dark" | "light" = "light",
-  tileBorderColor: string = "#1e293b"
+  tileBorderColor: string = "#1e293b",
+  hoverOutlineColor: string = "#3b82f6"
 ) {
   const { x0, y0, x1, y1 } = node;
   const width = x1 - x0;
@@ -348,12 +380,6 @@ function drawTile(
 
   ctx.fillStyle = color;
   ctx.fillRect(x0, y0, width, height);
-
-  if (hovered) {
-    ctx.fillStyle = "rgba(59,130,246,0.18)";
-    ctx.fillRect(x0, y0, width, height);
-  }
-
   if (width > 2 && height > 2) {
     ctx.strokeStyle = tileBorderColor;
     ctx.lineWidth = 1;
@@ -361,7 +387,7 @@ function drawTile(
   }
 
   if (hovered) {
-    ctx.strokeStyle = "#3b82f6";
+    ctx.strokeStyle = hoverOutlineColor;
     ctx.lineWidth = 2;
     ctx.strokeRect(x0 + 0.5, y0 + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0));
   }
@@ -551,7 +577,8 @@ export function drawHeatmap(
         hovered,
         options.logoImages,
         options.logoTheme,
-        options.tileBorderColor ?? "#1e293b"
+        options.tileBorderColor ?? "#1e293b",
+        options.hoverOutlineColor ?? "#3b82f6"
       );
     }
 
@@ -561,6 +588,16 @@ export function drawHeatmap(
   drawSectorOverlays(ctx, options);
   return nextCache;
 }
+
+
+
+
+
+
+
+
+
+
 
 
 
