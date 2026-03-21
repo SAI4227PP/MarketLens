@@ -28,6 +28,7 @@ type ThemeTokens = {
   tooltipBorder: string;
   tooltipText: string;
   tooltipMuted: string;
+  tooltipAvatarBackground: string;
   chartBackground: string;
   neutralTileColor: string;
   textColor: string;
@@ -46,13 +47,14 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
     tooltipBorder: "#2A2E39",
     tooltipText: "#d1d4dc",
     tooltipMuted: "rgba(209,212,220,0.7)",
+    tooltipAvatarBackground: "#2A2E39",
     chartBackground: "#131722",
     neutralTileColor: "#2A2E39",
     textColor: "#ffffff",
     sectorHeaderBg: "#0d111a",
     sectorBorderColor: "#000000",
     sectorTextColor: "#d1d4dc",
-    tileBorderColor: "#000000"
+    tileBorderColor: "#1e293b"
   },
   light: {
     containerBackground: "#ffffff",
@@ -62,13 +64,14 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
     tooltipBorder: "#e0e3eb",
     tooltipText: "#131722",
     tooltipMuted: "rgba(120,123,134,0.9)",
+    tooltipAvatarBackground: "#f3f4f6",
     chartBackground: "#ffffff",
     neutralTileColor: "#e9ecef",
     textColor: "#131722",
     sectorHeaderBg: "#f3f4f6",
     sectorBorderColor: "#d1d5db",
     sectorTextColor: "#111827",
-    tileBorderColor: "#ffffff"
+    tileBorderColor: "#1e293b"
   }
 };
 
@@ -78,6 +81,42 @@ function formatPct(value: number): string {
 
 function getLogoUrl(symbol: string, theme: "light" | "dark") {
   return `https://trackeatfit.me/logos/${encodeURIComponent(symbol)}-${theme}.png`;
+}
+
+function StockLogo({
+  symbol,
+  theme,
+  background
+}: {
+  symbol: string;
+  theme: "dark" | "light";
+  background: string;
+}) {
+  const [logoError, setLogoError] = useState(false);
+
+  useEffect(() => {
+    setLogoError(false);
+  }, [symbol, theme]);
+
+  if (logoError) {
+    return (
+      <div
+        className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold"
+        style={{ background }}
+      >
+        {symbol.slice(0, 2)}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={getLogoUrl(symbol, theme)}
+      alt={`${symbol} logo`}
+      className="h-8 w-8 rounded-full object-cover"
+      onError={() => setLogoError(true)}
+    />
+  );
 }
 
 export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapProps) {
@@ -94,13 +133,16 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   const sectorsRef = useRef<HeatmapSectorNode[]>([]);
   const drawCacheRef = useRef<DrawCache>(new Map());
   const rafRef = useRef<number | null>(null);
+  const hoverMoveRafRef = useRef<number | null>(null);
 
   const previousSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const previousSymbolsRef = useRef<string>("");
 
   const [size, setSize] = useState({ width: 0, height });
   const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
-  const [hoveredData, setHoveredData] = useState<HeatmapCanvasPoint | null>(null);
+  const [hoveredSector, setHoveredSector] = useState<string | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; data: HeatmapCanvasPoint } | null>(null);
+  const hoveredDataRef = useRef<HeatmapCanvasPoint | null>(null);
 
   const logoImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const failedLogosRef = useRef<Set<string>>(new Set());
@@ -176,6 +218,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
 
     drawCacheRef.current = drawHeatmap(ctx, tree.leafNodes, {
       hoveredSymbol,
+      hoveredSector,
       previousCache: drawCacheRef.current,
       forceFullRedraw,
       textColor: tokens.textColor,
@@ -193,6 +236,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     previousSymbolsRef.current = currentSymbols;
   }, [
     hoveredSymbol,
+    hoveredSector,
     renderRows,
     size.height,
     size.width,
@@ -237,6 +281,9 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       }
     };
   }, [redraw, logoVersion]);
+  useEffect(() => {
+    redraw();
+  }, [hoveredSymbol, hoveredSector, redraw]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -244,49 +291,117 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
 
     const onMouseMove = (event: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
+
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
 
-      const hovered = nodesRef.current.find(
-        (node) => x >= node.x0 && x <= node.x1 && y >= node.y0 && y <= node.y1
-      );
+      console.log("nodes:", nodesRef.current.length);
+      if (!nodesRef.current.length) return;
 
-      if (!hovered) {
-        if (hoveredSymbol !== null) {
-          setHoveredSymbol(null);
-          setHoveredData(null);
+      if (hoverMoveRafRef.current !== null) {
+        cancelAnimationFrame(hoverMoveRafRef.current);
+      }
+
+      hoverMoveRafRef.current = requestAnimationFrame(() => {
+        hoverMoveRafRef.current = null;
+
+        const hovered = nodesRef.current.find(
+          (node) => x >= node.x0 && x <= node.x1 && y >= node.y0 && y <= node.y1
+        );
+
+        if (hovered) {
+          setHoveredSymbol(hovered.data.symbol);
+          setHoveredSector(hovered.data.sector ?? null);
+          hoveredDataRef.current = hovered.data;
+
+          setHoverInfo({
+            x: event.clientX,
+            y: event.clientY,
+            data: hovered.data
+          });
+
+          return;
         }
-        return;
-      }
 
-      const nextSymbol = hovered.data.symbol;
-      if (nextSymbol !== hoveredSymbol) {
-        setHoveredSymbol(nextSymbol);
-        setHoveredData(hovered.data);
-      }
+        // sector hover ONLY if no stock hover
+        const hoveredSectorNode = sectorsRef.current.find(
+          (sector) =>
+            x >= sector.x0 &&
+            x <= sector.x1 &&
+            y >= sector.y0 &&
+            y <= sector.y1
+        );
+
+        if (hoveredSectorNode) {
+          setHoveredSymbol(null);
+          setHoveredSector(hoveredSectorNode.data.name);
+          hoveredDataRef.current = null;
+          setHoverInfo(null);
+          return;
+        }
+
+        // reset
+        setHoveredSymbol(null);
+        setHoveredSector(null);
+        hoveredDataRef.current = null;
+        setHoverInfo(null);
+      });
     };
-
     const onMouseLeave = () => {
+      if (hoverMoveRafRef.current !== null) {
+        cancelAnimationFrame(hoverMoveRafRef.current);
+        hoverMoveRafRef.current = null;
+      }
       setHoveredSymbol(null);
-      setHoveredData(null);
+      setHoveredSector(null);
+      hoveredDataRef.current = null;
+      setHoverInfo(null);
     };
 
     canvas.addEventListener("mousemove", onMouseMove);
     canvas.addEventListener("mouseleave", onMouseLeave);
 
     return () => {
+      if (hoverMoveRafRef.current !== null) {
+        cancelAnimationFrame(hoverMoveRafRef.current);
+        hoverMoveRafRef.current = null;
+      }
       canvas.removeEventListener("mousemove", onMouseMove);
       canvas.removeEventListener("mouseleave", onMouseLeave);
     };
-  }, [hoveredSymbol]);
+  }, []);
 
   useEffect(() => {
-    const exists = hoveredSymbol && renderRows.some((row) => row.symbol === hoveredSymbol);
+    if (!hoveredSymbol) return;
+
+    const exists = renderRows.some((row) => row.symbol === hoveredSymbol);
     if (!exists) {
       setHoveredSymbol(null);
-      setHoveredData(null);
+      hoveredDataRef.current = null;
+      setHoverInfo(null);
+      setHoveredSector(null);
     }
   }, [hoveredSymbol, renderRows]);
+
+  const hoverCardPosition = useMemo(() => {
+    if (!hoverInfo) return null;
+
+    const CARD_WIDTH = 200;
+    const CARD_HEIGHT = 120;
+    const OFFSET = 12;
+
+    let left = hoverInfo.x + OFFSET;
+    let top = hoverInfo.y + OFFSET;
+
+    if (typeof window !== "undefined") {
+      if (left + CARD_WIDTH > window.innerWidth) left = hoverInfo.x - CARD_WIDTH;
+      if (top + CARD_HEIGHT > window.innerHeight) top = hoverInfo.y - CARD_HEIGHT;
+      left = Math.max(8, left);
+      top = Math.max(8, top);
+    }
+
+    return { left, top };
+  }, [hoverInfo]);
 
   return (
     <section
@@ -300,31 +415,39 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
             Waiting for live NSE heatmap data...
           </div>
         ) : (
-          <canvas ref={canvasRef} className="block h-full w-full" />
+          <canvas ref={canvasRef} className="block h-full w-full" style={{ cursor: "pointer" }} />
         )}
 
-        {hoveredData && (
+        {hoverInfo && hoverCardPosition && (
           <div
-            className="pointer-events-none absolute bottom-5 left-1/2 z-[1000] flex items-center gap-5 rounded-xl border px-4 py-2 shadow-[0_6px_30px_rgba(0,0,0,0.35)]"
+            className="pointer-events-none fixed z-[1000] flex items-center gap-6 rounded-xl border px-5 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
             style={{
-              transform: "translateX(-50%)",
+              left: hoverCardPosition.left,
+              top: hoverCardPosition.top,
+              minWidth: 180,
+              transition: "transform 0.08s ease-out",
               borderColor: tokens.tooltipBorder,
               background: tokens.tooltipBackground,
               color: tokens.tooltipText
             }}
           >
-            <div className="text-sm font-semibold">{hoveredData.symbol}</div>
+            <div className="flex items-center gap-3">
+              <StockLogo symbol={hoverInfo.data.symbol} theme={theme} background={tokens.tooltipAvatarBackground} />
+              <div className="text-sm font-semibold">{hoverInfo.data.symbol}</div>
+            </div>
             <div className="text-sm">
-              <div className="font-semibold">INR {Number.isFinite(hoveredData.last) ? hoveredData.last.toFixed(2) : "-"}</div>
+              <div className="font-semibold">
+                &#8377; {Number.isFinite(hoverInfo.data.last) ? hoverInfo.data.last.toFixed(2) : "-"}
+              </div>
               <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>PRICE</div>
             </div>
             <div className="text-sm">
-              <div className="font-semibold">{Number.isFinite(hoveredData.value) ? hoveredData.value.toFixed(2) : "-"}</div>
+              <div className="font-semibold">{Number.isFinite(hoverInfo.data.value) ? hoverInfo.data.value.toFixed(2) : "-"}</div>
               <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>SIZE WEIGHT</div>
             </div>
             <div className="text-sm">
-              <div className={hoveredData.changePct >= 0 ? "text-green-500 font-semibold" : "text-red-500 font-semibold"}>
-                {formatPct(hoveredData.changePct)}
+              <div className={hoverInfo.data.changePct >= 0 ? "text-green-500 font-semibold" : "text-red-500 font-semibold"}>
+                {formatPct(hoverInfo.data.changePct)}
               </div>
               <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>CHANGE %</div>
             </div>
@@ -334,5 +457,4 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     </section>
   );
 }
-
 

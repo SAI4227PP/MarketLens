@@ -41,7 +41,7 @@ export type HeatmapSectorNode = HierarchyRectangularNode<SectorLayoutNode>;
 
 const OUTER_PADDING = 3;
 const SECTOR_SPACING = 1;
-const STOCK_INNER_PADDING = 1;
+const STOCK_INNER_PADDING = 0.5;
 const STOCK_HEADER_HEIGHT = 18;
 const MIN_WEIGHT = 0.001;
 

@@ -25,6 +25,7 @@ type ContentMode =
 
 type DrawOptions = {
   hoveredSymbol: string | null;
+  hoveredSector?: string | null;
   previousCache?: DrawCache;
   forceFullRedraw?: boolean;
   textColor?: string;
@@ -36,6 +37,8 @@ type DrawOptions = {
   sectorBorderColor?: string;
   sectorTextColor?: string;
   tileBorderColor?: string;
+  backgroundColor?: string;
+  sectorBorderWidth?: number;
 };
 
 type TierStyle = {
@@ -263,8 +266,9 @@ function drawSectorOverlays(ctx: CanvasRenderingContext2D, options: DrawOptions)
     if (width < 36 || height < 22) continue;
 
 
-    ctx.strokeStyle = options.sectorBorderColor ?? "#000000";
-    ctx.lineWidth = 1;
+    const isHoveredSector = options.hoveredSector === sector.data.name;
+    ctx.strokeStyle = isHoveredSector ? "#3b82f6" : options.sectorBorderColor ?? "#000000";
+    ctx.lineWidth = isHoveredSector ? 2 : options.sectorBorderWidth ?? 1;
     ctx.strokeRect(x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0));
 
     const headerHeight = HEADER_HEIGHT;
@@ -310,7 +314,10 @@ function drawSectorBackgrounds(ctx: CanvasRenderingContext2D, options: DrawOptio
     const height = sector.y1 - sector.y0;
     if (width <= 0 || height <= 0) continue;
 
-    ctx.fillStyle = "#0b0f14";
+    const isHoveredSector = options.hoveredSector === sector.data.name;
+    ctx.fillStyle = isHoveredSector
+      ? "rgba(59,130,246,0.25)"
+      : options.backgroundColor ?? "#0b0f14";
     ctx.fillRect(x, y, width, height);
   }
 }
@@ -322,7 +329,7 @@ function drawTile(
   hovered: boolean,
   logoImages?: Map<string, HTMLImageElement>,
   logoTheme: "dark" | "light" = "light",
-  tileBorderColor: string = "#0b1220"
+  tileBorderColor: string = "#1e293b"
 ) {
   const { x0, y0, x1, y1 } = node;
   const width = x1 - x0;
@@ -342,6 +349,11 @@ function drawTile(
   ctx.fillStyle = color;
   ctx.fillRect(x0, y0, width, height);
 
+  if (hovered) {
+    ctx.fillStyle = "rgba(59,130,246,0.18)";
+    ctx.fillRect(x0, y0, width, height);
+  }
+
   if (width > 2 && height > 2) {
     ctx.strokeStyle = tileBorderColor;
     ctx.lineWidth = 1;
@@ -349,9 +361,9 @@ function drawTile(
   }
 
   if (hovered) {
-    ctx.strokeStyle = "#ffffff";
+    ctx.strokeStyle = "#3b82f6";
     ctx.lineWidth = 2;
-    ctx.strokeRect(x0 + 1, y0 + 1, Math.max(width - 2, 0), Math.max(height - 2, 0));
+    ctx.strokeRect(x0 + 0.5, y0 + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0));
   }
 
   const logo = logoImages?.get(`${logoTheme}:${node.data.symbol}`);
@@ -539,7 +551,7 @@ export function drawHeatmap(
         hovered,
         options.logoImages,
         options.logoTheme,
-        options.tileBorderColor ?? "#0b1220"
+        options.tileBorderColor ?? "#1e293b"
       );
     }
 
