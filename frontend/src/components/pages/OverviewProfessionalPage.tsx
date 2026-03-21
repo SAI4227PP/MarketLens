@@ -2,12 +2,11 @@
 
 import { useMemo, useState } from "react";
 import { Topbar } from "@/components/layout/Topbar";
-import { IndianHeatmap } from "@/components/heatmap/IndianHeatmap";
 import { IndianCanvasHeatmap } from "@/components/heatmap/IndianCanvasHeatmap";
 import { TradingViewHeatmap } from "@/components/tradingview/TradingViewHeatmap";
 
 type Sector = "Financial" | "Technology" | "Services";
-type HeatmapMarket = "US" | "INDIA" | "INDIA_CANVAS";
+type HeatmapMarket = "US" | "INDIA";
 type ChartRange = "1D" | "1M" | "3M" | "1Y" | "5Y" | "All";
 
 interface Quote {
@@ -211,7 +210,7 @@ export function OverviewProfessionalPage() {
             <div className="overview-panel-head">
               <div className="overview-panel-title">Stock Heatmap</div>
               <div className="overview-tabs slim">
-                {(["US", "INDIA", "INDIA_CANVAS"] as HeatmapMarket[]).map((m) => (
+                {(["US", "INDIA"] as HeatmapMarket[]).map((m) => (
                   <button
                     key={m}
                     className={`overview-tab ${heatmapMarket === m ? "active" : ""}`}
@@ -224,8 +223,6 @@ export function OverviewProfessionalPage() {
             </div>
 
             {heatmapMarket === "INDIA" ? (
-              <IndianHeatmap height={700} />
-            ) : heatmapMarket === "INDIA_CANVAS" ? (
               <IndianCanvasHeatmap height={700} />
             ) : (
               <TradingViewHeatmap market="US" height={700} />
@@ -281,6 +278,7 @@ export function OverviewProfessionalPage() {
     </div>
   );
 }
+
 
 
 
