@@ -1,0 +1,224 @@
+import requests
+import boto3
+from pymongo import MongoClient
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+
+# ================= CONFIG ================= #
+
+MONGO_URI = "mongodb+srv://APA:Mohan2004@cluster0.0kmyjl5.mongodb.net/"
+DB_NAME = "market_data"
+COLLECTION = "instruments"
+
+R2_ENDPOINT = "https://7a2f9de559ccb68ba8ca0eab954ff17c.r2.cloudflarestorage.com"
+R2_ACCESS_KEY = "d8055446ab7486603dfbb12fde8e1385"
+R2_SECRET_KEY = "0810e0c37d821852090101aad6a5356c8a24e7f4aa5bf08157cfaec8499ad562"
+R2_BUCKET = "logo"
+
+LOGO_API_KEY = "pk_c4KW1t-tToCHhirD3hPAKw"
+BASE_URL = "https://img.logo.dev"
+
+
+MAX_WORKERS = 5
+BATCH_SIZE = 500
+
+# ================= SETUP ================= #
+
+mongo = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+collection = mongo[DB_NAME][COLLECTION]
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=R2_ENDPOINT,
+    aws_access_key_id=R2_ACCESS_KEY,
+    aws_secret_access_key=R2_SECRET_KEY,
+    region_name="auto",
+)
+
+# ================= HELPERS ================= #
+
+def clean_name(name):
+    return (
+        name.replace("LIMITED", "")
+        .replace("LTD", "")
+        .replace(".", "")
+        .strip()
+    )
+
+
+def extract_symbol(doc):
+    symbol = doc.get("symbol")
+    if symbol:
+        return symbol.strip().upper()
+
+    instrument_id = doc.get("instrument_id")
+    if not instrument_id:
+        return None
+
+    if instrument_id.count(":") > 1:
+        parts = instrument_id.split(":")
+        instrument_id = f"{parts[0]}:{parts[1]}"
+
+    if ":" in instrument_id:
+        return instrument_id.split(":")[1].strip().upper()
+
+    return instrument_id.strip().upper()
+
+
+def is_valid_stock(doc):
+    name = (doc.get("name") or "").upper()
+    symbol = (doc.get("symbol") or "").upper()
+
+    blacklist = ["BOND", "BILL", "TREASURY", "GSEC", "GOVT", "SDL"]
+
+    for word in blacklist:
+        if word in name or word in symbol:
+            return False
+
+    return True
+
+
+def fetch_logo(name, theme):
+    url = f"{BASE_URL}/name/{clean_name(name)}?theme={theme}&format=png&token={LOGO_API_KEY}"
+
+    for _ in range(3):
+        try:
+            res = requests.get(url, timeout=5)
+            if res.status_code == 200:
+                return res.content
+        except:
+            pass
+        time.sleep(1)
+
+    print(f"❌ Failed {theme}: {name}")
+    return None
+
+
+def exists_in_r2(key):
+    try:
+        s3.head_object(Bucket=R2_BUCKET, Key=key)
+        return True
+    except Exception as e:
+        if "404" in str(e) or "Not Found" in str(e):
+            return False
+        print(f"⚠️ R2 error for {key}: {e}")
+        return False
+
+
+def upload(buffer, key):
+    try:
+        s3.put_object(
+            Bucket=R2_BUCKET,
+            Key=key,
+            Body=buffer,
+            ContentType="image/png",
+            CacheControl="public, max-age=31536000, immutable"
+        )
+        print(f"✅ Uploaded: {key}")
+        return True
+    except Exception as e:
+        print(f"❌ Upload failed {key}: {e}")
+        return False
+
+
+# ================= CORE ================= #
+
+def process(doc):
+    if not is_valid_stock(doc):
+        print(f"🚫 Skipped non-stock: {doc.get('symbol')}")
+        return
+
+    symbol = extract_symbol(doc)
+    name = doc.get("name")
+
+    if not symbol or not name:
+        print("⚠️ Invalid record skipped")
+        return
+
+    light_key = f"logos/{symbol}-light.png"
+    dark_key = f"logos/{symbol}-dark.png"
+
+    light_exists = exists_in_r2(light_key)
+    dark_exists = exists_in_r2(dark_key)
+
+    if light_exists and dark_exists:
+        print(f"⏩ Skipped: {symbol}")
+        return
+
+    light = None
+    dark = None
+
+    if not light_exists:
+        light = fetch_logo(name, "light")
+
+    if not dark_exists:
+        dark = fetch_logo(name, "dark")
+
+    success = False
+
+    if light and not light_exists:
+        if upload(light, light_key):
+            success = True
+
+    if dark and not dark_exists:
+        if upload(dark, dark_key):
+            success = True
+
+    if success:
+        print(f"✅ Done: {symbol}")
+    else:
+        print(f"❌ Failed: {symbol}")
+
+
+# ================= MAIN ================= #
+
+def main():
+    print("🚀 Fetching total count...")
+
+    query = {
+    "active": True,
+    "asset_class": {
+        "$regex": "^equity$",
+        "$options": "i"
+    }
+}
+
+    total = collection.count_documents(query)
+    print(f"📊 Total records: {total}")
+
+    processed = 0
+    batch_num = 1
+
+    while processed < total:
+        print(f"\n📦 Batch {batch_num} | Processing {processed} → {processed + BATCH_SIZE}")
+
+        docs = list(
+            collection.find(
+                query,
+                {
+                    "symbol": 1,
+                    "name": 1,
+                    "instrument_id": 1
+                }
+            )
+            .skip(processed)
+            .limit(BATCH_SIZE)
+        )
+
+        if not docs:
+            break
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = [executor.submit(process, doc) for doc in docs]
+
+            for _ in as_completed(futures):
+                pass
+
+        processed += len(docs)
+        batch_num += 1
+
+    print("\n🎉 All batches completed!")
+
+
+if __name__ == "__main__":
+    main()

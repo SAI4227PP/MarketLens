@@ -293,7 +293,6 @@ function formatTieredTileLabel(
   if (tier === "small" || tier === "tiny") return `{pctTiny|${pctText}}`;
   return "";
 }
-
 function getTileFill(changePct: number, bucket?: ColorBucket, neutral = "#2a2e39"): string {
   if (bucket && TILE_COLOR_BY_BUCKET[bucket]) {
     return TILE_COLOR_BY_BUCKET[bucket];
@@ -457,7 +456,8 @@ function buildTreemapData(
   hoveredSymbol: string | null,
   tokens: HeatmapThemeTokens,
   focusedSector: string | null,
-  theme: HeatmapTheme
+  theme: HeatmapTheme,
+  isLogoReady: (symbol: string) => boolean
 ): HeatmapSectorNode[] {
   const grouped = new Map<string, IndianStockHeatmapPoint[]>();
 
@@ -480,6 +480,7 @@ function buildTreemapData(
       const children: HeatmapLeafNode[] = sorted.map((item) => {
         const isActive = item.symbol === hoveredSymbol;
         const tileValue = resolveSizeWeight(item);
+        const showLogoInTile = isLogoReady(item.symbol);
 
         return {
           name: item.symbol,
@@ -502,58 +503,71 @@ function buildTreemapData(
 
               const value = Number(d.value ?? 0);
               const tier = getTileLabelTier(value, params?.rect);
-              return formatTieredTileLabel(d.symbol, d.changePct, value, true, tier);
+              return formatTieredTileLabel(d.symbol, d.changePct, value, showLogoInTile, tier);
             },
             rich: {
               logoLg: {
                 width: 30,
                 height: 30,
+                lineHeight: 30,
                 borderRadius: 15,
                 align: "center",
-                padding: [0, 0, 2, 0],
+                verticalAlign: "middle",
+                padding: [0, 0, 0, 0],
                 backgroundColor: { image: getLogoUrl(item.symbol, theme) }
               },
               logoMd: {
                 width: 22,
                 height: 22,
+                lineHeight: 22,
                 borderRadius: 11,
                 align: "center",
-                padding: [0, 0, 2, 0],
+                verticalAlign: "middle",
+                padding: [0, 0, 0, 0],
                 backgroundColor: { image: getLogoUrl(item.symbol, theme) }
               },
               logoSm: {
                 width: 16,
                 height: 16,
+                lineHeight: 16,
                 borderRadius: 8,
                 align: "center",
-                padding: [0, 0, 2, 0],
+                verticalAlign: "middle",
+                padding: [0, 0, 0, 0],
                 backgroundColor: { image: getLogoUrl(item.symbol, theme) }
               },
               logoXs: {
                 width: 12,
                 height: 12,
+                lineHeight: 12,
                 borderRadius: 6,
                 align: "center",
-                padding: [0, 0, 1, 0],
+                verticalAlign: "middle",
+                padding: [0, 0, 0, 0],
                 backgroundColor: { image: getLogoUrl(item.symbol, theme) }
               },
               tiny: {
                 fontSize: 9,
                 fontWeight: 600,
                 color: "#ffffff",
-                align: "center"
+                align: "center",
+                verticalAlign: "middle",
+                lineHeight: 11
               },
               small: {
                 fontSize: 11,
                 fontWeight: 600,
                 color: "#ffffff",
-                align: "center"
+                align: "center",
+                verticalAlign: "middle",
+                lineHeight: 13
               },
               name: {
                 fontSize: 14,
                 fontWeight: 700,
                 color: "#ffffff",
                 align: "center",
+                verticalAlign: "middle",
                 lineHeight: 18,
                 textBorderColor: "rgba(0,0,0,0.2)",
                 textBorderWidth: 0.5
@@ -562,6 +576,7 @@ function buildTreemapData(
                 fontSize: 11,
                 fontWeight: 600,
                 align: "center",
+                verticalAlign: "middle",
                 lineHeight: 14,
                 color: (params: any) => {
                   const val = params?.data?.changePct ?? 0;
@@ -572,6 +587,7 @@ function buildTreemapData(
                 fontSize: 8,
                 fontWeight: 600,
                 align: "center",
+                verticalAlign: "middle",
                 lineHeight: 10,
                 color: (params: any) => {
                   const val = params?.data?.changePct ?? 0;
@@ -796,30 +812,51 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
     return useExternalData ? (data as IndianStockHeatmapPoint[]) : livePoints;
   }, [data, livePoints, useExternalData]);
 
-  const treeCacheRef = useRef<{ key: string; value: HeatmapSectorNode[] }>({
-    key: "",
-    value: []
-  });
+  const loadedLogosRef = useRef<Set<string>>(new Set());
+  const [logoVersion, setLogoVersion] = useState(0);
 
-  const treeData = useMemo(() => {
-    const key = [
-      points.length,
-      points[0]?.updatedAt ?? points[0]?.changePct ?? "",
-      points[points.length - 1]?.updatedAt ?? points[points.length - 1]?.changePct ?? "",
-      hoveredSector ?? "",
-      hoveredSymbol ?? "",
-      selectedSector ?? "",
-      theme
-    ].join("|");
+  const isLogoReady = useCallback(
+    (symbol: string) => loadedLogosRef.current.has(`${theme}:${symbol}`),
+    [theme]
+  );
 
-    if (treeCacheRef.current.key === key) {
-      return treeCacheRef.current.value;
+  useEffect(() => {
+    const symbols = Array.from(new Set(points.map((p) => p.symbol).filter(Boolean)));
+    let cancelled = false;
+
+    for (const symbol of symbols) {
+      const key = `${theme}:${symbol}`;
+      if (loadedLogosRef.current.has(key)) continue;
+
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled) return;
+        loadedLogosRef.current.add(key);
+        setLogoVersion((v) => v + 1);
+      };
+      img.onerror = () => {
+        if (cancelled) return;
+        loadedLogosRef.current.add(key);
+      };
+      img.src = getLogoUrl(symbol, theme);
     }
 
-    const next = buildTreemapData(points, hoveredSector, hoveredSymbol, tokens, selectedSector, theme);
-    treeCacheRef.current = { key, value: next };
-    return next;
-  }, [points, hoveredSector, hoveredSymbol, selectedSector, theme, tokens]);
+    return () => {
+      cancelled = true;
+    };
+  }, [points, theme]);
+
+  const treeData = useMemo(() => {
+    return buildTreemapData(
+      points,
+      hoveredSector,
+      hoveredSymbol,
+      tokens,
+      selectedSector,
+      theme,
+      isLogoReady
+    );
+  }, [points, hoveredSector, hoveredSymbol, selectedSector, theme, tokens, isLogoReady, logoVersion]);
 
   useEffect(() => {
     if (!selectedSector) return;
@@ -853,9 +890,9 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
           animation: false,
           animationDurationUpdate: 200,
           animationEasingUpdate: "linear",
-          sort: false,
+          sort: "desc",
           leafDepth: 2,
-          squareRatio: 1.2,
+          squareRatio: 1,
           nodeGap: 1,
           top: 0,
           left: 0,
@@ -889,19 +926,24 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
                 fontSize: 9,
                 fontWeight: 600,
                 color: "#ffffff",
-                align: "center"
+                align: "center",
+                verticalAlign: "middle",
+                lineHeight: 11
               },
               small: {
                 fontSize: 11,
                 fontWeight: 600,
                 color: "#ffffff",
-                align: "center"
+                align: "center",
+                verticalAlign: "middle",
+                lineHeight: 13
               },
               name: {
                 fontSize: 14,
                 fontWeight: 700,
                 color: "#ffffff",
                 align: "center",
+                verticalAlign: "middle",
                 lineHeight: 18,
                 textBorderColor: "rgba(0,0,0,0.2)",
                 textBorderWidth: 0.5
@@ -910,6 +952,7 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
                 fontSize: 11,
                 fontWeight: 600,
                 align: "center",
+                verticalAlign: "middle",
                 lineHeight: 14,
                 color: (params: any) => {
                   const val = params?.data?.changePct ?? 0;
@@ -920,6 +963,7 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
                 fontSize: 8,
                 fontWeight: 600,
                 align: "center",
+                verticalAlign: "middle",
                 lineHeight: 10,
                 color: (params: any) => {
                   const val = params?.data?.changePct ?? 0;
@@ -927,6 +971,22 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
                 }
               }
             }
+          },
+          labelLayout: (params: any) => {
+            const data = params?.data as Partial<HeatmapLeafNode> | undefined;
+            if (!data?.symbol) return {};
+
+            const rect = params?.rect;
+            const labelRect = params?.labelRect;
+            if (!rect || !labelRect) return {};
+
+            return {
+              x: rect.x + (rect.width - labelRect.width) / 2,
+              y: rect.y + (rect.height - labelRect.height) / 2,
+              align: "center",
+              verticalAlign: "middle",
+              hideOverlap: true
+            };
           },
           emphasis: {
             disabled: true
@@ -1071,7 +1131,7 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
   return (
     <section
       aria-label="Indian stocks custom heatmap"
-      className="overflow-hidden rounded-lg border"
+      className="mx-auto w-full max-w-[1600px] overflow-hidden rounded-lg border"
       style={{ borderColor: tokens.containerBorder, background: tokens.containerBackground }}
     >
       {selectedSector && (
@@ -1102,7 +1162,8 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
         </div>
       )}
 
-      <div className="w-full" style={{ height: chartAreaHeight }}>
+      <div className="w-full flex justify-center">
+        <div className="w-full max-w-[1400px]" style={{ height: chartAreaHeight }}>
         {treeData.length === 0 ? (
           <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
             Waiting for live NSE heatmap data...
@@ -1156,6 +1217,7 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
           </div>
         )}
       </div>
+      </div>
 
       <HeatLegend tokens={tokens} />
       <div className="border-t py-2 text-center" style={{ borderColor: tokens.footerBorder, background: tokens.footerBackground }}>
@@ -1174,24 +1236,6 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
     </section>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
