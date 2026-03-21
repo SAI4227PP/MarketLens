@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -140,11 +140,58 @@ export function resolveSizeWeight(point: IndianStockHeatmapPoint): number {
   return 0;
 }
 
-export function getTileFill(changePct: number, bucket?: ColorBucket, neutral = "#2a2e39"): string {
+export function getTileFill(
+  changePct: number,
+  bucket?: ColorBucket,
+  neutral = "#2a2e39",
+  minScale?: number,
+  maxScale?: number
+): string {
   const value = Number(changePct);
   if (!Number.isFinite(value)) {
     if (bucket && TILE_COLOR_BY_BUCKET[bucket]) return TILE_COLOR_BY_BUCKET[bucket];
     return neutral;
+  }
+
+  if (value === 0) {
+    return neutral;
+  }
+
+  // Use symmetric discrete bins when scale is provided (legend/tile parity mode).
+  if (Number.isFinite(minScale) && Number.isFinite(maxScale)) {
+    const bins = 7;
+    const minValue = Number(minScale);
+    const maxValue = Number(maxScale);
+    const absMax = Math.max(Math.abs(minValue), Math.abs(maxValue));
+    const safeAbsMax = Number.isFinite(absMax) && absMax > 0 ? absMax : 1;
+    const step = (safeAbsMax * 2) / (bins - 1);
+
+    const values = Array.from({ length: bins }, (_, i) => -safeAbsMax + i * step);
+    const palette = [
+      "#f23645",
+      "#d64b5a",
+      "#8c2f39",
+      neutral,
+      "#146c5c",
+      "#1f9d85",
+      "#22ab94"
+    ];
+
+    let closestIndex = 0;
+    for (let i = 1; i < values.length; i += 1) {
+      if (Math.abs(value - values[i]) < Math.abs(value - values[closestIndex])) {
+        closestIndex = i;
+      }
+    }
+
+    // Keep neutral color only for exact zero.
+    if (value > 0 && closestIndex <= 3) {
+      closestIndex = 4;
+    } else if (value < 0 && closestIndex >= 3) {
+      closestIndex = 2;
+    }
+
+    return palette[closestIndex];
   }
 
   const NEG_EXTREME = "#f23645";
@@ -454,3 +501,4 @@ export function useNseHeatmapStream(enabled: boolean): {
   const stablePoints = useMemo(() => livePoints, [livePoints]);
   return { livePoints: stablePoints, connState };
 }
+

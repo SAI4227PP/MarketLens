@@ -5,6 +5,7 @@ import { useTheme } from "@/components/theme/ThemeProvider";
 import {
   type IndianStockHeatmapPoint,
   resolveSizeWeight,
+  getTileFill,
   useNseHeatmapStream
 } from "./canvas/heatmapStream";
 import {
@@ -20,6 +21,12 @@ interface IndianCanvasHeatmapProps {
   height?: number;
   data?: IndianStockHeatmapPoint[];
 }
+
+type ZoomTransform = {
+  x: number;
+  y: number;
+  scale: number;
+};
 
 type ThemeTokens = {
   containerBackground: string;
@@ -85,9 +92,29 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
   }
 };
 
+const MIN_SCALE = 1;
+const MAX_SCALE = 8;
+const SCALE_EPSILON = 0.0001;
+
 function formatPct(value: number): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
 }
+
+
+function createColorScale(min: number, max: number) {
+  const bins = 7;
+
+  // Ensure symmetric scale around 0
+  const absMax = Math.max(Math.abs(min), Math.abs(max));
+  const step = (absMax * 2) / (bins - 1);
+
+  const values = Array.from({ length: bins }, (_, i) => {
+    return -absMax + i * step;
+  });
+
+  return { bins, values, absMax };
+}
+
 
 function getLogoUrl(symbol: string, theme: "light" | "dark") {
   return `https://trackeatfit.me/logos/${encodeURIComponent(symbol)}-${theme}.png`;
@@ -109,7 +136,6 @@ function StockLogo({
   }, [symbol, theme]);
 
   if (logoError) {
-
     return (
       <div
         className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold"
@@ -149,13 +175,14 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   const drawCacheRef = useRef<DrawCache>(new Map());
   const rafRef = useRef<number | null>(null);
 
-  const previousSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
-  const previousSymbolsRef = useRef<string>("");
-
   const [size, setSize] = useState({ width: 0, height });
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; data: HeatmapCanvasPoint } | null>(null);
   const [selectedSector, setSelectedSector] = useState<string | null>(null);
+  const [excludedLegendBins, setExcludedLegendBins] = useState<Set<number>>(new Set());
   const [isAllHover, setIsAllHover] = useState(false);
+  const [zoomTransform, setZoomTransform] = useState<ZoomTransform>({ x: 0, y: 0, scale: 1 });
+  const zoomTransformRef = useRef<ZoomTransform>({ x: 0, y: 0, scale: 1 });
+  const dragRef = useRef({ active: false, moved: false, lastX: 0, lastY: 0 });
 
   const logoImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const failedLogosRef = useRef<Set<string>>(new Set());
@@ -170,11 +197,89 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       }));
   }, [points]);
 
-  const focusedRows = useMemo(() => {
+  const displayRows = useMemo(() => {
     if (!selectedSector) return renderRows;
     const key = selectedSector.trim().toLowerCase();
-    return renderRows.filter((row) => (row.sector ?? "").trim().toLowerCase() === key);
+    const filtered = renderRows.filter((row) => (row.sector ?? "").trim().toLowerCase() === key);
+    return filtered.length > 0 ? filtered : renderRows;
   }, [renderRows, selectedSector]);
+
+  const absScale = useMemo(() => {
+    const changes = displayRows
+      .map((row) => row.changePct)
+      .filter((value) => Number.isFinite(value))
+      .sort((a, b) => a - b);
+
+    if (changes.length === 0) return 1;
+
+    const atPercentile = (p: number) => {
+      const index = (changes.length - 1) * p;
+      const lo = Math.floor(index);
+      const hi = Math.ceil(index);
+      if (lo === hi) return changes[lo];
+      const t = index - lo;
+      return changes[lo] + (changes[hi] - changes[lo]) * t;
+    };
+
+    // Ignore extreme outliers so one spike does not stretch the entire legend.
+    const low = atPercentile(0.05);
+    const high = atPercentile(0.95);
+    const robustAbs = Math.max(Math.abs(low), Math.abs(high));
+    const clampedAbs = Math.min(Math.max(robustAbs, 1), 10);
+    return Number.isFinite(clampedAbs) && clampedAbs > 0 ? clampedAbs : 1;
+  }, [displayRows]);
+
+  const minScale = -absScale;
+  const maxScale = absScale;
+
+  const { bins, values } = useMemo(() => {
+    return createColorScale(minScale, maxScale);
+  }, [minScale, maxScale]);
+
+  const isValueInLegendSegment = useCallback((changePct: number, segmentIndex: number): boolean => {
+    if (!Number.isFinite(changePct)) return false;
+    if (segmentIndex < 0 || segmentIndex >= values.length) return false;
+
+    const lowerBound = segmentIndex === 0
+      ? Number.NEGATIVE_INFINITY
+      : (values[segmentIndex - 1] + values[segmentIndex]) / 2;
+    const upperBound = segmentIndex === values.length - 1
+      ? Number.POSITIVE_INFINITY
+      : (values[segmentIndex] + values[segmentIndex + 1]) / 2;
+
+    if (segmentIndex === values.length - 1) {
+      return changePct >= lowerBound && changePct <= upperBound;
+    }
+
+    return changePct >= lowerBound && changePct < upperBound;
+  }, [values]);
+
+  const visibleRows = useMemo(() => {
+    if (excludedLegendBins.size === 0) return displayRows;
+    return displayRows.filter((row) => {
+      for (const segmentIndex of excludedLegendBins) {
+        if (isValueInLegendSegment(row.changePct, segmentIndex)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [displayRows, excludedLegendBins, isValueInLegendSegment]);
+
+  const toggleLegendBin = useCallback((binIndex: number) => {
+    setExcludedLegendBins((prev) => {
+      const next = new Set(prev);
+      if (next.has(binIndex)) next.delete(binIndex);
+      else next.add(binIndex);
+      return next;
+    });
+  }, []);
+
+  const formatLegendValue = useCallback((val: number) => {
+    const decimals = absScale < 1 ? 2 : absScale < 5 ? 1 : 0;
+    return `${val > 0 ? "+" : ""}${val.toFixed(decimals)}%`;
+  }, [absScale]);
+
 
   useEffect(() => {
     const symbols = Array.from(new Set(renderRows.map((row) => row.symbol).filter(Boolean)));
@@ -221,7 +326,6 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   }, []);
 
   const GRID_CELL_SIZE = 24;
-
   const gridKey = useCallback((x: number, y: number) => `${x}:${y}`, []);
 
   const buildGrid = useCallback(
@@ -256,34 +360,70 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     },
     [gridKey]
   );
+
+  const setZoomInstant = useCallback((next: ZoomTransform) => {
+    zoomTransformRef.current = next;
+    setZoomTransform(next);
+  }, []);
+
+  const getSectorZoomTarget = useCallback(
+    (sectorName: string | null): ZoomTransform => {
+      if (!sectorName) return { x: 0, y: 0, scale: 1 };
+
+      const key = sectorName.trim().toLowerCase();
+      const sectorNode = sectorsRef.current.find(
+        (sector) => (sector.data.name ?? "").trim().toLowerCase() === key
+      );
+      if (!sectorNode) return { x: 0, y: 0, scale: 1 };
+
+      const sectorWidth = Math.max(sectorNode.x1 - sectorNode.x0, 1);
+      const sectorHeight = Math.max(sectorNode.y1 - sectorNode.y0, 1);
+      const scale = Math.min(size.width / sectorWidth, size.height / sectorHeight);
+      const safeScale = Number.isFinite(scale)
+        ? Math.max(MIN_SCALE, Math.min(scale, MAX_SCALE))
+        : MIN_SCALE;
+      const centerX = (sectorNode.x0 + sectorNode.x1) / 2;
+      const centerY = (sectorNode.y0 + sectorNode.y1) / 2;
+
+      return {
+        x: size.width / 2 - centerX * safeScale,
+        y: size.height / 2 - centerY * safeScale,
+        scale: safeScale
+      };
+    },
+    [size.height, size.width]
+  );
+
   const rebuildLayout = useCallback(() => {
     if (size.width <= 0 || size.height <= 0) return;
-    const tree = buildTreemap(focusedRows, size.width, size.height);
+    const tree = buildTreemap(visibleRows, size.width, size.height);
     nodesRef.current = tree.leafNodes;
     sectorsRef.current = tree.sectorNodes;
     nodeGridRef.current = buildGrid(tree.leafNodes);
     sectorGridRef.current = buildGrid(tree.sectorNodes);
-    previousSizeRef.current = { width: size.width, height: size.height };
-    previousSymbolsRef.current = focusedRows.map((row) => row.symbol).join("|");
-  }, [buildGrid, focusedRows, size.height, size.width]);
+  }, [buildGrid, size.height, size.width, visibleRows]);
 
   const redraw = useCallback(() => {
     const ctx = syncCanvasSize(size.width, size.height);
     if (!ctx) return;
 
-    if (nodesRef.current.length === 0 && focusedRows.length > 0) {
+    if (nodesRef.current.length === 0 && visibleRows.length > 0) {
       rebuildLayout();
     }
 
-    const forceFullRedraw = true;
     ctx.fillStyle = tokens.chartBackground;
     ctx.fillRect(0, 0, size.width, size.height);
+
+    const z = zoomTransformRef.current;
+    ctx.save();
+    ctx.translate(z.x, z.y);
+    ctx.scale(z.scale, z.scale);
 
     drawCacheRef.current = drawHeatmap(ctx, nodesRef.current, {
       hoveredSymbol: hoveredNodeRef.current?.data.symbol ?? null,
       hoveredSector: hoveredSectorRef.current,
       previousCache: drawCacheRef.current,
-      forceFullRedraw,
+      forceFullRedraw: true,
       textColor: tokens.textColor,
       neutralColor: tokens.neutralTileColor,
       logoImages: logoImagesRef.current,
@@ -296,11 +436,15 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       tileBorderColor: tokens.tileBorderColor,
       hoverOutlineColor: tokens.hoverOutlineColor,
       sectorHoverFillColor: tokens.sectorHoverFillColor,
-      backgroundColor: tokens.chartBackground
+      backgroundColor: tokens.chartBackground,
+      minScale,
+      maxScale
     });
+
+    ctx.restore();
   }, [
     rebuildLayout,
-    focusedRows.length,
+    visibleRows.length,
     size.height,
     size.width,
     syncCanvasSize,
@@ -314,7 +458,9 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     tokens.textColor,
     tokens.tileBorderColor,
     tokens.hoverOutlineColor,
-    tokens.sectorHoverFillColor
+    tokens.sectorHoverFillColor,
+    minScale,
+    maxScale
   ]);
 
   useEffect(() => {
@@ -325,12 +471,21 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   }, [renderRows, selectedSector]);
 
   useEffect(() => {
+    setExcludedLegendBins(new Set());
+  }, [selectedSector]);
+
+  useEffect(() => {
+    setExcludedLegendBins(new Set());
+  }, [absScale]);
+
+  useEffect(() => {
     const host = containerRef.current;
     if (!host) return;
 
     const updateSize = () => {
       const width = Math.max(Math.floor(host.clientWidth), 1);
-      setSize({ width, height });
+      const nextHeight = Math.max(Math.floor(host.clientHeight), 1);
+      setSize({ width, height: nextHeight });
     };
 
     updateSize();
@@ -355,18 +510,85 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       }
     };
   }, [rebuildLayout, redraw, logoVersion]);
+
+  useEffect(() => {
+    redraw();
+  }, [redraw, zoomTransform]);
+
+  useEffect(() => {
+    const target = getSectorZoomTarget(selectedSector);
+    setZoomInstant(target);
+  }, [getSectorZoomTarget, selectedSector, size.width, size.height, setZoomInstant]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+
+      const rect = canvas.getBoundingClientRect();
+      const mouseX = event.clientX - rect.left;
+      const mouseY = event.clientY - rect.top;
+
+      const cam = zoomTransformRef.current;
+      const zoomFactor = event.deltaY < 0 ? 1.1 : 0.9;
+      const worldX = (mouseX - cam.x) / cam.scale;
+      const worldY = (mouseY - cam.y) / cam.scale;
+
+      const newScale = Math.max(MIN_SCALE, Math.min(cam.scale * zoomFactor, MAX_SCALE));
+      const newX = mouseX - worldX * newScale;
+      const newY = mouseY - worldY * newScale;
+      const next = newScale <= MIN_SCALE + SCALE_EPSILON
+        ? { x: 0, y: 0, scale: MIN_SCALE }
+        : { x: newX, y: newY, scale: newScale };
+
+      zoomTransformRef.current = next;
+      setZoomTransform(next);
+    };
+
+    const onMouseDown = (event: MouseEvent) => {
+      const cam = zoomTransformRef.current;
+      if (cam.scale <= MIN_SCALE + SCALE_EPSILON) return;
+      dragRef.current.active = true;
+      dragRef.current.moved = false;
+      dragRef.current.lastX = event.clientX;
+      dragRef.current.lastY = event.clientY;
+    };
+
+    const onMouseUp = () => {
+      dragRef.current.active = false;
+    };
+
     const onMouseMove = (event: MouseEvent) => {
+      if (dragRef.current.active) {
+        const dx = event.clientX - dragRef.current.lastX;
+        const dy = event.clientY - dragRef.current.lastY;
+
+        if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+          dragRef.current.moved = true;
+        }
+
+        dragRef.current.lastX = event.clientX;
+        dragRef.current.lastY = event.clientY;
+
+        const cam = zoomTransformRef.current;
+        const next = { x: cam.x + dx, y: cam.y + dy, scale: cam.scale };
+        zoomTransformRef.current = next;
+        setZoomTransform(next);
+        return;
+      }
+
       const rect = canvas.getBoundingClientRect();
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
+      const z = zoomTransformRef.current;
+      const tx = (x - z.x) / z.scale;
+      const ty = (y - z.y) / z.scale;
 
       if (!nodesRef.current.length) return;
 
-      const hovered = hitTestGrid(nodeGridRef.current, x, y);
+      const hovered = hitTestGrid(nodeGridRef.current, tx, ty);
       if (hovered) {
         const changed =
           hoveredNodeRef.current?.data.symbol !== hovered.data.symbol ||
@@ -379,7 +601,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
         return;
       }
 
-      const hoveredSectorNode = hitTestGrid(sectorGridRef.current, x, y);
+      const hoveredSectorNode = hitTestGrid(sectorGridRef.current, tx, ty);
       if (hoveredSectorNode) {
         const changed = hoveredNodeRef.current !== null || hoveredSectorRef.current !== hoveredSectorNode.data.name;
         hoveredNodeRef.current = null;
@@ -397,6 +619,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     };
 
     const onMouseLeave = () => {
+      dragRef.current.active = false;
       const changed = hoveredNodeRef.current !== null || hoveredSectorRef.current !== null;
       hoveredNodeRef.current = null;
       hoveredSectorRef.current = null;
@@ -405,12 +628,20 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     };
 
     const onClick = (event: MouseEvent) => {
+      if (dragRef.current.moved) {
+        dragRef.current.moved = false;
+        return;
+      }
+
       const rect = canvas.getBoundingClientRect();
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
-      const sectorNode = hitTestGrid(sectorGridRef.current, x, y);
+      const z = zoomTransformRef.current;
+      const tx = (x - z.x) / z.scale;
+      const ty = (y - z.y) / z.scale;
+      const sectorNode = hitTestGrid(sectorGridRef.current, tx, ty);
       if (!sectorNode) return;
-      if (y > sectorNode.y0 + 18) return;
+      if (ty > sectorNode.y0 + 18) return;
 
       const next = sectorNode.data.name;
       setSelectedSector((prev) => (
@@ -421,38 +652,25 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       setHoverInfo(null);
     };
 
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mouseup", onMouseUp);
     canvas.addEventListener("mousemove", onMouseMove);
     canvas.addEventListener("click", onClick);
     canvas.addEventListener("mouseleave", onMouseLeave);
 
     return () => {
+      canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mouseup", onMouseUp);
       canvas.removeEventListener("mousemove", onMouseMove);
       canvas.removeEventListener("mouseleave", onMouseLeave);
       canvas.removeEventListener("click", onClick);
     };
   }, [hitTestGrid, redraw]);
-
-  const hoverCardPosition = useMemo(() => {
-    if (!hoverInfo) return null;
-
-    const CARD_WIDTH = 200;
-    const CARD_HEIGHT = 120;
-    const OFFSET = 12;
-
-    let left = hoverInfo.x + OFFSET;
-    let top = hoverInfo.y + OFFSET;
-
-    if (typeof window !== "undefined") {
-      if (left + CARD_WIDTH > window.innerWidth) left = hoverInfo.x - CARD_WIDTH;
-      if (top + CARD_HEIGHT > window.innerHeight) top = hoverInfo.y - CARD_HEIGHT;
-      left = Math.max(8, left);
-      top = Math.max(8, top);
-    }
-
-    return { left, top };
-  }, [hoverInfo]);
-
-  const chartAreaHeight = selectedSector ? Math.max(height - 34, 120) : height;
+  const LEGEND_HEIGHT = 44;
+  const SECTOR_HEADER_HEIGHT = 34;
+  const panelHeight = Math.max(height - (selectedSector ? SECTOR_HEADER_HEIGHT : 0), 120);
 
   return (
     <section
@@ -472,7 +690,12 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
           <button
             type="button"
             className="inline-flex items-center gap-1 opacity-90 transition-colors hover:opacity-100"
-            onClick={() => setSelectedSector(null)}
+            onClick={() => {
+              setSelectedSector(null);
+              hoveredNodeRef.current = null;
+              hoveredSectorRef.current = null;
+              setHoverInfo(null);
+            }}
             onMouseEnter={() => setIsAllHover(true)}
             onMouseLeave={() => setIsAllHover(false)}
             style={{ color: isAllHover ? tokens.hoverOutlineColor : tokens.textColor }}
@@ -485,57 +708,115 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
           <span className="font-medium">{selectedSector}</span>
         </div>
       )}
+      <div className="flex w-full flex-col h-full">
+        <div className="flex flex-col w-full" style={{ height: panelHeight }}>
 
-
-      <div ref={containerRef} className="relative w-full" style={{ height: chartAreaHeight }}>
-        {focusedRows.length === 0 ? (
-          <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
-            Waiting for live NSE heatmap data...
-          </div>
-        ) : (
-          <canvas ref={canvasRef} className="block h-full w-full" style={{ cursor: "pointer" }} />
-        )}
-
-        {hoverInfo && (
+          {/* HEATMAP AREA */}
           <div
-            className="pointer-events-none absolute bottom-5 left-1/2 z-[1000] flex items-center gap-6 rounded-xl border px-6 py-4 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+            ref={containerRef}
+            className="relative w-full flex-1 overflow-hidden"
+          >
+            {displayRows.length === 0 ? (
+              <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
+                Waiting for live NSE heatmap data...
+              </div>
+            ) : visibleRows.length === 0 ? (
+              <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
+                No stocks match selected legend filters.
+              </div>
+            ) : (
+              <canvas
+                ref={canvasRef}
+                className="block w-full h-full"
+                style={{ cursor: "pointer" }}
+              />
+            )}
+
+            {/* Tooltip stays above */}
+            {hoverInfo && (
+              <div className="pointer-events-none absolute bottom-5 left-1/2 z-[1000] -translate-x-1/2">
+                <div
+                  className="flex items-center gap-6 rounded-xl border px-6 py-4 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
+                  style={{
+                    minWidth: 280,
+                    borderColor: tokens.tooltipBorder,
+                    background: tokens.tooltipBackground,
+                    color: tokens.tooltipText
+                  }}
+                >
+                  <div className="flex items-center gap-3">
+                    <StockLogo symbol={hoverInfo.data.symbol} theme={theme} background={tokens.tooltipAvatarBackground} />
+                    <div className="text-sm font-semibold">{hoverInfo.data.symbol}</div>
+                  </div>
+                  <div className="text-sm">
+                    <div className="font-semibold">
+                      &#8377; {Number.isFinite(hoverInfo.data.last) ? hoverInfo.data.last.toFixed(2) : "-"}
+                    </div>
+                    <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>PRICE</div>
+                  </div>
+                  <div className="text-sm">
+                    <div className="font-semibold">{Number.isFinite(hoverInfo.data.value) ? hoverInfo.data.value.toFixed(2) : "-"}</div>
+                    <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>SIZE WEIGHT</div>
+                  </div>
+                  <div className="text-sm">
+                    <div className={hoverInfo.data.changePct >= 0 ? "text-green-500 font-semibold" : "text-red-500 font-semibold"}>
+                      {formatPct(hoverInfo.data.changePct)}
+                    </div>
+                    <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>CHANGE %</div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* FIXED LEGEND */}
+          <div
+            className="w-full shrink-0 px-3 py-2 border-t"
             style={{
-              transform: "translateX(-50%)",
-              minWidth: 280,
-              borderColor: tokens.tooltipBorder,
-              background: tokens.tooltipBackground,
-              color: tokens.tooltipText
+              height: LEGEND_HEIGHT,
+              background: tokens.chartBackground,
+              borderColor: tokens.containerBorder
             }}
           >
-            <div className="flex items-center gap-3">
-              <StockLogo symbol={hoverInfo.data.symbol} theme={theme} background={tokens.tooltipAvatarBackground} />
-              <div className="text-sm font-semibold">{hoverInfo.data.symbol}</div>
-            </div>
-            <div className="text-sm">
-              <div className="font-semibold">
-                &#8377; {Number.isFinite(hoverInfo.data.last) ? hoverInfo.data.last.toFixed(2) : "-"}
+            <div className="w-[360px] max-w-[62%]" data-bins={bins}>
+              <div
+                className="flex justify-between text-[11px]"
+                style={{ color: theme === "dark" ? "#B2B5BE" : "#787b86" }}
+              >
+                {values.map((val, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => toggleLegendBin(i)}
+                    className="transition-opacity"
+                    style={{ opacity: excludedLegendBins.has(i) ? 0.35 : 1 }}
+                  >
+                    {formatLegendValue(val)}
+                  </button>
+                ))}
               </div>
-              <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>PRICE</div>
-            </div>
-            <div className="text-sm">
-              <div className="font-semibold">{Number.isFinite(hoverInfo.data.value) ? hoverInfo.data.value.toFixed(2) : "-"}</div>
-              <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>SIZE WEIGHT</div>
-            </div>
-            <div className="text-sm">
-              <div className={hoverInfo.data.changePct >= 0 ? "text-green-500 font-semibold" : "text-red-500 font-semibold"}>
-                {formatPct(hoverInfo.data.changePct)}
+
+              <div className="mt-[6px] flex h-[6px] w-full gap-[2px]">
+                {values.map((val, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => toggleLegendBin(i)}
+                    className={i === 0 ? "flex-1 rounded-l-[2px] transition-opacity" : i === values.length - 1 ? "flex-1 rounded-r-[2px] transition-opacity" : "flex-1 transition-opacity"}
+                    style={{
+                      background: getTileFill(val, undefined, "#2A2E39", minScale, maxScale),
+                      opacity: excludedLegendBins.has(i) ? 0.35 : 1
+                    }}
+                    aria-label={`Toggle legend segment ${formatLegendValue(val)}`}
+                  />
+                ))}
               </div>
-              <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>CHANGE %</div>
             </div>
           </div>
-        )}
+        </div>
       </div>
     </section>
   );
 }
-
-
-
-
 
 

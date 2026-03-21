@@ -42,6 +42,8 @@ type DrawOptions = {
   sectorHoverFillColor?: string;
   backgroundColor?: string;
   sectorBorderWidth?: number;
+  minScale?: number;
+  maxScale?: number;
 };
 
 type TierStyle = {
@@ -587,9 +589,9 @@ export function drawHeatmap(
   for (const node of nodes) {
     const symbol = node.data.symbol;
     const hovered = options.hoveredSymbol === symbol;
-    const baseColor = getTileFill(node.data.changePct, node.data.colorBucket, options.neutralColor ?? "#2a2e39");
-    const sectorBias = Number(node.data.sectorAvgChange ?? 0) * 0.1;
-    const color = applySectorBias(baseColor, sectorBias);
+    const minScale = Number.isFinite(options.minScale) ? (options.minScale as number) : -3;
+    const maxScale = Number.isFinite(options.maxScale) ? (options.maxScale as number) : 3;
+    const color = getTileFill(node.data.changePct, node.data.colorBucket, options.neutralColor ?? "#2a2e39", minScale, maxScale);
 
     const current: DrawCacheRecord = {
       x0: node.x0,
@@ -661,6 +663,12 @@ export function drawHeatmap(
   drawSectorOverlays(ctx, options);
   return nextCache;
 }
+
+
+
+
+
+
 
 
 
