@@ -1,4 +1,4 @@
-import {
+﻿import {
   hierarchy,
   treemap,
   treemapSquarify,
@@ -112,6 +112,8 @@ export function buildTreemap(
     return { leafNodes: [], sectorNodes: [] };
   }
 
+  const stockHeaderHeight = sectors.length === 1 ? 0 : STOCK_HEADER_HEIGHT;
+
   const sectorLookup = new Map(sectors.map((sector) => [sector.name, sector]));
 
   const sectorRoot = hierarchy<SectorLayoutRoot | SectorLayoutNode>({
@@ -149,7 +151,7 @@ export function buildTreemap(
 
     const sectorWidth = Math.max(sectorNode.x1 - sectorNode.x0, 0);
     const sectorHeight = Math.max(sectorNode.y1 - sectorNode.y0, 0);
-    const stockRootHeight = Math.max(sectorHeight - STOCK_HEADER_HEIGHT, 0);
+    const stockRootHeight = Math.max(sectorHeight - stockHeaderHeight, 0);
     if (sectorWidth <= 0 || stockRootHeight <= 0) continue;
 
     const stockRoot = hierarchy<StockLayoutRoot | HeatmapCanvasPoint>({
@@ -174,11 +176,12 @@ export function buildTreemap(
     for (const leaf of stockRoot.leaves() as HeatmapCanvasNode[]) {
       leaf.x0 += sectorNode.x0;
       leaf.x1 += sectorNode.x0;
-      leaf.y0 += sectorNode.y0 + STOCK_HEADER_HEIGHT;
-      leaf.y1 += sectorNode.y0 + STOCK_HEADER_HEIGHT;
+      leaf.y0 += sectorNode.y0 + stockHeaderHeight;
+      leaf.y1 += sectorNode.y0 + stockHeaderHeight;
       leafNodes.push(leaf);
     }
   }
 
   return { leafNodes, sectorNodes };
 }
+

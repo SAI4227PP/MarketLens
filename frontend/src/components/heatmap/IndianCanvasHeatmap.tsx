@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
@@ -14,6 +14,7 @@ import {
   type HeatmapSectorNode
 } from "./canvas/treemap";
 import { drawHeatmap, type DrawCache } from "./canvas/draw";
+import { ChevronLeft } from "lucide-react";
 
 interface IndianCanvasHeatmapProps {
   height?: number;
@@ -108,6 +109,7 @@ function StockLogo({
   }, [symbol, theme]);
 
   if (logoError) {
+
     return (
       <div
         className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold"
@@ -152,6 +154,8 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
 
   const [size, setSize] = useState({ width: 0, height });
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; data: HeatmapCanvasPoint } | null>(null);
+  const [selectedSector, setSelectedSector] = useState<string | null>(null);
+  const [isAllHover, setIsAllHover] = useState(false);
 
   const logoImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const failedLogosRef = useRef<Set<string>>(new Set());
@@ -165,6 +169,12 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
         value: Math.max(resolveSizeWeight(row), 0.00001)
       }));
   }, [points]);
+
+  const focusedRows = useMemo(() => {
+    if (!selectedSector) return renderRows;
+    const key = selectedSector.trim().toLowerCase();
+    return renderRows.filter((row) => (row.sector ?? "").trim().toLowerCase() === key);
+  }, [renderRows, selectedSector]);
 
   useEffect(() => {
     const symbols = Array.from(new Set(renderRows.map((row) => row.symbol).filter(Boolean)));
@@ -248,20 +258,20 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   );
   const rebuildLayout = useCallback(() => {
     if (size.width <= 0 || size.height <= 0) return;
-    const tree = buildTreemap(renderRows, size.width, size.height);
+    const tree = buildTreemap(focusedRows, size.width, size.height);
     nodesRef.current = tree.leafNodes;
     sectorsRef.current = tree.sectorNodes;
     nodeGridRef.current = buildGrid(tree.leafNodes);
     sectorGridRef.current = buildGrid(tree.sectorNodes);
     previousSizeRef.current = { width: size.width, height: size.height };
-    previousSymbolsRef.current = renderRows.map((row) => row.symbol).join("|");
-  }, [buildGrid, renderRows, size.height, size.width]);
+    previousSymbolsRef.current = focusedRows.map((row) => row.symbol).join("|");
+  }, [buildGrid, focusedRows, size.height, size.width]);
 
   const redraw = useCallback(() => {
     const ctx = syncCanvasSize(size.width, size.height);
     if (!ctx) return;
 
-    if (nodesRef.current.length === 0 && renderRows.length > 0) {
+    if (nodesRef.current.length === 0 && focusedRows.length > 0) {
       rebuildLayout();
     }
 
@@ -290,7 +300,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     });
   }, [
     rebuildLayout,
-    renderRows.length,
+    focusedRows.length,
     size.height,
     size.width,
     syncCanvasSize,
@@ -306,6 +316,13 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     tokens.hoverOutlineColor,
     tokens.sectorHoverFillColor
   ]);
+
+  useEffect(() => {
+    if (!selectedSector) return;
+    const key = selectedSector.trim().toLowerCase();
+    const exists = renderRows.some((row) => (row.sector ?? "").trim().toLowerCase() === key);
+    if (!exists) setSelectedSector(null);
+  }, [renderRows, selectedSector]);
 
   useEffect(() => {
     const host = containerRef.current;
@@ -353,10 +370,10 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       if (hovered) {
         const changed =
           hoveredNodeRef.current?.data.symbol !== hovered.data.symbol ||
-          hoveredSectorRef.current !== (hovered.data.sector ?? null);
+          hoveredSectorRef.current !== ((hovered.data.sector ?? "").trim() || null);
 
         hoveredNodeRef.current = hovered;
-        hoveredSectorRef.current = hovered.data.sector ?? null;
+        hoveredSectorRef.current = ((hovered.data.sector ?? "").trim() || null);
         setHoverInfo({ x: event.clientX, y: event.clientY, data: hovered.data });
         if (changed) redraw();
         return;
@@ -387,12 +404,31 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       if (changed) redraw();
     };
 
+    const onClick = (event: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const sectorNode = hitTestGrid(sectorGridRef.current, x, y);
+      if (!sectorNode) return;
+      if (y > sectorNode.y0 + 18) return;
+
+      const next = sectorNode.data.name;
+      setSelectedSector((prev) => (
+        prev && prev.trim().toLowerCase() === next.trim().toLowerCase() ? null : next
+      ));
+      hoveredNodeRef.current = null;
+      hoveredSectorRef.current = next;
+      setHoverInfo(null);
+    };
+
     canvas.addEventListener("mousemove", onMouseMove);
+    canvas.addEventListener("click", onClick);
     canvas.addEventListener("mouseleave", onMouseLeave);
 
     return () => {
       canvas.removeEventListener("mousemove", onMouseMove);
       canvas.removeEventListener("mouseleave", onMouseLeave);
+      canvas.removeEventListener("click", onClick);
     };
   }, [hitTestGrid, redraw]);
 
@@ -416,14 +452,43 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     return { left, top };
   }, [hoverInfo]);
 
+  const chartAreaHeight = selectedSector ? Math.max(height - 34, 120) : height;
+
   return (
     <section
       aria-label="Indian stocks canvas heatmap"
       className="mx-auto w-full max-w-[1600px] overflow-hidden rounded-lg border"
       style={{ borderColor: tokens.containerBorder, background: tokens.containerBackground }}
     >
-      <div ref={containerRef} className="relative w-full" style={{ height }}>
-        {renderRows.length === 0 ? (
+      {selectedSector && (
+        <div
+          className="flex h-[34px] items-center gap-2 px-3 text-sm"
+          style={{
+            borderBottom: `1px solid ${tokens.containerBorder}`,
+            color: tokens.textColor,
+            background: tokens.chartBackground
+          }}
+        >
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 opacity-90 transition-colors hover:opacity-100"
+            onClick={() => setSelectedSector(null)}
+            onMouseEnter={() => setIsAllHover(true)}
+            onMouseLeave={() => setIsAllHover(false)}
+            style={{ color: isAllHover ? tokens.hoverOutlineColor : tokens.textColor }}
+            aria-label="Back to all sectors"
+          >
+            <ChevronLeft size={16} strokeWidth={2.5} aria-hidden="true" />
+            <span>All</span>
+          </button>
+          <span className="opacity-60">•</span>
+          <span className="font-medium">{selectedSector}</span>
+        </div>
+      )}
+
+
+      <div ref={containerRef} className="relative w-full" style={{ height: chartAreaHeight }}>
+        {focusedRows.length === 0 ? (
           <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
             Waiting for live NSE heatmap data...
           </div>
@@ -468,12 +533,6 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     </section>
   );
 }
-
-
-
-
-
-
 
 
 

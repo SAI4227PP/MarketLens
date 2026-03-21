@@ -1,4 +1,4 @@
-import { getTileFill } from "./heatmapStream";
+﻿import { getTileFill } from "./heatmapStream";
 import type { HeatmapCanvasNode, HeatmapSectorNode } from "./treemap";
 
 export type DrawCacheRecord = {
@@ -91,6 +91,7 @@ const TIER_STYLE: Record<Exclude<TileLabelTier, "hidden">, TierStyle> = {
 };
 
 const HEADER_HEIGHT = 18;
+const SECTOR_RADIUS = 12;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
@@ -202,6 +203,33 @@ function formatSectorName(name: string): string {
   return map[name] || name;
 }
 
+function normalizeSectorLabel(name: string): string {
+  return name.replace(/\s*>+\s*$/g, "").trim();
+}
+
+function normalizeSectorKey(name?: string | null): string {
+  return normalizeSectorLabel(name ?? "");
+}
+
+function drawHeaderChevron(
+  ctx: CanvasRenderingContext2D,
+  centerX: number,
+  centerY: number,
+  color: string
+) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.8;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.moveTo(centerX - 3, centerY - 4);
+  ctx.lineTo(centerX + 1, centerY);
+  ctx.lineTo(centerX - 3, centerY + 4);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function smartShorten(name: string): string {
   if (name.length < 18) return name;
   return name
@@ -256,7 +284,7 @@ function drawStackedContent(
   }
 }
 
-function strokeRoundedRect(
+function traceRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -265,7 +293,6 @@ function strokeRoundedRect(
   radius: number
 ) {
   const safeRadius = Math.max(0, Math.min(radius, width / 2, height / 2));
-  ctx.beginPath();
   ctx.moveTo(x + safeRadius, y);
   ctx.lineTo(x + width - safeRadius, y);
   ctx.arcTo(x + width, y, x + width, y + safeRadius, safeRadius);
@@ -276,11 +303,12 @@ function strokeRoundedRect(
   ctx.lineTo(x, y + safeRadius);
   ctx.arcTo(x, y, x + safeRadius, y, safeRadius);
   ctx.closePath();
-  ctx.stroke();
 }
+
 function drawSectorOverlays(ctx: CanvasRenderingContext2D, options: DrawOptions) {
   const sectors = options.sectorNodes ?? [];
   if (sectors.length === 0) return;
+  const showSectorHeader = sectors.length > 1;
 
   for (const sector of sectors) {
     const x = sector.x0;
@@ -289,22 +317,40 @@ function drawSectorOverlays(ctx: CanvasRenderingContext2D, options: DrawOptions)
     const height = sector.y1 - sector.y0;
 
     if (width < 36 || height < 22) continue;
+    const isHoveredSector = normalizeSectorKey(options.hoveredSector) === normalizeSectorKey(sector.data.name);
+    ctx.beginPath();
+    traceRoundedRect(
+      ctx,
+      x + 0.5,
+      y + 0.5,
+      Math.max(width - 1, 0),
+      Math.max(height - 1, 0),
+      SECTOR_RADIUS
+    );
+    ctx.strokeStyle = isHoveredSector
+      ? options.hoverOutlineColor ?? "#3b82f6"
+      : options.sectorBorderColor ?? "transparent";
+    ctx.lineWidth = isHoveredSector ? 2 : 1;
+    ctx.stroke();
 
+    if (!showSectorHeader) continue;
 
-    const isHoveredSector = options.hoveredSector === sector.data.name;
-    ctx.strokeStyle = isHoveredSector ? options.hoverOutlineColor ?? "#3b82f6" : options.sectorBorderColor ?? "#000000";
-    ctx.lineWidth = isHoveredSector ? 2 : options.sectorBorderWidth ?? 1;
-    if (isHoveredSector) {
-      strokeRoundedRect(ctx, x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0), 8);
-    } else {
-      ctx.strokeRect(x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0));
-    }
 
     const headerHeight = HEADER_HEIGHT;
     ctx.fillStyle = isHoveredSector
       ? options.sectorHeaderHoverBg ?? options.hoverOutlineColor ?? "#3b82f6"
       : options.sectorHeaderBg ?? "#0b1220";
-    ctx.fillRect(x, y, Math.max(width, 0), Math.max(headerHeight, 0));
+    if (isHoveredSector) {
+      // Keep header fill inside rounded corners so hover border shape stays visible.
+      ctx.save();
+      ctx.beginPath();
+      traceRoundedRect(ctx, x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0), SECTOR_RADIUS);
+      ctx.clip();
+      ctx.fillRect(x, y, Math.max(width, 0), Math.max(headerHeight, 0));
+      ctx.restore();
+    } else {
+      ctx.fillRect(x, y, Math.max(width, 0), Math.max(headerHeight, 0));
+    }
 
     if (width < 60) continue;
 
@@ -312,25 +358,27 @@ function drawSectorOverlays(ctx: CanvasRenderingContext2D, options: DrawOptions)
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.font = "500 11px Inter, system-ui, sans-serif";
+    const normalizedName = normalizeSectorLabel(sector.data.name);
+    const formatted = formatSectorName(normalizedName);
+    const chevronSpace = 14;
+    const maxWidth = Math.max(width - 10 - chevronSpace, 0);
 
-    const formatted = formatSectorName(sector.data.name);
-    const title = `${formatted} >`;
-    const maxWidth = Math.max(width - 10, 0);
-
-    let fittedTitle = title;
+    let fittedTitle = formatted;
 
     // aggressive shorten if too long
-    if (ctx.measureText(title).width > maxWidth) {
-      fittedTitle = formatSectorName(sector.data.name);
+    if (ctx.measureText(fittedTitle).width > maxWidth) {
+      fittedTitle = smartShorten(normalizedName);
     }
 
-    if (ctx.measureText(`${fittedTitle} >`).width > maxWidth) {
-      fittedTitle = smartShorten(sector.data.name);
-    }
+    // fallback ellipsis; chevron is rendered as icon, not text suffix
+    fittedTitle = ellipsizeText(ctx, fittedTitle, maxWidth);
+    const textX = x + 6;
+    const textY = y + headerHeight / 2 + 0.5;
+    ctx.fillText(fittedTitle, textX, textY, maxWidth);
 
-    // fallback ellipsis
-    fittedTitle = ellipsizeText(ctx, `${fittedTitle} >`, maxWidth);
-    ctx.fillText(fittedTitle, x + 6, y + headerHeight / 2 + 0.5, width - 12);
+    const textWidth = ctx.measureText(fittedTitle).width;
+    const chevronX = Math.min(textX + textWidth + 8, x + width - 8);
+    drawHeaderChevron(ctx, chevronX, y + headerHeight / 2 + 0.5, options.sectorTextColor ?? "#d1d4dc");
   }
 }
 
@@ -345,11 +393,16 @@ function drawSectorBackgrounds(ctx: CanvasRenderingContext2D, options: DrawOptio
     const height = sector.y1 - sector.y0;
     if (width <= 0 || height <= 0) continue;
 
-    const isHoveredSector = options.hoveredSector === sector.data.name;
+    const isHoveredSector = normalizeSectorKey(options.hoveredSector) === normalizeSectorKey(sector.data.name);
+    ctx.save();
+    ctx.beginPath();
+    traceRoundedRect(ctx, x + 0.5, y + 0.5, Math.max(width - 1, 0), Math.max(height - 1, 0), SECTOR_RADIUS);
+    ctx.clip();
     ctx.fillStyle = isHoveredSector
       ? options.sectorHoverFillColor ?? "rgba(59,130,246,0.08)"
       : options.backgroundColor ?? "#0b0f14";
     ctx.fillRect(x, y, width, height);
+    ctx.restore();
   }
 }
 function drawTile(
@@ -568,6 +621,22 @@ export function drawHeatmap(
         const clearH = Math.max(previous?.y1 ?? current.y1, current.y1) - clearY + 3;
         ctx.clearRect(clearX, clearY, clearW, clearH);
       }
+      const sectorNode = (options.sectorNodes ?? []).find((sector) =>
+        node.x0 >= sector.x0 && node.x1 <= sector.x1 && node.y0 >= sector.y0 && node.y1 <= sector.y1
+      );
+      if (sectorNode) {
+        ctx.save();
+        ctx.beginPath();
+        traceRoundedRect(
+          ctx,
+          sectorNode.x0 + 0.5,
+          sectorNode.y0 + 0.5,
+          Math.max(sectorNode.x1 - sectorNode.x0 - 1, 0),
+          Math.max(sectorNode.y1 - sectorNode.y0 - 1, 0),
+          SECTOR_RADIUS
+        );
+        ctx.clip();
+      }
 
       drawTile(
         ctx,
@@ -580,6 +649,10 @@ export function drawHeatmap(
         options.tileBorderColor ?? "#1e293b",
         options.hoverOutlineColor ?? "#3b82f6"
       );
+
+      if (sectorNode) {
+        ctx.restore();
+      }
     }
 
     nextCache.set(symbol, current);
@@ -588,27 +661,6 @@ export function drawHeatmap(
   drawSectorOverlays(ctx, options);
   return nextCache;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
