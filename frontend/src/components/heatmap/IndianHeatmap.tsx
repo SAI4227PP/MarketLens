@@ -24,7 +24,8 @@ export interface IndianStockHeatmapPoint {
   name: string;
   sector: string;
   industry?: string;
-  marketCap: number;
+  marketCap?: number;
+  sizeWeight?: number;
   last: number;
   changePct: number;
   colorBucket?: ColorBucket;
@@ -41,6 +42,7 @@ type WsTile = {
   industry?: string;
   last_price?: number;
   p_change?: number;
+  market_cap?: number;
   size_weight?: number;
   color_bucket?: ColorBucket;
   updated_at?: number;
@@ -101,6 +103,7 @@ type HeatmapLeafNode = {
   changePct: number;
   colorBucket?: ColorBucket;
   updatedAt?: number;
+  label?: any;
   itemStyle: {
     color: string;
     borderColor: string;
@@ -132,6 +135,9 @@ const TILE_COLOR_BY_BUCKET: Record<string, string> = {
 
 type HeatmapTheme = "light" | "dark";
 
+const getLogoUrl = (symbol: string, theme: HeatmapTheme = "light") => {
+  return `https://trackeatfit.me/logos/${encodeURIComponent(symbol)}-${theme}.png`;
+};
 type HeatmapThemeTokens = {
   chartBackground: string;
   containerBackground: string;
@@ -214,6 +220,16 @@ const HEATMAP_THEME: Record<HeatmapTheme, HeatmapThemeTokens> = {
   }
 };
 
+function resolveSizeWeight(point: IndianStockHeatmapPoint): number {
+  const explicitWeight = Number(point.sizeWeight);
+  if (Number.isFinite(explicitWeight) && explicitWeight > 0) return explicitWeight;
+
+  const fallbackMarketCap = Number(point.marketCap);
+  if (Number.isFinite(fallbackMarketCap) && fallbackMarketCap > 0) return fallbackMarketCap;
+
+  return 1;
+}
+
 function normalizeSectorName(raw?: string): string {
   const cleaned = (raw ?? "").replace(/\s+/g, " ").trim();
   return cleaned.length > 0 ? cleaned : "Others";
@@ -221,6 +237,61 @@ function normalizeSectorName(raw?: string): string {
 
 function formatPct(value: number): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+type TileLabelTier = "large" | "medium" | "small" | "tiny" | "nano" | "hidden";
+
+function getTileLabelTierByArea(area: number): TileLabelTier {
+  if (!Number.isFinite(area) || area <= 0) return "hidden";
+  if (area < 120) return "hidden";
+  if (area < 300) return "nano";
+  if (area < 850) return "tiny";
+  if (area < 1800) return "small";
+  if (area < 3800) return "medium";
+  return "large";
+}
+
+function getTileLabelTier(value: number, rect?: { width?: number; height?: number }): TileLabelTier {
+  const width = Number(rect?.width ?? 0);
+  const height = Number(rect?.height ?? 0);
+  const area = width * height;
+
+  if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    return getTileLabelTierByArea(area);
+  }
+
+  if (!Number.isFinite(value) || value < 0.0005) return "hidden";
+  if (value < 0.002) return "nano";
+  if (value < 0.006) return "tiny";
+  if (value < 0.015) return "small";
+  if (value < 0.06) return "medium";
+  return "large";
+}
+
+function formatTieredTileLabel(
+  symbol: string,
+  changePct: number,
+  value: number,
+  withLogo: boolean,
+  tierOverride?: TileLabelTier
+): string {
+  const tier = tierOverride ?? getTileLabelTier(value);
+  if (tier === "hidden") return "";
+
+  const symbolText = symbol.toUpperCase();
+  const pctText = formatPct(changePct);
+
+  if (withLogo) {
+    if (tier === "large") return `{logoLg| }\n{name|${symbolText}}\n{pct|${pctText}}`;
+    if (tier === "medium") return `{logoMd| }\n{name|${symbolText}}\n{pct|${pctText}}`;
+    if (tier === "small") return `{logoSm| }\n{name|${symbolText}}\n{pct|${pctText}}`;
+    if (tier === "tiny") return `{logoXs| }\n{pctTiny|${pctText}}`;
+    return `{logoXs| }`;
+  }
+
+  if (tier === "large" || tier === "medium") return `{name|${symbolText}}\n{pct|${pctText}}`;
+  if (tier === "small" || tier === "tiny") return `{pctTiny|${pctText}}`;
+  return "";
 }
 
 function getTileFill(changePct: number, bucket?: ColorBucket, neutral = "#2a2e39"): string {
@@ -310,7 +381,8 @@ function toPointsFromWs(payload: WsEnvelope): IndianStockHeatmapPoint[] {
         name: tile.symbol ?? "UNKNOWN",
         sector: sectorName,
         industry: tile.industry,
-        marketCap: Math.max(Number(tile.size_weight ?? 0), 0.00001),
+        marketCap: Number.isFinite(Number(tile.market_cap)) ? Number(tile.market_cap) : undefined,
+        sizeWeight: Math.max(Number(tile.size_weight ?? 0), 0.00001),
         last: Number(tile.last_price ?? 0),
         changePct: Number(tile.p_change ?? 0),
         colorBucket: tile.color_bucket,
@@ -384,7 +456,8 @@ function buildTreemapData(
   hoveredSector: string | null,
   hoveredSymbol: string | null,
   tokens: HeatmapThemeTokens,
-  focusedSector: string | null
+  focusedSector: string | null,
+  theme: HeatmapTheme
 ): HeatmapSectorNode[] {
   const grouped = new Map<string, IndianStockHeatmapPoint[]>();
 
@@ -402,10 +475,12 @@ function buildTreemapData(
 
   return scopedEntries
     .map(([sector, items]) => {
-      const filtered = items.filter((i) => i.marketCap > MIN_WEIGHT);
-      const sorted = [...filtered].sort((a, b) => b.marketCap - a.marketCap);
+      const filtered = items.filter((i) => resolveSizeWeight(i) > MIN_WEIGHT);
+      const sorted = [...filtered].sort((a, b) => resolveSizeWeight(b) - resolveSizeWeight(a));
       const children: HeatmapLeafNode[] = sorted.map((item) => {
         const isActive = item.symbol === hoveredSymbol;
+        const tileValue = resolveSizeWeight(item);
+
         return {
           name: item.symbol,
           symbol: item.symbol,
@@ -415,7 +490,96 @@ function buildTreemapData(
           changePct: item.changePct,
           colorBucket: item.colorBucket,
           updatedAt: item.updatedAt,
-          value: item.marketCap,
+          value: tileValue,
+          label: {
+            position: "inside",
+            align: "center",
+            verticalAlign: "middle",
+            padding: [0, 0],
+            formatter: (params: any) => {
+              const d = params?.data as HeatmapLeafNode | undefined;
+              if (!d?.symbol) return "";
+
+              const value = Number(d.value ?? 0);
+              const tier = getTileLabelTier(value, params?.rect);
+              return formatTieredTileLabel(d.symbol, d.changePct, value, true, tier);
+            },
+            rich: {
+              logoLg: {
+                width: 30,
+                height: 30,
+                borderRadius: 15,
+                align: "center",
+                padding: [0, 0, 2, 0],
+                backgroundColor: { image: getLogoUrl(item.symbol, theme) }
+              },
+              logoMd: {
+                width: 22,
+                height: 22,
+                borderRadius: 11,
+                align: "center",
+                padding: [0, 0, 2, 0],
+                backgroundColor: { image: getLogoUrl(item.symbol, theme) }
+              },
+              logoSm: {
+                width: 16,
+                height: 16,
+                borderRadius: 8,
+                align: "center",
+                padding: [0, 0, 2, 0],
+                backgroundColor: { image: getLogoUrl(item.symbol, theme) }
+              },
+              logoXs: {
+                width: 12,
+                height: 12,
+                borderRadius: 6,
+                align: "center",
+                padding: [0, 0, 1, 0],
+                backgroundColor: { image: getLogoUrl(item.symbol, theme) }
+              },
+              tiny: {
+                fontSize: 9,
+                fontWeight: 600,
+                color: "#ffffff",
+                align: "center"
+              },
+              small: {
+                fontSize: 11,
+                fontWeight: 600,
+                color: "#ffffff",
+                align: "center"
+              },
+              name: {
+                fontSize: 14,
+                fontWeight: 700,
+                color: "#ffffff",
+                align: "center",
+                lineHeight: 18,
+                textBorderColor: "rgba(0,0,0,0.2)",
+                textBorderWidth: 0.5
+              },
+              pct: {
+                fontSize: 11,
+                fontWeight: 600,
+                align: "center",
+                lineHeight: 14,
+                color: (params: any) => {
+                  const val = params?.data?.changePct ?? 0;
+                  return val >= 0 ? "#22ab94" : "#f23645";
+                }
+              },
+              pctTiny: {
+                fontSize: 8,
+                fontWeight: 600,
+                align: "center",
+                lineHeight: 10,
+                color: (params: any) => {
+                  const val = params?.data?.changePct ?? 0;
+                  return val >= 0 ? "#22ab94" : "#f23645";
+                }
+              }
+            }
+          },
           itemStyle: {
             color: getTileFill(item.changePct, item.colorBucket, tokens.neutralTileColor),
             borderColor: isActive ? "#2962ff" : tokens.leafBorderDefault,
@@ -468,6 +632,41 @@ function HeatLegend({ tokens }: { tokens: HeatmapThemeTokens }) {
   );
 }
 
+function StockLogo({
+  symbol,
+  theme,
+  background
+}: {
+  symbol: string;
+  theme: HeatmapTheme;
+  background: string;
+}) {
+  const [logoError, setLogoError] = useState(false);
+
+  useEffect(() => {
+    setLogoError(false);
+  }, [symbol, theme]);
+
+  if (logoError) {
+    return (
+      <div
+        className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold"
+        style={{ background }}
+      >
+        {symbol.slice(0, 2)}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={getLogoUrl(symbol, theme)}
+      alt={`${symbol} logo`}
+      className="h-8 w-8 rounded-full object-cover"
+      onError={() => setLogoError(true)}
+    />
+  );
+}
 function useNseHeatmapStream(enabled: boolean) {
   const [livePoints, setLivePoints] = useState<IndianStockHeatmapPoint[]>([]);
   const [connState, setConnState] = useState<ConnectionState>("connecting");
@@ -617,7 +816,7 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
       return treeCacheRef.current.value;
     }
 
-    const next = buildTreemapData(points, hoveredSector, hoveredSymbol, tokens, selectedSector);
+    const next = buildTreemapData(points, hoveredSector, hoveredSymbol, tokens, selectedSector, theme);
     treeCacheRef.current = { key, value: next };
     return next;
   }, [points, hoveredSector, hoveredSymbol, selectedSector, theme, tokens]);
@@ -633,11 +832,8 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
     if (!d?.symbol) return "";
 
     const value = Number(d.value ?? 0);
-    if (!Number.isFinite(value)) return "";
-    if (value < 0.0005) return "";
-    if (value < 0.003) return d.symbol;
-    if (value < 0.02) return `${d.symbol}`;
-    return `{name|${d.symbol}}\n{pct|${formatPct(d.changePct)}}`;
+    const tier = getTileLabelTier(value, params?.rect);
+    return formatTieredTileLabel(d.symbol, d.changePct, value, false, tier);
   }, []);
 
   const option = useMemo(() => {
@@ -681,17 +877,54 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
           },
           label: {
             show: true,
+            position: "inside",
+            distance: 0,
+            align: "center",
+            verticalAlign: "middle",
+            padding: [0, 0],
             color: tokens.leafLabelColor,
             formatter: leafLabelFormatter,
             rich: {
-              name: {
+              tiny: {
+                fontSize: 9,
+                fontWeight: 600,
+                color: "#ffffff",
+                align: "center"
+              },
+              small: {
                 fontSize: 11,
                 fontWeight: 600,
-                color: tokens.leafLabelColor
+                color: "#ffffff",
+                align: "center"
+              },
+              name: {
+                fontSize: 14,
+                fontWeight: 700,
+                color: "#ffffff",
+                align: "center",
+                lineHeight: 18,
+                textBorderColor: "rgba(0,0,0,0.2)",
+                textBorderWidth: 0.5
               },
               pct: {
-                fontSize: 10,
-                color: tokens.leafPctColor
+                fontSize: 11,
+                fontWeight: 600,
+                align: "center",
+                lineHeight: 14,
+                color: (params: any) => {
+                  const val = params?.data?.changePct ?? 0;
+                  return val >= 0 ? "#22ab94" : "#f23645";
+                }
+              },
+              pctTiny: {
+                fontSize: 8,
+                fontWeight: 600,
+                align: "center",
+                lineHeight: 10,
+                color: (params: any) => {
+                  const val = params?.data?.changePct ?? 0;
+                  return val >= 0 ? "#22ab94" : "#f23645";
+                }
               }
             }
           },
@@ -884,9 +1117,11 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
                 style={{ transform: "translateX(-50%)", borderColor: tokens.tooltipBorder, background: tokens.tooltipBackground, color: tokens.tooltipText }}
               >
                 <div className="flex items-center gap-3">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold" style={{ background: tokens.tooltipAvatarBackground }}>
-                    {hoverData.data.symbol.slice(0, 2)}
-                  </div>
+                  <StockLogo
+                    symbol={hoverData.data.symbol}
+                    theme={theme}
+                    background={tokens.tooltipAvatarBackground}
+                  />
                   <div className="text-sm font-semibold">{hoverData.data.symbol}</div>
                 </div>
 
@@ -901,7 +1136,7 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
                   <div className="font-semibold">
                     {Number.isFinite(hoverData.data.value) ? hoverData.data.value.toFixed(2) : "-"}
                   </div>
-                  <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>MARKET CAP</div>
+                  <div className="text-[10px]" style={{ color: tokens.tooltipMuted }}>SIZE WEIGHT</div>
                 </div>
 
                 <div className="text-sm">
@@ -939,6 +1174,18 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
     </section>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
