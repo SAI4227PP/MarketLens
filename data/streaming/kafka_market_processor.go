@@ -337,6 +337,9 @@ func validateCalendarEventRecord(record map[string]any) error {
 }
 
 func (p *KafkaMarketProcessor) publishCalendarToSinks(ctx context.Context, channel string, record map[string]any) error {
+	normalizeCalendarRecordTextField(record)
+	normalizeCalendarRecordAttachmentField(record)
+
 	if p.redis != nil {
 		if err := p.redis.PublishCalendarEvent(ctx, p.source, channel, record); err != nil {
 			return fmt.Errorf("redis calendar publish failed: %w", err)
@@ -348,6 +351,48 @@ func (p *KafkaMarketProcessor) publishCalendarToSinks(ctx context.Context, chann
 		}
 	}
 	return nil
+}
+
+func normalizeCalendarRecordTextField(record map[string]any) {
+	if record == nil {
+		return
+	}
+	text := strings.TrimSpace(asString(record["attachment_text"]))
+	if text == "" {
+		text = strings.TrimSpace(asString(record["attchmntText"]))
+	}
+	if text == "" {
+		text = strings.TrimSpace(asString(record["attachmentText"]))
+	}
+	if text != "" {
+		record["attachment_text"] = text
+		record["attchmntText"] = text
+	}
+
+	delete(record, "announcement_text")
+}
+
+func normalizeCalendarRecordAttachmentField(record map[string]any) {
+	if record == nil {
+		return
+	}
+	attachment := strings.TrimSpace(asString(record["attachment_url"]))
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attachment_uri"]))
+	}
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attachmentUrl"]))
+	}
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attachmentUri"]))
+	}
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attchmntFile"]))
+	}
+	if attachment != "" {
+		record["attachment_url"] = attachment
+		record["attachment_uri"] = attachment
+	}
 }
 
 func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connectors.MarketEvent, error) {

@@ -198,6 +198,12 @@ BEGIN
             ON DELETE CASCADE;
     END IF;
 END $$;
+
+ALTER TABLE IF EXISTS corporate_announcements
+	ADD COLUMN IF NOT EXISTS attachment_text TEXT;
+
+ALTER TABLE IF EXISTS corporate_announcements
+    ADD COLUMN IF NOT EXISTS attachment_url TEXT;
 `
 	_, err := p.pool.Exec(ctx, ddl)
 	return err
@@ -328,13 +334,13 @@ func (p *PostgresStream) upsertCorporateAnnouncement(ctx context.Context, record
 INSERT INTO corporate_announcements (
 	event_id, exchange, symbol, name, sector, event_type, event_category,
 	date, event_timestamp, event_time, headline, short_title, display_date,
-	event_group, description, announcement_text, is_important, importance_score,
+	event_group, description, attachment_text, attachment_url, is_important, importance_score,
 	is_upcoming, days_to_event, source, raw_type, ingested_at
 ) VALUES (
 	$1, $2, $3, $4, $5, $6, $7,
 	$8::date, $9, $10, $11, $12, $13,
-	$14, $15, $16, $17, $18,
-	$19, $20, $21, $22, NOW()
+	$14, $15, $16, $17, $18, $19,
+	$20, $21, $22, $23, NOW()
 )
 ON CONFLICT (event_id)
 DO UPDATE SET
@@ -352,7 +358,8 @@ DO UPDATE SET
 	display_date = EXCLUDED.display_date,
 	event_group = EXCLUDED.event_group,
 	description = EXCLUDED.description,
-	announcement_text = EXCLUDED.announcement_text,
+	attachment_text = EXCLUDED.attachment_text,
+	attachment_url = EXCLUDED.attachment_url,
 	is_important = EXCLUDED.is_important,
 	importance_score = EXCLUDED.importance_score,
 	is_upcoming = EXCLUDED.is_upcoming,
@@ -376,7 +383,18 @@ DO UPDATE SET
 		normalizeNullableText(asString(record["display_date"])),
 		normalizeNullableText(asString(record["event_group"])),
 		normalizeNullableText(asString(record["description"])),
-		normalizeNullableText(asString(record["announcement_text"])),
+		normalizeNullableText(firstNonEmptyCalendarText(record,
+			"attachment_text",
+			"announcementText",
+			"attchmntText",
+		)),
+		normalizeNullableText(firstNonEmptyCalendarText(record,
+			"attachment_url",
+			"attachmentUrl",
+			"attachment_uri",
+			"attachmentUri",
+			"attchmntFile",
+		)),
 		asBool(record["is_important"]),
 		int(asInt64(record["importance_score"])),
 		asBool(record["is_upcoming"]),
@@ -481,6 +499,17 @@ func normalizeNullableText(v string) any {
 		return nil
 	}
 	return t
+}
+
+func firstNonEmptyCalendarText(record map[string]any, keys ...string) string {
+	for _, key := range keys {
+		t := strings.TrimSpace(asString(record[key]))
+		if t == "" || t == "-" || strings.EqualFold(t, "null") || strings.EqualFold(t, "n/a") {
+			continue
+		}
+		return t
+	}
+	return ""
 }
 
 func normalizeCalendarDate(v string, eventTimestamp int64) string {

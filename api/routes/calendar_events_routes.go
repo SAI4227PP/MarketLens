@@ -276,7 +276,8 @@ SELECT
 	COALESCE(display_date, ''),
 	COALESCE(event_group, ''),
 	COALESCE(description, ''),
-	COALESCE(announcement_text, ''),
+	COALESCE(attachment_text, ''),
+	COALESCE(attachment_url, ''),
 	'',
 	'',
 	NULL::double precision,
@@ -308,6 +309,7 @@ SELECT
 	COALESCE(display_date, ''),
 	COALESCE(event_group, ''),
 	COALESCE(description, ''),
+	'',
 	'',
 	COALESCE(TO_CHAR(ex_date, 'YYYY-MM-DD'), ''),
 	COALESCE(TO_CHAR(record_date, 'YYYY-MM-DD'), ''),
@@ -387,6 +389,7 @@ WHERE UPPER(exchange) = 'NSE'`
 			eventGroup       string
 			description      string
 			announcementText string
+			attachmentURL    string
 			exDate           string
 			recordDate       string
 			value            *float64
@@ -417,6 +420,7 @@ WHERE UPPER(exchange) = 'NSE'`
 			&eventGroup,
 			&description,
 			&announcementText,
+			&attachmentURL,
 			&exDate,
 			&recordDate,
 			&value,
@@ -467,6 +471,10 @@ WHERE UPPER(exchange) = 'NSE'`
 			v := announcementText
 			ev.AnnouncementText = &v
 		}
+		if attachmentURL != "" {
+			v := attachmentURL
+			ev.AttachmentURL = &v
+		}
 		if exDate != "" {
 			v := exDate
 			ev.ExDate = &v
@@ -510,6 +518,8 @@ SELECT
 	TO_CHAR(date, 'YYYY-MM-DD') AS event_date,
 	event_timestamp,
 	COALESCE(headline, '') AS headline,
+	COALESCE(attachment_text, '') AS attachment_text,
+	COALESCE(attachment_url, '') AS attachment_url,
 	stream,
 	is_important,
 	importance_score
@@ -524,6 +534,8 @@ FROM (
 		date,
 		event_timestamp,
 		headline,
+		COALESCE(attachment_text, '') AS attachment_text,
+		COALESCE(attachment_url, '') AS attachment_url,
 		is_important,
 		importance_score,
 		'announcement'::text AS stream
@@ -539,6 +551,8 @@ FROM (
 		date,
 		event_timestamp,
 		headline,
+		''::text AS attachment_text,
+		''::text AS attachment_url,
 		is_important,
 		importance_score,
 		'action'::text AS stream
@@ -596,6 +610,8 @@ WHERE UPPER(exchange) = 'NSE'`
 			eventDate       string
 			eventTimestamp  int64
 			headline        string
+			announcementText string
+			attachmentURL   string
 			stream          string
 			isImportant     bool
 			importanceScore int
@@ -609,6 +625,8 @@ WHERE UPPER(exchange) = 'NSE'`
 			&eventDate,
 			&eventTimestamp,
 			&headline,
+			&announcementText,
+			&attachmentURL,
 			&stream,
 			&isImportant,
 			&importanceScore,
@@ -624,6 +642,12 @@ WHERE UPPER(exchange) = 'NSE'`
 			"date":            eventDate,
 			"eventTimestamp":  eventTimestamp,
 			"headline":        headline,
+			"announcementText": announcementText,
+			"attchmntText":    announcementText,
+			"attachmentUrl":   attachmentURL,
+			"attachmentUri":   attachmentURL,
+			"attachment_uri":  attachmentURL,
+			"attchmntFile":    attachmentURL,
 			"stream":          stream,
 			"isImportant":     isImportant,
 			"importanceScore": importanceScore,

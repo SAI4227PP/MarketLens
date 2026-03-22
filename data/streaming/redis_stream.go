@@ -206,6 +206,32 @@ func (r *RedisStream) PublishCalendarEvent(ctx context.Context, source string, c
 		record["op"] = op
 	}
 
+	announcement := strings.TrimSpace(redisAsString(firstNonEmptyMapValue(record,
+		"attachment_text",
+		"attchmntText",
+		"announcementText",
+	)))
+	if announcement != "" {
+		record["attachment_text"] = announcement
+		record["announcementText"] = announcement
+		record["attchmntText"] = announcement
+	}
+
+	attachment := strings.TrimSpace(redisAsString(firstNonEmptyMapValue(record,
+		"attchmntFile",
+		"attachmentUrl",
+		"attachmentUri",
+		"attachment_uri",
+		"attachment_url",
+	)))
+	if attachment != "" {
+		record["attachment_url"] = attachment
+		record["attachment_uri"] = attachment
+		record["attachmentUrl"] = attachment
+		record["attachmentUri"] = attachment
+		record["attchmntFile"] = attachment
+	}
+
 	body, err := json.Marshal(record)
 	if err != nil {
 		return err
@@ -413,6 +439,21 @@ func normalizeCalendarChannelToken(channel string) string {
 	default:
 		return ""
 	}
+}
+
+func firstNonEmptyMapValue(row map[string]any, keys ...string) any {
+	for _, key := range keys {
+		v, ok := row[key]
+		if !ok {
+			continue
+		}
+		s := strings.TrimSpace(redisAsString(v))
+		if s == "" || s == "-" || strings.EqualFold(s, "null") || strings.EqualFold(s, "n/a") {
+			continue
+		}
+		return v
+	}
+	return nil
 }
 
 func calendarChannelFromUpdatesTopic(topic string) string {

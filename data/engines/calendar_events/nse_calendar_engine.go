@@ -96,9 +96,11 @@ func (e CalendarEvent) MarshalJSON() ([]byte, error) {
 	}
 	if e.AnnouncementText != nil {
 		base["announcementText"] = *e.AnnouncementText
+		base["attchmntText"] = *e.AnnouncementText
 	}
 	if e.AttachmentURL != nil {
 		base["attachmentUrl"] = *e.AttachmentURL
+		base["attchmntFile"] = *e.AttachmentURL
 	}
 	if e.EventSubtype != nil {
 		base["eventSubtype"] = *e.EventSubtype
@@ -1069,7 +1071,7 @@ func nseAnnouncementTextFromRow(row map[string]any) string {
 	if row == nil {
 		return ""
 	}
-	return asAnyString(firstNonEmptyAny(row, "announcement", "desc", "subject"))
+	return asAnyString(firstNonEmptyAny(row, "attchmntText", "announcement", "desc", "subject"))
 }
 
 func asAnyString(v any) string {
@@ -1298,6 +1300,10 @@ func extractAttachmentURL(row map[string]any) string {
 	return strings.TrimSpace(asAnyString(firstNonEmptyAny(
 		row,
 		"attchmntFile",
+		"attachmentUrl",
+		"attachment_url",
+		"attachmentUri",
+		"attachment_uri",
 		"attachment",
 	)))
 }
@@ -1689,7 +1695,7 @@ func (n *NSECalendarEngine) publishOneEvent(
 		channel = actionChannel
 		stream = RawTypeAction
 		// remove announcement-specific fields
-		delete(rec, "announcement_text")
+		delete(rec, "attachment_text")
 		delete(rec, "attachment_url")
 		delete(rec, "event_subtype")
 	} else {
@@ -1806,7 +1812,7 @@ func calendarEventToKafkaRecord(e CalendarEvent) map[string]any {
 		"display_date":     e.DisplayDate,
 		"event_group":      e.EventGroup,
 		"description":      e.Description,
-		"announcement_text": announcement,
+		"attachment_text":  announcement,
 		"attachment_url":   attachment,
 		"event_subtype":    subtype,
 		"ex_date":          exDate,

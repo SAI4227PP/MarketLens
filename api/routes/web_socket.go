@@ -519,8 +519,60 @@ func calendarUpdatePayload(provider string, row map[string]any) WSMessage {
 		Type:     typeName,
 		Stream:   "calendar",
 		Provider: provider,
-		Data:     row,
+		Data:     normalizeCalendarWSRow(row),
 	}
+}
+
+func normalizeCalendarWSRow(row map[string]any) map[string]any {
+	if row == nil {
+		return nil
+	}
+	out := make(map[string]any, len(row)+4)
+	for k, v := range row {
+		out[k] = v
+	}
+
+	announcement := strings.TrimSpace(asString(firstNonEmptyAnyMap(out,
+		"attachment_text",
+		"attchmntText",
+		"announcementText",
+		"announcement_text",
+	)))
+	if announcement != "" {
+		out["announcementText"] = announcement
+		out["attchmntText"] = announcement
+	}
+
+	attachment := strings.TrimSpace(asString(firstNonEmptyAnyMap(out,
+		"attchmntFile",
+		"attachmentUrl",
+		"attachmentUri",
+		"attachment_uri",
+		"attachment_url",
+	)))
+	if attachment != "" {
+		out["attachmentUrl"] = attachment
+		out["attachmentUri"] = attachment
+		out["attachment_uri"] = attachment
+		out["attchmntFile"] = attachment
+	}
+
+	return out
+}
+
+func firstNonEmptyAnyMap(m map[string]any, keys ...string) any {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok {
+			continue
+		}
+		s := strings.TrimSpace(asString(v))
+		if s == "" || s == "-" || strings.EqualFold(s, "null") || strings.EqualFold(s, "n/a") {
+			continue
+		}
+		return v
+	}
+	return nil
 }
 
 func parseHeatmapSubscription(topicRaw, indexRaw string) heatmapSubscription {
@@ -993,12 +1045,16 @@ func writeInitialSnapshot(
 		if err != nil {
 			return err
 		}
+		normalizedRows := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			normalizedRows = append(normalizedRows, normalizeCalendarWSRow(row))
+		}
 		return writeJSONWithTimeout(ctx, conn, map[string]any{
 			"type":             "snapshot",
 			"stream":           "calendar",
 			"provider":         provider,
 			"calendar_channel": calendarChannel,
-			"data":             rows,
+			"data":             normalizedRows,
 		})
 	default:
 		rows, err := redisStream.LatestSnapshot(ctx, snapshotLimit, source)

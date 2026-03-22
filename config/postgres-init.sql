@@ -820,7 +820,8 @@ CREATE TABLE IF NOT EXISTS corporate_announcements (
     display_date TEXT,
     event_group TEXT,
     description TEXT,
-    announcement_text TEXT,
+    attachment_text TEXT,
+    attachment_url TEXT,
     is_important BOOLEAN NOT NULL DEFAULT FALSE,
     importance_score INTEGER NOT NULL DEFAULT 0,
     is_upcoming BOOLEAN NOT NULL DEFAULT FALSE,
@@ -836,6 +837,12 @@ CREATE INDEX IF NOT EXISTS idx_corporate_announcements_event_timestamp
     ON corporate_announcements(event_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_ann_full
     ON corporate_announcements(exchange, date, symbol);
+
+ALTER TABLE corporate_announcements
+    ADD COLUMN IF NOT EXISTS attachment_text TEXT;
+
+ALTER TABLE corporate_announcements
+    ADD COLUMN IF NOT EXISTS attachment_url TEXT;
 
 CREATE TABLE IF NOT EXISTS macro_data (
     id BIGSERIAL PRIMARY KEY,
