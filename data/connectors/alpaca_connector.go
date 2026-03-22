@@ -398,6 +398,11 @@ func (a *AlpacaConnector) subscribe(ctx context.Context, conn *websocket.Conn) e
 	if err != nil {
 		return err
 	}
+	symbols = dedupeUpperSymbols(symbols)
+	const hardRealtimeLimit = 30
+	if len(symbols) > hardRealtimeLimit {
+		symbols = symbols[:hardRealtimeLimit]
+	}
 
 	payload := map[string]any{
 		"action": "subscribe",
@@ -1688,6 +1693,22 @@ func (a *AlpacaConnector) rankSymbolsByDynamicScore(symbols []string, snapshots 
 }
 
 func (a *AlpacaConnector) updateWSSubscriptions(ctx context.Context, oldWS, newWS []string) error {
+	const hardRealtimeLimit = 30
+	const subscriptionMutationCooldown = 30 * time.Second
+
+	oldWS = dedupeUpperSymbols(oldWS)
+	newWS = dedupeUpperSymbols(newWS)
+	if len(newWS) > hardRealtimeLimit {
+		newWS = newWS[:hardRealtimeLimit]
+	}
+
+	a.stateMu.RLock()
+	last := a.lastDynamicRebalanceAt
+	a.stateMu.RUnlock()
+	if !last.IsZero() && time.Since(last) < subscriptionMutationCooldown {
+		return nil
+	}
+
 	toSubscribe, toUnsubscribe := symbolSetDiff(oldWS, newWS)
 	if len(toSubscribe) == 0 && len(toUnsubscribe) == 0 {
 		return nil
@@ -1720,6 +1741,9 @@ func (a *AlpacaConnector) updateWSSubscriptions(ctx context.Context, oldWS, newW
 			return fmt.Errorf("alpaca subscribe delta failed: %w", err)
 		}
 	}
+	a.stateMu.Lock()
+	a.lastDynamicRebalanceAt = time.Now().UTC()
+	a.stateMu.Unlock()
 	return nil
 }
 
