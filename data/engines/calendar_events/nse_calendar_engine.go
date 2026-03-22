@@ -1,12 +1,15 @@
 package calendareventsengine
 
 import (
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -162,6 +165,10 @@ type ChangeSet struct {
 	Updated []CalendarEvent `json:"updated"`
 }
 
+func init() {
+	rand.Seed(time.Now().UnixNano())
+}
+
 func NewNSECalendarEngineWithConfig(cfg NSECalendarEngineConfig) *NSECalendarEngine {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://www.nseindia.com/api"
@@ -183,7 +190,19 @@ func NewNSECalendarEngineWithConfig(cfg NSECalendarEngineConfig) *NSECalendarEng
 	}
 
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Timeout: cfg.RequestTimeout, Jar: jar}
+	client := &http.Client{
+		Timeout: cfg.RequestTimeout,
+		Jar:     jar,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   20,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ForceAttemptHTTP2:     true,
+		},
+	}
 
 	ticker := time.NewTicker(cfg.RequestInterval)
 	rateStop := make(chan struct{})
@@ -596,6 +615,10 @@ func (n *NSECalendarEngine) resolveSymbolFromIndex(query, qLower string) (string
 }
 
 func (n *NSECalendarEngine) fetchCalendarRows(ctx context.Context) ([]map[string]any, error) {
+	if err := n.ensureWarmup(ctx); err != nil {
+		return nil, err
+	}
+
 	var (
 		announcements []map[string]any
 		actions       []map[string]any
@@ -671,6 +694,9 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 	if err := n.ensureWarmup(ctx); err != nil {
 		return nil, err
 	}
+	if err := sleepWithContext(ctx, 500*time.Millisecond); err != nil {
+		return nil, err
+	}
 	base := strings.TrimRight(n.cfg.BaseURL, "/")
 	u, err := url.Parse(base + endpoint)
 	if err != nil {
@@ -682,17 +708,21 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 		lastErr error
 	)
 	for i := 0; i < 3; i++ {
+		if err := sleepWithContext(ctx, time.Duration(50+rand.Intn(100))*time.Millisecond); err != nil {
+			return nil, err
+		}
+
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		n.setHeaders(req)
+		n.setAPIHeaders(req)
 
 		resp, err = n.client.Do(req)
 		if err != nil {
 			lastErr = err
 		} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			msg, _ := io.ReadAll(resp.Body)
+			msg, _ := readHTTPResponseBody(resp)
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("nse calendar session/auth blocked status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 			_ = n.warmupSession(ctx)
@@ -702,7 +732,7 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 			}
 			continue
 		} else if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			msg, _ := io.ReadAll(resp.Body)
+			msg, _ := readHTTPResponseBody(resp)
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("nse calendar transient failure status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 		} else {
@@ -721,13 +751,16 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		msg, _ := io.ReadAll(resp.Body)
+		msg, _ := readHTTPResponseBody(resp)
 		return nil, fmt.Errorf("nse calendar request failed status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readHTTPResponseBody(resp)
 	if err != nil {
 		return nil, err
+	}
+	if isEmptyJSONPayload(body) {
+		return nil, errors.New("nse empty response")
 	}
 	if n.shouldSkipUnchangedEndpointResponse(endpoint, body) {
 		return nil, nil
@@ -759,12 +792,12 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 func (n *NSECalendarEngine) warmupSession(ctx context.Context) error {
 	base := strings.TrimRight(n.cfg.SiteURL, "/")
 
+	// Homepage request to establish session cookies.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
 	if err != nil {
 		return err
 	}
-
-	n.setHeaders(req)
+	n.setPageHeaders(req)
 
 	resp, err := n.client.Do(req)
 	if err != nil {
@@ -773,7 +806,21 @@ func (n *NSECalendarEngine) warmupSession(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("nse warmup failed status=%d", resp.StatusCode)
+		return fmt.Errorf("nse warmup homepage failed status=%d", resp.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	u, parseErr := url.Parse(base)
+	if parseErr != nil {
+		return parseErr
+	}
+	cookies := n.client.Jar.Cookies(u)
+	if len(cookies) == 0 {
+		return fmt.Errorf("no cookies received from NSE")
+	}
+
+	if err := sleepWithContext(ctx, 300*time.Millisecond); err != nil {
+		return err
 	}
 
 	return nil
@@ -791,21 +838,89 @@ func (n *NSECalendarEngine) ensureWarmup(ctx context.Context) error {
 	if !lastWarmup.IsZero() && time.Since(lastWarmup) < 5*time.Minute {
 		return nil
 	}
-	if err := n.warmupSession(ctx); err != nil {
-		return err
+
+	var warmupErr error
+	for i := 0; i < 3; i++ {
+		warmupErr = n.warmupSession(ctx)
+		if warmupErr == nil {
+			break
+		}
+		if i < 2 {
+			if err := sleepWithContext(ctx, time.Duration(i+1)*time.Second); err != nil {
+				return err
+			}
+		}
+	}
+	if warmupErr != nil {
+		return warmupErr
 	}
 	n.lastWarmup = time.Now()
 	atomic.StoreInt64(&n.lastWarmupUnixNano, n.lastWarmup.UnixNano())
 	return nil
 }
 
-func (n *NSECalendarEngine) setHeaders(req *http.Request) {
+func (n *NSECalendarEngine) setPageHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", n.cfg.UserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	req.Header.Set("Connection", "keep-alive")
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-User", "?1")
+	req.Host = "www.nseindia.com"
+	req.Header.Set("Host", "www.nseindia.com")
+	req.Header.Set("Referer", strings.TrimRight(n.cfg.SiteURL, "/")+"/")
+}
+
+func (n *NSECalendarEngine) setAPIHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", n.cfg.UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
 	req.Header.Set("Connection", "keep-alive")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Host = "www.nseindia.com"
+	req.Header.Set("Host", "www.nseindia.com")
 	req.Header.Set("Referer", strings.TrimRight(n.cfg.SiteURL, "/")+"/")
 	req.Header.Set("Origin", strings.TrimRight(n.cfg.SiteURL, "/"))
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+}
+
+func readHTTPResponseBody(resp *http.Response) ([]byte, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, errors.New("empty response body")
+	}
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+		return io.ReadAll(resp.Body)
+	case "gzip":
+		zr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		return io.ReadAll(zr)
+	case "deflate":
+		zr, err := zlib.NewReader(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		return io.ReadAll(zr)
+	default:
+		// Unknown encoding: fall back to raw bytes for diagnostics.
+		return io.ReadAll(resp.Body)
+	}
+}
+
+func isEmptyJSONPayload(body []byte) bool {
+	s := strings.TrimSpace(string(body))
+	return s == "{}" || s == "null"
 }
 
 func classifyAnnouncement(desc, text string) string {
