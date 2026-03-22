@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
@@ -688,10 +689,16 @@ func (n *NSECalendarEngine) fetchNSEEndpointRowsWithFallback(ctx context.Context
 
 
 func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint string) ([]map[string]any, error) {
+	requestLabel := strings.TrimSpace(endpoint)
+	if requestLabel == "" {
+		requestLabel = "unknown"
+	}
+	startedAt := time.Now()
 	if err := waitForRateLimit(ctx, n.rateLimiter); err != nil {
 		return nil, err
 	}
 	if err := n.ensureWarmup(ctx); err != nil {
+		log.Printf("nse calendar api call failed endpoint=%s stage=ensure_warmup err=%v duration=%s", requestLabel, err, time.Since(startedAt).String())
 		return nil, err
 	}
 	if err := sleepWithContext(ctx, 500*time.Millisecond); err != nil {
@@ -708,6 +715,7 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 		lastErr error
 	)
 	for i := 0; i < 3; i++ {
+		attempt := i + 1
 		if err := sleepWithContext(ctx, time.Duration(50+rand.Intn(100))*time.Millisecond); err != nil {
 			return nil, err
 		}
@@ -720,12 +728,18 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 
 		resp, err = n.client.Do(req)
 		if err != nil {
+			log.Printf("nse calendar api call failed endpoint=%s attempt=%d err=%v duration=%s", requestLabel, attempt, err, time.Since(startedAt).String())
 			lastErr = err
 		} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			msg, _ := readHTTPResponseBody(resp)
+			log.Printf("nse calendar api call auth-block endpoint=%s attempt=%d status=%d duration=%s", requestLabel, attempt, resp.StatusCode, time.Since(startedAt).String())
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("nse calendar session/auth blocked status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
-			_ = n.warmupSession(ctx)
+			if warmupErr := n.warmupSession(ctx); warmupErr != nil {
+				log.Printf("nse calendar api retry warmup failed endpoint=%s attempt=%d err=%v", requestLabel, attempt, warmupErr)
+			} else {
+				log.Printf("nse calendar api retry warmup success endpoint=%s attempt=%d", requestLabel, attempt)
+			}
 			backoff := time.Duration(i+1) * time.Second
 			if err := sleepWithContext(ctx, backoff); err != nil {
 				return nil, err
@@ -733,9 +747,11 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 			continue
 		} else if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			msg, _ := readHTTPResponseBody(resp)
+			log.Printf("nse calendar api call transient-fail endpoint=%s attempt=%d status=%d duration=%s", requestLabel, attempt, resp.StatusCode, time.Since(startedAt).String())
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("nse calendar transient failure status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 		} else {
+			log.Printf("nse calendar api call success endpoint=%s attempt=%d status=%d duration=%s", requestLabel, attempt, resp.StatusCode, time.Since(startedAt).String())
 			break
 		}
 
@@ -752,14 +768,17 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		msg, _ := readHTTPResponseBody(resp)
+		log.Printf("nse calendar api call failed endpoint=%s status=%d duration=%s", requestLabel, resp.StatusCode, time.Since(startedAt).String())
 		return nil, fmt.Errorf("nse calendar request failed status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
 	body, err := readHTTPResponseBody(resp)
 	if err != nil {
+		log.Printf("nse calendar api call failed endpoint=%s stage=read_body err=%v duration=%s", requestLabel, err, time.Since(startedAt).String())
 		return nil, err
 	}
 	if isEmptyJSONPayload(body) {
+		log.Printf("nse calendar api call failed endpoint=%s stage=empty_json duration=%s", requestLabel, time.Since(startedAt).String())
 		return nil, errors.New("nse empty response")
 	}
 	if n.shouldSkipUnchangedEndpointResponse(endpoint, body) {
@@ -773,6 +792,7 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 
 	var envelope map[string]any
 	if err := json.Unmarshal(body, &envelope); err != nil {
+		log.Printf("nse calendar api call failed endpoint=%s stage=decode err=%v duration=%s", requestLabel, err, time.Since(startedAt).String())
 		return nil, errors.New("nse calendar decode failed")
 	}
 	data, ok := envelope["data"].([]any)
@@ -790,6 +810,7 @@ func (n *NSECalendarEngine) fetchNSEEndpointRows(ctx context.Context, endpoint s
 
 
 func (n *NSECalendarEngine) warmupSession(ctx context.Context) error {
+	startedAt := time.Now()
 	base := strings.TrimRight(n.cfg.SiteURL, "/")
 
 	// Homepage request to establish session cookies.
@@ -801,11 +822,13 @@ func (n *NSECalendarEngine) warmupSession(ctx context.Context) error {
 
 	resp, err := n.client.Do(req)
 	if err != nil {
+		log.Printf("nse calendar warmup failed err=%v duration=%s", err, time.Since(startedAt).String())
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
+		log.Printf("nse calendar warmup failed status=%d duration=%s", resp.StatusCode, time.Since(startedAt).String())
 		return fmt.Errorf("nse warmup homepage failed status=%d", resp.StatusCode)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -816,12 +839,15 @@ func (n *NSECalendarEngine) warmupSession(ctx context.Context) error {
 	}
 	cookies := n.client.Jar.Cookies(u)
 	if len(cookies) == 0 {
+		log.Printf("nse calendar warmup failed reason=no_cookies duration=%s", time.Since(startedAt).String())
 		return fmt.Errorf("no cookies received from NSE")
 	}
 
 	if err := sleepWithContext(ctx, 300*time.Millisecond); err != nil {
+		log.Printf("nse calendar warmup failed err=%v duration=%s", err, time.Since(startedAt).String())
 		return err
 	}
+	log.Printf("nse calendar warmup success duration=%s", time.Since(startedAt).String())
 
 	return nil
 }
