@@ -250,6 +250,262 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	return nil
 }
 
+func (p *PostgresStream) PublishCalendarEvent(ctx context.Context, channel string, record map[string]any) error {
+	if p == nil || p.pool == nil || record == nil {
+		return nil
+	}
+
+	op := strings.ToLower(strings.TrimSpace(asString(record["op"])))
+	eventID := strings.TrimSpace(asString(record["event_id"]))
+	if eventID == "" {
+		return nil
+	}
+
+	if op == "delete" {
+		table := calendarTableForRecord(channel, record)
+		if table == "" {
+			return nil
+		}
+		_, err := p.pool.Exec(ctx, "DELETE FROM "+table+" WHERE event_id=$1", eventID)
+		return err
+	}
+
+	if op != "insert" && op != "update" {
+		return nil
+	}
+
+	table := calendarTableForRecord(channel, record)
+	switch table {
+	case "corporate_announcements":
+		return p.upsertCorporateAnnouncement(ctx, record)
+	case "corporate_actions":
+		return p.upsertCorporateAction(ctx, record)
+	default:
+		return nil
+	}
+}
+
+func calendarTableForRecord(channel string, record map[string]any) string {
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "calendar_announcements" {
+		return "corporate_announcements"
+	}
+	if ch == "calendar_actions" {
+		return "corporate_actions"
+	}
+
+	stream := strings.ToLower(strings.TrimSpace(asString(record["stream"])))
+	if strings.Contains(stream, "announcement") {
+		return "corporate_announcements"
+	}
+	if strings.Contains(stream, "action") {
+		return "corporate_actions"
+	}
+
+	rawType := strings.ToLower(strings.TrimSpace(asString(record["raw_type"])))
+	if strings.Contains(rawType, "announcement") {
+		return "corporate_announcements"
+	}
+	if strings.Contains(rawType, "action") {
+		return "corporate_actions"
+	}
+
+	return ""
+}
+
+func (p *PostgresStream) upsertCorporateAnnouncement(ctx context.Context, record map[string]any) error {
+	eventID := strings.TrimSpace(asString(record["event_id"]))
+	if eventID == "" {
+		return nil
+	}
+	date := normalizeCalendarDate(asString(record["date"]), asInt64(record["event_timestamp"]))
+	eventTime := strings.TrimSpace(asString(record["event_time"]))
+	if eventTime == "" {
+		eventTime = "UNKNOWN"
+	}
+
+	_, err := p.pool.Exec(ctx, `
+INSERT INTO corporate_announcements (
+	event_id, exchange, symbol, name, sector, event_type, event_category,
+	date, event_timestamp, event_time, headline, short_title, display_date,
+	event_group, description, announcement_text, is_important, importance_score,
+	is_upcoming, days_to_event, source, raw_type, ingested_at
+) VALUES (
+	$1, $2, $3, $4, $5, $6, $7,
+	$8::date, $9, $10, $11, $12, $13,
+	$14, $15, $16, $17, $18,
+	$19, $20, $21, $22, NOW()
+)
+ON CONFLICT (event_id)
+DO UPDATE SET
+	exchange = EXCLUDED.exchange,
+	symbol = EXCLUDED.symbol,
+	name = EXCLUDED.name,
+	sector = EXCLUDED.sector,
+	event_type = EXCLUDED.event_type,
+	event_category = EXCLUDED.event_category,
+	date = EXCLUDED.date,
+	event_timestamp = EXCLUDED.event_timestamp,
+	event_time = EXCLUDED.event_time,
+	headline = EXCLUDED.headline,
+	short_title = EXCLUDED.short_title,
+	display_date = EXCLUDED.display_date,
+	event_group = EXCLUDED.event_group,
+	description = EXCLUDED.description,
+	announcement_text = EXCLUDED.announcement_text,
+	is_important = EXCLUDED.is_important,
+	importance_score = EXCLUDED.importance_score,
+	is_upcoming = EXCLUDED.is_upcoming,
+	days_to_event = EXCLUDED.days_to_event,
+	source = EXCLUDED.source,
+	raw_type = EXCLUDED.raw_type,
+	ingested_at = NOW()
+`,
+		eventID,
+		normalizeCalendarText(asString(record["exchange"]), "NSE"),
+		strings.ToUpper(strings.TrimSpace(asString(record["symbol"]))),
+		normalizeCalendarText(asString(record["name"]), "UNKNOWN"),
+		normalizeNullableText(asString(record["sector"])),
+		normalizeCalendarText(asString(record["event_type"]), "other"),
+		normalizeCalendarText(asString(record["event_category"]), "announcement"),
+		date,
+		asInt64(record["event_timestamp"]),
+		eventTime,
+		normalizeNullableText(asString(record["headline"])),
+		normalizeNullableText(asString(record["short_title"])),
+		normalizeNullableText(asString(record["display_date"])),
+		normalizeNullableText(asString(record["event_group"])),
+		normalizeNullableText(asString(record["description"])),
+		normalizeNullableText(asString(record["announcement_text"])),
+		asBool(record["is_important"]),
+		int(asInt64(record["importance_score"])),
+		asBool(record["is_upcoming"]),
+		int(asInt64(record["days_to_event"])),
+		normalizeCalendarText(asString(record["source"]), "nse"),
+		normalizeCalendarText(asString(record["raw_type"]), "corporate_announcements"),
+	)
+	return err
+}
+
+func (p *PostgresStream) upsertCorporateAction(ctx context.Context, record map[string]any) error {
+	eventID := strings.TrimSpace(asString(record["event_id"]))
+	if eventID == "" {
+		return nil
+	}
+	date := normalizeCalendarDate(asString(record["date"]), asInt64(record["event_timestamp"]))
+	eventTime := strings.TrimSpace(asString(record["event_time"]))
+	if eventTime == "" {
+		eventTime = "UNKNOWN"
+	}
+
+	_, err := p.pool.Exec(ctx, `
+INSERT INTO corporate_actions (
+	event_id, exchange, symbol, name, sector, event_type, event_category,
+	date, event_timestamp, event_time, headline, short_title, display_date,
+	event_group, description, ex_date, record_date, value, currency,
+	is_important, importance_score, is_upcoming, days_to_event, source, raw_type, ingested_at
+) VALUES (
+	$1, $2, $3, $4, $5, $6, $7,
+	$8::date, $9, $10, $11, $12, $13,
+	$14, $15, $16::date, $17::date, $18, $19,
+	$20, $21, $22, $23, $24, $25, NOW()
+)
+ON CONFLICT (event_id)
+DO UPDATE SET
+	exchange = EXCLUDED.exchange,
+	symbol = EXCLUDED.symbol,
+	name = EXCLUDED.name,
+	sector = EXCLUDED.sector,
+	event_type = EXCLUDED.event_type,
+	event_category = EXCLUDED.event_category,
+	date = EXCLUDED.date,
+	event_timestamp = EXCLUDED.event_timestamp,
+	event_time = EXCLUDED.event_time,
+	headline = EXCLUDED.headline,
+	short_title = EXCLUDED.short_title,
+	display_date = EXCLUDED.display_date,
+	event_group = EXCLUDED.event_group,
+	description = EXCLUDED.description,
+	ex_date = EXCLUDED.ex_date,
+	record_date = EXCLUDED.record_date,
+	value = EXCLUDED.value,
+	currency = EXCLUDED.currency,
+	is_important = EXCLUDED.is_important,
+	importance_score = EXCLUDED.importance_score,
+	is_upcoming = EXCLUDED.is_upcoming,
+	days_to_event = EXCLUDED.days_to_event,
+	source = EXCLUDED.source,
+	raw_type = EXCLUDED.raw_type,
+	ingested_at = NOW()
+`,
+		eventID,
+		normalizeCalendarText(asString(record["exchange"]), "NSE"),
+		strings.ToUpper(strings.TrimSpace(asString(record["symbol"]))),
+		normalizeCalendarText(asString(record["name"]), "UNKNOWN"),
+		normalizeNullableText(asString(record["sector"])),
+		normalizeCalendarText(asString(record["event_type"]), "other"),
+		normalizeCalendarText(asString(record["event_category"]), "action"),
+		date,
+		asInt64(record["event_timestamp"]),
+		eventTime,
+		normalizeNullableText(asString(record["headline"])),
+		normalizeNullableText(asString(record["short_title"])),
+		normalizeNullableText(asString(record["display_date"])),
+		normalizeNullableText(asString(record["event_group"])),
+		normalizeNullableText(asString(record["description"])),
+		normalizeNullableDate(asString(record["ex_date"])),
+		normalizeNullableDate(asString(record["record_date"])),
+		asFloat64(record["value"]),
+		normalizeNullableText(asString(record["currency"])),
+		asBool(record["is_important"]),
+		int(asInt64(record["importance_score"])),
+		asBool(record["is_upcoming"]),
+		int(asInt64(record["days_to_event"])),
+		normalizeCalendarText(asString(record["source"]), "nse"),
+		normalizeCalendarText(asString(record["raw_type"]), "corporate_actions"),
+	)
+	return err
+}
+
+func normalizeCalendarText(v, fallback string) string {
+	t := strings.TrimSpace(v)
+	if t == "" {
+		return fallback
+	}
+	return t
+}
+
+func normalizeNullableText(v string) any {
+	t := strings.TrimSpace(v)
+	if t == "" {
+		return nil
+	}
+	return t
+}
+
+func normalizeCalendarDate(v string, eventTimestamp int64) string {
+	if d := strings.TrimSpace(v); d != "" {
+		if _, err := time.Parse("2006-01-02", d); err == nil {
+			return d
+		}
+	}
+	if eventTimestamp > 0 {
+		return time.UnixMilli(eventTimestamp).UTC().Format("2006-01-02")
+	}
+	return time.Now().UTC().Format("2006-01-02")
+}
+
+func normalizeNullableDate(v string) any {
+	d := strings.TrimSpace(v)
+	if d == "" {
+		return nil
+	}
+	if _, err := time.Parse("2006-01-02", d); err != nil {
+		return nil
+	}
+	return d
+}
+
 func (p *PostgresStream) updateQuoteCache(instrumentID, symbol string, bid, ask float64, eventTime int64) {
 	keyPrimary := instrumentID
 	if keyPrimary == "" {

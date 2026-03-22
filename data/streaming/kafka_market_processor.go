@@ -80,6 +80,15 @@ func NewKafkaMarketProcessor(
 	readers := make([]*kafka.Reader, 0, len(channels))
 	for _, channel := range channels {
 		topic := fmt.Sprintf("%s.%s.%s", topicPrefix, src, channel)
+		startOffset := kafka.LastOffset
+		if src == "nse" {
+			switch channel {
+			case "calendar_announcements", "calendar_actions", "calendar_events":
+				// Calendar snapshots are periodic and relatively low-volume; consuming from
+				// earliest prevents startup races where producer publishes before consumer attaches.
+				startOffset = kafka.FirstOffset
+			}
+		}
 		readers = append(readers, kafka.NewReader(kafka.ReaderConfig{
 			Brokers:        brokers,
 			GroupID:        groupID,
@@ -87,7 +96,7 @@ func NewKafkaMarketProcessor(
 			MinBytes:       1,
 			MaxBytes:       10e6,
 			CommitInterval: time.Second,
-			StartOffset:    kafka.LastOffset,
+			StartOffset:    startOffset,
 		}))
 	}
 
@@ -331,6 +340,11 @@ func (p *KafkaMarketProcessor) publishCalendarToSinks(ctx context.Context, chann
 	if p.redis != nil {
 		if err := p.redis.PublishCalendarEvent(ctx, p.source, channel, record); err != nil {
 			return fmt.Errorf("redis calendar publish failed: %w", err)
+		}
+	}
+	if p.postgres != nil {
+		if err := p.postgres.PublishCalendarEvent(ctx, channel, record); err != nil {
+			return fmt.Errorf("postgres calendar publish failed: %w", err)
 		}
 	}
 	return nil
