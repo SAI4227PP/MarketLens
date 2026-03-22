@@ -366,9 +366,11 @@ func normalizeCalendarRecordTextField(record map[string]any) {
 	}
 	if text != "" {
 		record["attachment_text"] = text
-		record["attchmntText"] = text
 	}
 
+	delete(record, "attchmntText")
+	delete(record, "attachmentText")
+	delete(record, "announcementText")
 	delete(record, "announcement_text")
 }
 
@@ -391,8 +393,12 @@ func normalizeCalendarRecordAttachmentField(record map[string]any) {
 	}
 	if attachment != "" {
 		record["attachment_url"] = attachment
-		record["attachment_uri"] = attachment
 	}
+
+	delete(record, "attachment_uri")
+	delete(record, "attachmentUrl")
+	delete(record, "attachmentUri")
+	delete(record, "attchmntFile")
 }
 
 func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connectors.MarketEvent, error) {

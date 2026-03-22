@@ -539,9 +539,11 @@ func normalizeCalendarWSRow(row map[string]any) map[string]any {
 		"announcement_text",
 	)))
 	if announcement != "" {
-		out["announcementText"] = announcement
 		out["attchmntText"] = announcement
 	}
+	delete(out, "announcementText")
+	delete(out, "attachment_text")
+	delete(out, "announcement_text")
 
 	attachment := strings.TrimSpace(asString(firstNonEmptyAnyMap(out,
 		"attchmntFile",
@@ -551,11 +553,12 @@ func normalizeCalendarWSRow(row map[string]any) map[string]any {
 		"attachment_url",
 	)))
 	if attachment != "" {
-		out["attachmentUrl"] = attachment
-		out["attachmentUri"] = attachment
-		out["attachment_uri"] = attachment
 		out["attchmntFile"] = attachment
 	}
+	delete(out, "attachmentUrl")
+	delete(out, "attachmentUri")
+	delete(out, "attachment_uri")
+	delete(out, "attachment_url")
 
 	return out
 }

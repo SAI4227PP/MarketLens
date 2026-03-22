@@ -213,9 +213,11 @@ func (r *RedisStream) PublishCalendarEvent(ctx context.Context, source string, c
 	)))
 	if announcement != "" {
 		record["attachment_text"] = announcement
-		record["announcementText"] = announcement
-		record["attchmntText"] = announcement
 	}
+	delete(record, "announcementText")
+	delete(record, "attchmntText")
+	delete(record, "attachmentText")
+	delete(record, "announcement_text")
 
 	attachment := strings.TrimSpace(redisAsString(firstNonEmptyMapValue(record,
 		"attchmntFile",
@@ -226,11 +228,11 @@ func (r *RedisStream) PublishCalendarEvent(ctx context.Context, source string, c
 	)))
 	if attachment != "" {
 		record["attachment_url"] = attachment
-		record["attachment_uri"] = attachment
-		record["attachmentUrl"] = attachment
-		record["attachmentUri"] = attachment
-		record["attchmntFile"] = attachment
 	}
+	delete(record, "attachment_uri")
+	delete(record, "attachmentUrl")
+	delete(record, "attachmentUri")
+	delete(record, "attchmntFile")
 
 	body, err := json.Marshal(record)
 	if err != nil {

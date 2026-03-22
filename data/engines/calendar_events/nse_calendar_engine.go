@@ -95,11 +95,9 @@ func (e CalendarEvent) MarshalJSON() ([]byte, error) {
 		base["date"] = *e.Date
 	}
 	if e.AnnouncementText != nil {
-		base["announcementText"] = *e.AnnouncementText
 		base["attchmntText"] = *e.AnnouncementText
 	}
 	if e.AttachmentURL != nil {
-		base["attachmentUrl"] = *e.AttachmentURL
 		base["attchmntFile"] = *e.AttachmentURL
 	}
 	if e.EventSubtype != nil {
@@ -1076,16 +1074,34 @@ func nseAnnouncementTextFromRow(row map[string]any) string {
 
 func asAnyString(v any) string {
 	switch x := v.(type) {
+	case nil:
+		return ""
 	case string:
-		return strings.TrimSpace(x)
+		s := strings.TrimSpace(x)
+		if strings.EqualFold(s, "<nil>") {
+			return ""
+		}
+		return s
 	case []byte:
-		return strings.TrimSpace(string(x))
+		s := strings.TrimSpace(string(x))
+		if strings.EqualFold(s, "<nil>") {
+			return ""
+		}
+		return s
 	case fmt.Stringer:
-		return strings.TrimSpace(x.String())
+		s := strings.TrimSpace(x.String())
+		if strings.EqualFold(s, "<nil>") {
+			return ""
+		}
+		return s
 	case float64:
 		return strconv.FormatFloat(x, 'f', -1, 64)
 	default:
-		return strings.TrimSpace(fmt.Sprintf("%v", v))
+		s := strings.TrimSpace(fmt.Sprintf("%v", v))
+		if strings.EqualFold(s, "<nil>") {
+			return ""
+		}
+		return s
 	}
 }
 
@@ -1093,7 +1109,7 @@ func firstNonEmptyAny(m map[string]any, keys ...string) any {
 	for _, k := range keys {
 		if v, ok := m[k]; ok {
 			s := strings.TrimSpace(asAnyString(v))
-			if s != "" && s != "-" && !strings.EqualFold(s, "n/a") && !strings.EqualFold(s, "null") {
+			if s != "" && s != "-" && !strings.EqualFold(s, "n/a") && !strings.EqualFold(s, "null") && !strings.EqualFold(s, "<nil>") {
 				return v
 			}
 		}
