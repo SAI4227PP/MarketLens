@@ -676,8 +676,6 @@ func normalizeChannel(channel string) string {
 		return "snapshots"
 	case "events":
 		return "calendar_events"
-	case "calendar_events":
-		return "calendar_events"
 	default:
 		return "meta"
 	}

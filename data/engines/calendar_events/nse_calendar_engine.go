@@ -898,27 +898,6 @@ func normalizeRangeOrDate(date, from, to string) (time.Time, time.Time) {
 	return fromTS, toTS
 }
 
-func waitForRateLimit(ctx context.Context, limiter <-chan time.Time) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-limiter:
-		return nil
-	}
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 func parseNumber(s string) (float64, bool) {
 	s = strings.ReplaceAll(strings.TrimSpace(s), ",", "")
 	v, err := strconv.ParseFloat(s, 64)
