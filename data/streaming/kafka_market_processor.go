@@ -71,7 +71,7 @@ func NewKafkaMarketProcessor(
 	if src == "nse" {
 		// NSE connector publishes derived trades + index heatmap payloads.
 		// Avoid binding consumers to channels that may never be created.
-		channels = []string{"trades", "indices"}
+		channels = []string{"trades", "indices", "calendar_announcements", "calendar_actions"}
 	} else if src == "alpaca" {
 		// Alpaca connector publishes trades/quotes/snapshots/meta.
 		// Avoid binding to channels that are not produced.
@@ -185,6 +185,31 @@ func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reade
 			atomic.StoreInt64(&p.lastKafkaLagMs, lagMs)
 		}
 
+		if isCalendarChannel(channel) {
+			record, derr := p.decodeCalendarEvent(channel, msg.Value)
+			if derr != nil {
+				atomic.AddInt64(&p.decodeErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, derr)
+				continue
+			}
+			if err := validateCalendarEventRecord(record); err != nil {
+				atomic.AddInt64(&p.decodeErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, err)
+				continue
+			}
+			atomic.AddInt64(&p.decodedCount, 1)
+			if err := p.publishCalendarToSinks(ctx, channel, record); err != nil {
+				atomic.AddInt64(&p.publishErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, err)
+				select {
+				case errCh <- err:
+				default:
+				}
+				return
+			}
+			continue
+		}
+
 		evt, err := p.decodeEvent(channel, msg.Value)
 		if strings.EqualFold(channel, "indices") {
 			record, derr := decodeIndexHeatmapRecord(msg.Value, p.codecs[channel])
@@ -251,6 +276,64 @@ func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reade
 			return
 		}
 	}
+}
+
+func isCalendarChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "calendar_announcements", "calendar_actions", "calendar_events", "events":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *KafkaMarketProcessor) decodeCalendarEvent(channel string, wire []byte) (map[string]any, error) {
+	if len(wire) < 5 {
+		return nil, errors.New("invalid calendar avro payload")
+	}
+	if wire[0] != 0 {
+		return nil, errors.New("invalid calendar avro magic byte")
+	}
+	_ = binary.BigEndian.Uint32(wire[1:5])
+
+	codec, ok := p.codecs[channel]
+	if !ok || codec == nil {
+		return nil, fmt.Errorf("missing codec for channel=%s", channel)
+	}
+	native, _, err := codec.NativeFromBinary(wire[5:])
+	if err != nil {
+		return nil, err
+	}
+	record, ok := native.(map[string]any)
+	if !ok {
+		return nil, errors.New("invalid calendar avro record payload")
+	}
+	return record, nil
+}
+
+func validateCalendarEventRecord(record map[string]any) error {
+	if record == nil {
+		return errors.New("invalid calendar payload: nil")
+	}
+	if strings.TrimSpace(asString(record["event_id"])) == "" {
+		return errors.New("invalid calendar payload: missing event_id")
+	}
+	op := strings.ToLower(strings.TrimSpace(asString(record["op"])))
+	switch op {
+	case "insert", "update", "delete":
+	default:
+		return errors.New("invalid calendar payload: bad op")
+	}
+	return nil
+}
+
+func (p *KafkaMarketProcessor) publishCalendarToSinks(ctx context.Context, channel string, record map[string]any) error {
+	if p.redis != nil {
+		if err := p.redis.PublishCalendarEvent(ctx, p.source, channel, record); err != nil {
+			return fmt.Errorf("redis calendar publish failed: %w", err)
+		}
+	}
+	return nil
 }
 
 func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connectors.MarketEvent, error) {

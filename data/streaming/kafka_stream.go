@@ -42,6 +42,9 @@ func NewKafkaStream(brokers []string, topicPrefix string) *KafkaStream {
 			"raw":      1006,
 			"invalid":  1007,
 			"indices":  1008,
+			"calendar_events": 1009,
+			"calendar_announcements": 1010,
+			"calendar_actions":       1011,
 		},
 	}
 }
@@ -212,6 +215,9 @@ func (k *KafkaStream) CanonicalTopicsForSource(source string) []string {
 		fmt.Sprintf("%s.%s.meta", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.raw", k.TopicPrefix, src),
 		fmt.Sprintf("%s.%s.invalid", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.events", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.calendar_announcements", k.TopicPrefix, src),
+		fmt.Sprintf("%s.%s.calendar_actions", k.TopicPrefix, src),
 	}
 	if src == "nse" {
 		topics = append(topics, fmt.Sprintf("%s.%s.indices", k.TopicPrefix, src))
@@ -507,6 +513,132 @@ func schemaForChannel(channel string) string {
 	    }}}
 	  ]
 	}`
+	case "calendar_announcements":
+		return `{
+	  "type":"record",
+	  "name":"MarketCalendarAnnouncementEventV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"message_type","type":"string","default":"calendar_event"},
+	    {"name":"version","type":"long"},
+	    {"name":"sent_at","type":"string","default":""},
+	    {"name":"stream","type":"string","default":"corporate_announcements"},
+	    {"name":"op","type":"string"},
+	    {"name":"event_id","type":"string"},
+	    {"name":"hash","type":"string","default":""},
+	    {"name":"updated_at","type":"long"},
+	    {"name":"exchange","type":"string","default":""},
+	    {"name":"symbol","type":"string","default":""},
+	    {"name":"name","type":"string","default":""},
+	    {"name":"sector","type":"string","default":""},
+	    {"name":"event_type","type":"string","default":""},
+	    {"name":"event_category","type":"string","default":""},
+	    {"name":"date","type":"string","default":""},
+	    {"name":"event_timestamp","type":"long","default":0},
+	    {"name":"event_time","type":"string","default":""},
+	    {"name":"headline","type":"string","default":""},
+	    {"name":"short_title","type":"string","default":""},
+	    {"name":"display_date","type":"string","default":""},
+	    {"name":"event_group","type":"string","default":""},
+	    {"name":"description","type":"string","default":""},
+	    {"name":"is_important","type":"boolean","default":false},
+	    {"name":"importance_score","type":"int","default":0},
+	    {"name":"is_upcoming","type":"boolean","default":false},
+	    {"name":"days_to_event","type":"int","default":0},
+	    {"name":"source","type":"string","default":""},
+	    {"name":"raw_type","type":"string","default":""},
+	    {"name":"seq_id","type":"string","default":""}
+	  ]
+	}`
+	case "calendar_actions":
+		return `{
+	  "type":"record",
+	  "name":"MarketCalendarActionEventV1",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"message_type","type":"string","default":"calendar_event"},
+	    {"name":"version","type":"long"},
+	    {"name":"sent_at","type":"string","default":""},
+	    {"name":"stream","type":"string","default":"corporate_actions"},
+	    {"name":"op","type":"string"},
+	    {"name":"event_id","type":"string"},
+	    {"name":"hash","type":"string","default":""},
+	    {"name":"updated_at","type":"long"},
+	    {"name":"exchange","type":"string","default":""},
+	    {"name":"symbol","type":"string","default":""},
+	    {"name":"name","type":"string","default":""},
+	    {"name":"sector","type":"string","default":""},
+	    {"name":"event_type","type":"string","default":""},
+	    {"name":"event_category","type":"string","default":""},
+	    {"name":"date","type":"string","default":""},
+	    {"name":"event_timestamp","type":"long","default":0},
+	    {"name":"event_time","type":"string","default":""},
+	    {"name":"headline","type":"string","default":""},
+	    {"name":"short_title","type":"string","default":""},
+	    {"name":"display_date","type":"string","default":""},
+	    {"name":"event_group","type":"string","default":""},
+	    {"name":"description","type":"string","default":""},
+	    {"name":"ex_date","type":"string","default":""},
+	    {"name":"record_date","type":"string","default":""},
+	    {"name":"value","type":"double","default":0},
+	    {"name":"currency","type":"string","default":""},
+	    {"name":"ratio","type":"string","default":""},
+	    {"name":"face_value","type":"string","default":""},
+	    {"name":"is_important","type":"boolean","default":false},
+	    {"name":"importance_score","type":"int","default":0},
+	    {"name":"is_upcoming","type":"boolean","default":false},
+	    {"name":"days_to_event","type":"int","default":0},
+	    {"name":"source","type":"string","default":""},
+	    {"name":"raw_type","type":"string","default":""},
+	    {"name":"seq_id","type":"string","default":""}
+	  ]
+	}`
+	case "calendar_events", "events":
+		return `{
+	  "type":"record",
+	  "name":"MarketCalendarEventV2",
+	  "namespace":"marketlens.avro",
+	  "fields":[
+	    {"name":"message_type","type":"string","default":"calendar_event"},
+	    {"name":"version","type":"long"},
+	    {"name":"sent_at","type":"string","default":""},
+	    {"name":"stream","type":"string","default":""},
+	    {"name":"op","type":"string"},
+	    {"name":"event_id","type":"string"},
+	    {"name":"hash","type":"string","default":""},
+	    {"name":"updated_at","type":"long"},
+	    {"name":"exchange","type":"string","default":""},
+	    {"name":"symbol","type":"string","default":""},
+	    {"name":"name","type":"string","default":""},
+	    {"name":"sector","type":"string","default":""},
+	    {"name":"event_type","type":"string","default":""},
+	    {"name":"event_category","type":"string","default":""},
+	    {"name":"date","type":"string","default":""},
+	    {"name":"event_timestamp","type":"long","default":0},
+	    {"name":"event_time","type":"string","default":""},
+	    {"name":"headline","type":"string","default":""},
+	    {"name":"short_title","type":"string","default":""},
+	    {"name":"display_date","type":"string","default":""},
+	    {"name":"event_group","type":"string","default":""},
+	    {"name":"description","type":"string","default":""},
+	    {"name":"announcement_text","type":"string","default":""},
+	    {"name":"attachment_url","type":"string","default":""},
+	    {"name":"event_subtype","type":"string","default":""},
+	    {"name":"ex_date","type":"string","default":""},
+	    {"name":"record_date","type":"string","default":""},
+	    {"name":"value","type":"double","default":0},
+	    {"name":"currency","type":"string","default":""},
+	    {"name":"ratio","type":"string","default":""},
+	    {"name":"face_value","type":"string","default":""},
+	    {"name":"is_important","type":"boolean","default":false},
+	    {"name":"importance_score","type":"int","default":0},
+	    {"name":"is_upcoming","type":"boolean","default":false},
+	    {"name":"days_to_event","type":"int","default":0},
+	    {"name":"source","type":"string","default":""},
+	    {"name":"raw_type","type":"string","default":""},
+	    {"name":"seq_id","type":"string","default":""}
+	  ]
+	}`
 	default:
 		return `{
 	  "type":"record",
@@ -538,10 +670,14 @@ func schemaForChannel(channel string) string {
 
 func normalizeChannel(channel string) string {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
-	case "trades", "quotes", "bars", "meta", "snapshots", "raw", "invalid", "indices":
+	case "trades", "quotes", "bars", "meta", "snapshots", "raw", "invalid", "indices", "calendar_events", "calendar_announcements", "calendar_actions":
 		return strings.ToLower(strings.TrimSpace(channel))
 	case "snapshot":
 		return "snapshots"
+	case "events":
+		return "calendar_events"
+	case "calendar_events":
+		return "calendar_events"
 	default:
 		return "meta"
 	}

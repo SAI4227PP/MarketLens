@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"marketlens/data/connectors"
@@ -23,6 +24,7 @@ type RedisStream struct {
 	Key                  string
 	ltpKey               string
 	bboKey               string
+	calendarKeyPrefix    string
 	lastCandlePrefix     string
 	finalCandlePrefix    string
 	updatesChannel       string
@@ -54,6 +56,7 @@ func NewRedisStream(addr, key string) *RedisStream {
 		Key:                  base,
 		ltpKey:               base + ":ltp",
 		bboKey:               base + ":bbo",
+		calendarKeyPrefix:    base + ":calendar",
 		lastCandlePrefix:     base + ":candle",
 		finalCandlePrefix:    base + ":candle_final",
 		updatesChannel:       base + ":updates",
@@ -173,6 +176,259 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	pipe.Publish(ctx, r.updatesChannel, packed)
 	_, err = pipe.Exec(ctx)
 	return err
+}
+
+func (r *RedisStream) PublishCalendarEvent(ctx context.Context, source string, channel string, record map[string]any) error {
+	if r == nil || r.client == nil {
+		return errors.New("redis client is not initialized")
+	}
+	if record == nil {
+		return errors.New("calendar record is nil")
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = strings.ToLower(strings.TrimSpace(redisAsString(record["source"])))
+	}
+	if src == "" {
+		src = "unknown"
+	}
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "" {
+		ch = "calendar_events"
+	}
+	eventID := strings.TrimSpace(redisAsString(record["event_id"]))
+	if eventID == "" {
+		return errors.New("calendar record missing event_id")
+	}
+	op := strings.ToLower(strings.TrimSpace(redisAsString(record["op"])))
+	if op == "" {
+		op = "update"
+		record["op"] = op
+	}
+
+	body, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+
+	baseKey := r.calendarCacheKey(src, ch)
+	updatesChannel := r.calendarCacheUpdatesChannel(src, ch)
+	fieldKey := strings.ToUpper(strings.TrimSpace(eventID))
+
+	pipe := r.client.Pipeline()
+	if op == "delete" {
+		pipe.HDel(ctx, baseKey, fieldKey)
+	} else {
+		pipe.HSet(ctx, baseKey, fieldKey, body)
+		pipe.Persist(ctx, baseKey)
+		r.queueHashExpiry(ctx, pipe, baseKey)
+	}
+	pipe.Publish(ctx, updatesChannel, body)
+	_, err = pipe.Exec(ctx)
+	return err
+}
+
+func (r *RedisStream) calendarCacheKey(source, channel string) string {
+	base := strings.TrimSpace(r.calendarKeyPrefix)
+	if base == "" {
+		base = strings.TrimSpace(r.Key) + ":calendar"
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "" {
+		ch = "calendar_events"
+	}
+	return fmt.Sprintf("%s:%s:%s", base, src, ch)
+}
+
+func (r *RedisStream) calendarCacheUpdatesChannel(source, channel string) string {
+	return r.calendarCacheKey(source, channel) + ":updates"
+}
+
+func (r *RedisStream) SubscribeCalendarEvents(ctx context.Context, buffer int, source, channel string) (<-chan map[string]any, func(), error) {
+	if r == nil || r.client == nil {
+		return nil, nil, errors.New("redis client is not initialized")
+	}
+	if buffer <= 0 {
+		buffer = 512
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	channels := parseCalendarChannels(channel)
+	if len(channels) == 0 {
+		channels = []string{"calendar_announcements", "calendar_actions"}
+	}
+
+	var (
+		pubsub *redis.PubSub
+		err    error
+	)
+	updateTopics := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		updateTopics = append(updateTopics, r.calendarCacheUpdatesChannel(src, ch))
+	}
+	pubsub = r.client.Subscribe(ctx, updateTopics...)
+	if pubsub == nil {
+		return nil, nil, errors.New("redis pubsub is not initialized")
+	}
+	if _, err = pubsub.Receive(ctx); err != nil {
+		_ = pubsub.Close()
+		return nil, nil, err
+	}
+
+	out := make(chan map[string]any, buffer)
+	msgs := pubsub.Channel()
+	done := make(chan struct{})
+	go func() {
+		defer close(out)
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-msgs:
+				if !ok {
+					return
+				}
+				row := map[string]any{}
+				if err := json.Unmarshal([]byte(msg.Payload), &row); err != nil {
+					continue
+				}
+				if strings.TrimSpace(redisAsString(row["source"])) == "" {
+					row["source"] = src
+				}
+				if strings.TrimSpace(redisAsString(row["calendar_channel"])) == "" {
+					row["calendar_channel"] = calendarChannelFromUpdatesTopic(msg.Channel)
+				}
+				select {
+				case out <- row:
+				default:
+				}
+			}
+		}
+	}()
+	cancel := func() {
+		_ = pubsub.Close()
+		<-done
+	}
+	return out, cancel, nil
+}
+
+func (r *RedisStream) LatestCalendarSnapshot(ctx context.Context, source, channel string, limit int) ([]map[string]any, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("redis client is not initialized")
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "unknown"
+	}
+	channels := parseCalendarChannels(channel)
+	if len(channels) == 0 {
+		channels = []string{"calendar_announcements", "calendar_actions"}
+	}
+
+	rows := make([]map[string]any, 0, 256)
+	for _, c := range channels {
+		key := r.calendarCacheKey(src, c)
+		rawRows, err := r.client.HGetAll(ctx, key).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, raw := range rawRows {
+			row := map[string]any{}
+			if err := json.Unmarshal([]byte(raw), &row); err != nil {
+				continue
+			}
+			if strings.TrimSpace(redisAsString(row["source"])) == "" {
+				row["source"] = src
+			}
+			if strings.TrimSpace(redisAsString(row["calendar_channel"])) == "" {
+				row["calendar_channel"] = c
+			}
+			rows = append(rows, row)
+		}
+	}
+
+	sort.Slice(rows, func(i, j int) bool {
+		iu := int64(toFloat(rows[i]["updated_at"]))
+		ju := int64(toFloat(rows[j]["updated_at"]))
+		if iu == ju {
+			ie := strings.ToUpper(strings.TrimSpace(redisAsString(rows[i]["event_id"])))
+			je := strings.ToUpper(strings.TrimSpace(redisAsString(rows[j]["event_id"])))
+			return ie < je
+		}
+		return iu > ju
+	})
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
+}
+
+func parseCalendarChannels(raw string) []string {
+	selected := map[string]struct{}{}
+	for _, part := range strings.Split(raw, ",") {
+		ch := normalizeCalendarChannelToken(part)
+		if ch == "" {
+			continue
+		}
+		if ch == "all" {
+			selected["calendar_announcements"] = struct{}{}
+			selected["calendar_actions"] = struct{}{}
+			continue
+		}
+		selected[ch] = struct{}{}
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	preferred := []string{"calendar_announcements", "calendar_actions", "calendar_events"}
+	out := make([]string, 0, len(selected))
+	for _, ch := range preferred {
+		if _, ok := selected[ch]; ok {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+func normalizeCalendarChannelToken(channel string) string {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "announcements", "announcement", "calendar_announcements":
+		return "calendar_announcements"
+	case "actions", "action", "calendar_actions":
+		return "calendar_actions"
+	case "events", "event", "calendar_events":
+		return "calendar_events"
+	case "all", "*":
+		return "all"
+	default:
+		return ""
+	}
+}
+
+func calendarChannelFromUpdatesTopic(topic string) string {
+	t := strings.TrimSpace(topic)
+	if t == "" {
+		return ""
+	}
+	parts := strings.Split(t, ":")
+	if len(parts) < 2 {
+		return ""
+	}
+	idx := len(parts) - 2
+	if idx < 0 || idx >= len(parts) {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(parts[idx]))
 }
 
 func (r *RedisStream) SubscribeMarket(ctx context.Context, buffer int) (<-chan connectors.MarketEvent, func(), error) {

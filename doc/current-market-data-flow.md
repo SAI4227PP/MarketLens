@@ -27,7 +27,8 @@
 +-------------------------------------------------+
 | KafkaMarketProcessor                            |
 | Consumes: trades, quotes, bars, meta, snapshots,|
-|           indices                               |
+|           indices, calendar_announcements,      |
+|           calendar_actions                      |
 +--------+------------------------+--------------+
          |                        |
          v                        v
@@ -110,6 +111,10 @@ Endpoint: `/v1/ws/market/stream`
 - Candle stream:
   - `?provider=alpaca&stream=candles&interval=1m`
   - optional: `include_final=1`
+- Calendar stream:
+  - single channel: `?provider=nse&stream=calendar&calendar_channel=calendar_actions`
+  - both channels: `?provider=nse&stream=calendar&calendar_channel=calendar_announcements&calendar_channel=calendar_actions`
+  - `calendar_channel` options: `calendar_announcements`, `calendar_actions`, `calendar_events`
 - Common options:
   - `snapshot=1|0`
   - `snapshot_limit=<n>`
@@ -119,6 +124,7 @@ WS payload types:
   - initial: `snapshot` (bucketed data: `trades`, `quotes`, `snapshots`)
   - live: `trade_update`, `quote_update`, `snapshot_update`
 - Candles: `snapshot`, `candle_update`
+- Calendar: `snapshot`, `calendar_insert`, `calendar_update`, `calendar_delete`
 
 Tick field rules:
 - Trade: `price`, `size` (no `bid`, `ask`, `bid_size`, `ask_size`)
@@ -130,7 +136,18 @@ NSE trade note:
 
 NSE indices note:
 - NSE index heatmap payloads are published to `market.nse.indices` (Avro `indices` schema).
-- Current processor path validates/decode-counts them but does not fan them out to Redis/WS.
+- Current processor path validates/decode-counts them and fans out heatmap views to Redis.
+
+NSE calendar note:
+- NSE calendar events are published to:
+  - `market.nse.calendar_announcements`
+  - `market.nse.calendar_actions`
+- KafkaMarketProcessor consumes both calendar channels and writes Redis downstream calendar cache:
+  - `market.price.latest:calendar:nse:calendar_announcements`
+  - `market.price.latest:calendar:nse:calendar_actions`
+- Redis calendar pub/sub channels:
+  - `market.price.latest:calendar:nse:calendar_announcements:updates`
+  - `market.price.latest:calendar:nse:calendar_actions:updates`
 
 ## Notes
 

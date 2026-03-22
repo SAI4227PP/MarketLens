@@ -46,6 +46,7 @@ var (
 	wsErrors            int64
 	ticksUpdatesSent    int64
 	candlesUpdatesSent  int64
+	calendarUpdatesSent int64
 	heatmapUpdatesSent  int64
 	wsSlowClientDrops   int64
 	wsWriteStateMu      sync.Mutex
@@ -102,6 +103,7 @@ func MarketStreamWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if raw := strings.TrimSpace(r.URL.Query().Get("snapshot")); raw != "" {
 		includeSnapshot = parseBool(raw)
 	}
+	calendarChannel, calendarChannelLabel := parseCalendarStreamChannelValues(r.URL.Query()["calendar_channel"])
 	snapshotLimit := parseSnapshotLimit(r.URL.Query().Get("snapshot_limit"))
 	heatmapIndex := strings.TrimSpace(r.URL.Query().Get("index"))
 	heatmapTopic := strings.TrimSpace(r.URL.Query().Get("topic"))
@@ -135,6 +137,8 @@ func MarketStreamWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	switch streamMode {
 	case "candles":
 		streamCandles(ctx, conn, redisStream, provider, source, interval, includeFinal, includeSnapshot, snapshotLimit)
+	case "calendar":
+		streamCalendar(ctx, conn, redisStream, provider, source, calendarChannel, calendarChannelLabel, includeSnapshot, snapshotLimit)
 	case "heatmap":
 		streamHeatmap(ctx, conn, redisStream, provider, heatmapSub, includeSnapshot)
 	default:
@@ -160,7 +164,7 @@ func streamTicks(
 	defer cancel()
 
 	if includeSnapshot {
-		if err := writeInitialSnapshot(ctx, conn, redisStream, provider, source, "ticks", "", false, snapshotLimit, ""); err != nil {
+		if err := writeInitialSnapshot(ctx, conn, redisStream, provider, source, "ticks", "", false, snapshotLimit, "", "all"); err != nil {
 			log.Printf("market stream ws snapshot write failed provider=%s stream=ticks: %v", provider, err)
 			return
 		}
@@ -233,7 +237,7 @@ func streamCandles(
 	defer cancel()
 
 	if includeSnapshot {
-		if err := writeInitialSnapshot(ctx, conn, redisStream, provider, source, "candles", interval, includeFinal, snapshotLimit, ""); err != nil {
+		if err := writeInitialSnapshot(ctx, conn, redisStream, provider, source, "candles", interval, includeFinal, snapshotLimit, "", "all"); err != nil {
 			log.Printf("market stream ws snapshot write failed provider=%s stream=candles interval=%s: %v", provider, interval, err)
 			return
 		}
@@ -277,6 +281,75 @@ func streamCandles(
 				continue
 			}
 			if err := flushWSBatch(ctx, conn, provider, "candles", &pending); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func streamCalendar(
+	ctx context.Context,
+	conn *websocket.Conn,
+	redisStream *streaming.RedisStream,
+	provider string,
+	source string,
+	calendarChannel string,
+	calendarChannelLabel string,
+	includeSnapshot bool,
+	snapshotLimit int,
+) {
+	updates, cancel, err := redisStream.SubscribeCalendarEvents(ctx, 8192, source, calendarChannel)
+	if err != nil {
+		atomic.AddInt64(&wsErrors, 1)
+		log.Printf("market stream ws subscribe failed provider=%s stream=calendar channel=%s: %v", provider, calendarChannel, err)
+		return
+	}
+	defer cancel()
+
+	if includeSnapshot {
+		if err := writeInitialSnapshot(ctx, conn, redisStream, provider, source, "calendar", "", false, snapshotLimit, "", calendarChannelLabel); err != nil {
+			log.Printf("market stream ws snapshot write failed provider=%s stream=calendar channel=%s: %v", provider, calendarChannel, err)
+			return
+		}
+	}
+	batchTicker := time.NewTicker(wsBatchInterval)
+	defer batchTicker.Stop()
+	pending := make([]WSMessage, 0, wsBatchMax)
+
+	for {
+		select {
+		case <-ctx.Done():
+			_ = flushWSBatch(ctx, conn, provider, "calendar", &pending)
+			return
+		case <-batchTicker.C:
+			if err := flushWSBatch(ctx, conn, provider, "calendar", &pending); err != nil {
+				return
+			}
+		case row, ok := <-updates:
+			if !ok {
+				_ = flushWSBatch(ctx, conn, provider, "calendar", &pending)
+				return
+			}
+			for {
+				select {
+				case newer, ok := <-updates:
+					if !ok {
+						_ = flushWSBatch(ctx, conn, provider, "calendar", &pending)
+						return
+					}
+					row = newer
+				default:
+					goto appendCalendar
+				}
+			}
+		appendCalendar:
+			if err := appendWSMessageWithLimit(&pending, calendarUpdatePayload(provider, row), "calendar"); err != nil {
+				return
+			}
+			if len(pending) < wsBatchMax {
+				continue
+			}
+			if err := flushWSBatch(ctx, conn, provider, "calendar", &pending); err != nil {
 				return
 			}
 		}
@@ -431,6 +504,20 @@ func heatmapUpdatePayload(provider string, row map[string]any) WSMessage {
 	return WSMessage{
 		Type:     "heatmap_update",
 		Stream:   "heatmap",
+		Provider: provider,
+		Data:     row,
+	}
+}
+
+func calendarUpdatePayload(provider string, row map[string]any) WSMessage {
+	op := strings.ToLower(strings.TrimSpace(asString(row["op"])))
+	typeName := "calendar_update"
+	if op == "insert" || op == "update" || op == "delete" {
+		typeName = "calendar_" + op
+	}
+	return WSMessage{
+		Type:     typeName,
+		Stream:   "calendar",
 		Provider: provider,
 		Data:     row,
 	}
@@ -813,6 +900,8 @@ func trackWSUpdatesSent(stream string, batch []WSMessage) {
 		atomic.AddInt64(&ticksUpdatesSent, int64(len(batch)))
 	case "candles":
 		atomic.AddInt64(&candlesUpdatesSent, int64(len(batch)))
+	case "calendar":
+		atomic.AddInt64(&calendarUpdatesSent, int64(len(batch)))
 	case "heatmap":
 		var sent int64
 		for i := range batch {
@@ -846,6 +935,7 @@ func writeInitialSnapshot(
 	includeFinal bool,
 	snapshotLimit int,
 	heatmapIndex string,
+	calendarChannel string,
 ) error {
 	switch streamMode {
 	case "candles":
@@ -897,6 +987,18 @@ func writeInitialSnapshot(
 			"stream":   "heatmap",
 			"provider": provider,
 			"data":     bundle,
+		})
+	case "calendar":
+		rows, err := redisStream.LatestCalendarSnapshot(ctx, source, calendarChannel, snapshotLimit)
+		if err != nil {
+			return err
+		}
+		return writeJSONWithTimeout(ctx, conn, map[string]any{
+			"type":             "snapshot",
+			"stream":           "calendar",
+			"provider":         provider,
+			"calendar_channel": calendarChannel,
+			"data":             rows,
 		})
 	default:
 		rows, err := redisStream.LatestSnapshot(ctx, snapshotLimit, source)
@@ -1032,6 +1134,7 @@ func MarketWSMetrics() map[string]int64 {
 		"ws_errors_total":            atomic.LoadInt64(&wsErrors),
 		"ticks_updates_sent_total":   atomic.LoadInt64(&ticksUpdatesSent),
 		"candles_updates_sent_total": atomic.LoadInt64(&candlesUpdatesSent),
+		"calendar_updates_sent_total": atomic.LoadInt64(&calendarUpdatesSent),
 		"heatmap_updates_sent_total": atomic.LoadInt64(&heatmapUpdatesSent),
 		"ws_slow_client_drops_total": atomic.LoadInt64(&wsSlowClientDrops),
 	}
@@ -1093,12 +1196,66 @@ func parseMarketStreamMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "candles", "candle", "condle":
 		return "candles"
+	case "calendar", "events":
+		return "calendar"
 	case "heatmap":
 		return "heatmap"
 	case "ticks", "tick", "ticker":
 		return "ticks"
 	default:
 		return defaultMarketStreamMode
+	}
+}
+
+func parseCalendarStreamChannelValues(rawValues []string) (string, string) {
+	if len(rawValues) == 0 {
+		return "calendar_announcements,calendar_actions", "calendar_announcements,calendar_actions"
+	}
+	selected := map[string]struct{}{}
+	for _, raw := range rawValues {
+		for _, token := range strings.Split(raw, ",") {
+			normalized := normalizeCalendarStreamChannelToken(token)
+			if normalized == "" {
+				continue
+			}
+			if normalized == "all" {
+				return "calendar_announcements,calendar_actions", "calendar_announcements,calendar_actions"
+			}
+			selected[normalized] = struct{}{}
+		}
+	}
+	if len(selected) == 0 {
+		return "calendar_announcements,calendar_actions", "calendar_announcements,calendar_actions"
+	}
+	ordered := make([]string, 0, 2)
+	if _, ok := selected["calendar_announcements"]; ok {
+		ordered = append(ordered, "calendar_announcements")
+	}
+	if _, ok := selected["calendar_actions"]; ok {
+		ordered = append(ordered, "calendar_actions")
+	}
+	if _, ok := selected["calendar_events"]; ok {
+		ordered = append(ordered, "calendar_events")
+	}
+	if len(ordered) == 0 {
+		return "calendar_announcements,calendar_actions", "calendar_announcements,calendar_actions"
+	}
+	joined := strings.Join(ordered, ",")
+	return joined, joined
+}
+
+func normalizeCalendarStreamChannelToken(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "announcements", "announcement", "calendar_announcements":
+		return "calendar_announcements"
+	case "actions", "action", "calendar_actions":
+		return "calendar_actions"
+	case "events", "event", "calendar_events":
+		return "calendar_events"
+	case "all", "*":
+		return "all"
+	default:
+		return ""
 	}
 }
 

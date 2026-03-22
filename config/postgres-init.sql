@@ -766,6 +766,77 @@ CREATE TABLE IF NOT EXISTS earnings_analytics (
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS corporate_actions (
+    id BIGSERIAL PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE,
+    exchange TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sector TEXT,
+    event_type TEXT NOT NULL,
+    event_category TEXT NOT NULL,
+    date DATE NOT NULL,
+    event_timestamp BIGINT NOT NULL,
+    event_time TEXT NOT NULL DEFAULT 'UNKNOWN',
+    headline TEXT,
+    short_title TEXT,
+    display_date TEXT,
+    event_group TEXT,
+    description TEXT,
+    ex_date DATE,
+    record_date DATE,
+    value DOUBLE PRECISION,
+    currency TEXT,
+    is_important BOOLEAN NOT NULL DEFAULT FALSE,
+    importance_score INTEGER NOT NULL DEFAULT 0,
+    is_upcoming BOOLEAN NOT NULL DEFAULT FALSE,
+    days_to_event INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    raw_type TEXT NOT NULL,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_symbol_date
+    ON corporate_actions(symbol, date);
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_event_timestamp
+    ON corporate_actions(event_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_act_full
+    ON corporate_actions(exchange, date, symbol);
+
+CREATE TABLE IF NOT EXISTS corporate_announcements (
+    id BIGSERIAL PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE,
+    exchange TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sector TEXT,
+    event_type TEXT NOT NULL,
+    event_category TEXT NOT NULL,
+    date DATE NOT NULL,
+    event_timestamp BIGINT NOT NULL,
+    event_time TEXT NOT NULL,
+    headline TEXT,
+    short_title TEXT,
+    display_date TEXT,
+    event_group TEXT,
+    description TEXT,
+    announcement_text TEXT,
+    is_important BOOLEAN NOT NULL DEFAULT FALSE,
+    importance_score INTEGER NOT NULL DEFAULT 0,
+    is_upcoming BOOLEAN NOT NULL DEFAULT FALSE,
+    days_to_event INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    raw_type TEXT NOT NULL,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_corporate_announcements_symbol_date
+    ON corporate_announcements(symbol, date);
+CREATE INDEX IF NOT EXISTS idx_corporate_announcements_event_timestamp
+    ON corporate_announcements(event_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_ann_full
+    ON corporate_announcements(exchange, date, symbol);
+
 CREATE TABLE IF NOT EXISTS macro_data (
     id BIGSERIAL PRIMARY KEY,
     date DATE NOT NULL,

@@ -132,6 +132,20 @@ Universal book and stream-subscription policy:
 - API startup bootstraps market runtime for enabled sources (`MARKET_RUNTIME_NSE_ENABLED`, `MARKET_RUNTIME_ALPACA_ENABLED`).
 - NSE realtime path emits derived trade events (event_type=t) with price>0, size=0, and no bid/ask.
 - NSE also publishes index heatmap payloads to `market.nse.indices` (Avro channel `indices`, schema id `1008`).
+- NSE calendar engine publishes strict per-message calendar events to:
+  - `market.nse.calendar_announcements` (schema id `1010`)
+  - `market.nse.calendar_actions` (schema id `1011`)
+- Kafka market processor (NSE runtime) consumes calendar topics and writes Redis downstream calendar cache.
+- Redis downstream calendar cache keys:
+  - `<MARKET_STREAM_KEY>:calendar:nse:calendar_announcements`
+  - `<MARKET_STREAM_KEY>:calendar:nse:calendar_actions`
+- Redis downstream calendar update channels:
+  - `<MARKET_STREAM_KEY>:calendar:nse:calendar_announcements:updates`
+  - `<MARKET_STREAM_KEY>:calendar:nse:calendar_actions:updates`
+- Market websocket now supports calendar downstream mode from Redis:
+  - single channel: `/v1/ws/market/stream?provider=nse&stream=calendar&calendar_channel=calendar_actions`
+  - both channels: `/v1/ws/market/stream?provider=nse&stream=calendar&calendar_channel=calendar_announcements&calendar_channel=calendar_actions`
+  - `calendar_channel` supports `calendar_announcements`, `calendar_actions`, `calendar_events`.
 - Manual `symbols` / `include_symbols` are constrained to symbols present in the universal book.
 - Exchange alias handling supports MIC/name variants (examples: `XNAS`/`NASDAQ`, `XNYS`/`NYSE`, `XASE`/`AMEX`, `ARCX`/`ARCA`).
 
@@ -164,6 +178,7 @@ Recommended entry points:
 - [Factor Library Guide](doc/Engines/factor-library-engine-professional-guide.md)
 - [Economic Engine Guide](doc/Engines/economic-engine-professional-guide.md)
 - [Calendar Events Engine Guide (NASDAQ + NSE)](doc/Engines/nasdaq-engine-professional-guide.md)
+- [NSE Calendar Events API Endpoints](doc/Engines/nse-calendar-events-api-endpoints.md)
 - [Meta Strategy Engine Guide](doc/Engines/meta-strategy-engine-professional-guide.md)
 - [Portfolio Guide](doc/Engines/portfolio-optimizer-engine-professional-guide.md)
 - [Risk Guide](doc/Engines/risk-engine-professional-guide.md)
@@ -174,15 +189,29 @@ Recommended entry points:
 - [Time Series Guide](doc/Engines/timeseries-engine-professional-guide.md)
 - [ClickHouse Guide](doc/clickhouse-professional-guide.md)
 
-Calendar events quick examples:
-- `GET /v1/calendar-events/calendar-earnings?exchange=NSE&symbol=RELIANCE`
-- `GET /v1/calendar-events/calendar-earnings?exchange=NASDAQ&name=Apple`
-- `GET /v1/calendar-events/stock-earnings?exchange=NSE&name=Tata%20Consultancy`
-- `GET /v1/calendar-events/earnings-estimate?exchange=NASDAQ&symbol=MSFT`
+Calendar events REST API (NSE):
 
-Notes:
-- `exchange` supports `NASDAQ` and `NSE` (`market` is also accepted as an alias).
-- `stock-earnings` and `earnings-estimate` accept either `symbol` or `name`.
+1. GET /v1/calendar-events/announcements
+Query params: date (optional), from (optional), to (optional), symbol (optional), name (optional), type (optional), limit (optional, default 50), offset (optional, default 0).
+Purpose: returns NSE corporate announcements from PostgreSQL with pagination.
+
+2. GET /v1/calendar-events/actions
+Query params: date (optional), from (optional), to (optional), symbol (optional), name (optional), type (optional), limit (optional, default 50), offset (optional, default 0).
+Purpose: returns NSE corporate actions from PostgreSQL with pagination.
+
+3. GET /v1/calendar-events/all
+Query params: date (optional), from (optional), to (optional), symbol (optional), name (optional), type (optional), limit (optional, default 50), offset (optional, default 0).
+Purpose: returns merged announcements + actions with stream labels (`announcement` or `action`).
+
+Example requests:
+- GET /v1/calendar-events/announcements?from=2026-03-20&to=2026-03-25&limit=50&offset=0
+- GET /v1/calendar-events/actions?date=2026-03-22&symbol=RELIANCE
+- GET /v1/calendar-events/all?from=2026-03-20&to=2026-03-25&type=all&limit=50&offset=0
+
+Response notes:
+- `date` has priority over `from` and `to`.
+- For `date=YYYY-MM-DD`, response normalizes `from` and `to` to the same date.
+- Sorting order is `date ASC, is_important DESC, importance_score DESC, event_timestamp ASC`.
 
 ## 8. Local Development
 Prerequisites:

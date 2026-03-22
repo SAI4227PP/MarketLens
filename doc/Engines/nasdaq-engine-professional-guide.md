@@ -314,6 +314,28 @@ After `persist(...)`, engine writes structured rows to:
 - `nasdaq_earnings_estimate`
   - includes `confidence_score` (nullable)
 
+## 6.3 NSE Calendar Kafka + Redis Downstream
+NSE calendar engine also publishes strict per-event Kafka messages (one message per event):
+- `market.nse.calendar_announcements` (schema id `1010`)
+- `market.nse.calendar_actions` (schema id `1011`)
+
+Kafka payload contract highlights:
+- `message_type = calendar_event`
+- `op in {insert, update, delete}`
+- partition key: `symbol` when available, fallback `event_id`
+- stream-specific strict fields:
+  - announcements omit action-only fields (`ex_date`, `record_date`, `value`, `currency`, `ratio`, `face_value`)
+  - actions omit announcement-only fields (`announcement_text`, `attachment_url`, `event_subtype`)
+
+Downstream runtime integration:
+- `KafkaMarketProcessor` consumes both calendar channels for NSE runtime
+- Redis downstream cache keys:
+  - `market.price.latest:calendar:nse:calendar_announcements`
+  - `market.price.latest:calendar:nse:calendar_actions`
+- Redis pub/sub channels:
+  - `market.price.latest:calendar:nse:calendar_announcements:updates`
+  - `market.price.latest:calendar:nse:calendar_actions:updates`
+
 ## 7. ClickHouse Schema
 Defined in `ClickHouseRecordStore.Setup`:
 - `nasdaq_earnings_calendar`

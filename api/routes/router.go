@@ -46,7 +46,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/coingecko/history", CoinGeckoHistoryHandler)
 	mux.HandleFunc("/v1/coingecko/status-updates", CoinGeckoStatusUpdatesHandler)
 
-	// SEC professional fundamentals engine endpoints. // done
+	// professional fundamentals engine endpoints. // done
 	mux.HandleFunc("/v1/financials-reported", CompanyFundamentalsFinancialsReportedHandler)
 	mux.HandleFunc("/v1/company-profile", CompanyFundamentalsCompanyProfileHandler)
 	mux.HandleFunc("/v1/metric", CompanyFundamentalsMetricHandler)
@@ -64,9 +64,16 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
 
 	// Calendar events engine endpoints.
-	mux.HandleFunc("/v1/calendar-events/calendar-earnings", NasdaqCalendarEarningsHandler)
-	mux.HandleFunc("/v1/calendar-events/stock-earnings", NasdaqStockEarningsHandler)
-	mux.HandleFunc("/v1/calendar-events/earnings-estimate", NasdaqEarningsEstimateHandler)
+	// mux.HandleFunc("/v1/calendar-events/calendar-earnings", NasdaqCalendarEarningsHandler)
+	// mux.HandleFunc("/v1/calendar-events/stock-earnings", NasdaqStockEarningsHandler)
+	// mux.HandleFunc("/v1/calendar-events/earnings-estimate", NasdaqEarningsEstimateHandler)
+	// mux.HandleFunc("/v1/calendar-events/announcements", NasdaqCalendarAnnouncementsHandler)
+	// mux.HandleFunc("/v1/calendar-events/action", NasdaqCalendarActionsHandler)
+
+       // Calendar events engine endpoints.  //done
+	mux.HandleFunc("/v1/calendar-events/announcements", NSECalendarAnnouncementsHandler)
+	mux.HandleFunc("/v1/calendar-events/actions", NSECalendarActionsHandler)
+	mux.HandleFunc("/v1/calendar-events/all", NSECalendarAllHandler)
 
 	// Economic macro data endpoint.
 	mux.HandleFunc("/v1/economic", EconomicHandler)
