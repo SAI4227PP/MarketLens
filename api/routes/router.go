@@ -130,8 +130,6 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/research/meta-strategy/optimize", MetaStrategyOptimizeHandler)
 	// Alpha decay monitoring endpoint for strategy health.
 	mux.HandleFunc("/v1/research/strategy-health", StrategyHealthHandler)
-	// Feature/factor automation status endpoint.
-	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

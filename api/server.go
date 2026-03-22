@@ -18,8 +18,10 @@ func main() {
 
 	startFeatureFactorAutomation(rootCtx, loadAutomationConfig())
 	startMarketRealtimeRuntime(rootCtx)
+	startCalendarAutomation(rootCtx, loadCalendarAutomationConfig())
 
 	mux := routes.NewMux()
+	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
 
 	addr := envOrDefault("API_ADDR", ":8080")
 	readHeaderTimeout := durationMsEnvOrDefault("API_READ_HEADER_TIMEOUT_MS", 2000)
