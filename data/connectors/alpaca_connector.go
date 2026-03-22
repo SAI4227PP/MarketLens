@@ -103,6 +103,7 @@ type AlpacaConnector struct {
 	kafkaDroppedCount  int64
 	dropMu            sync.Mutex
 	droppedBySymbol   map[string]int64
+	wsSymbolCap       atomic.Int64
 }
 
 type alpacaSymbolMeta struct {
@@ -237,7 +238,7 @@ func NewAlpacaConnectorWithConfig(cfg AlpacaConfig) *AlpacaConnector {
 	if interval <= 0 {
 		interval = 100 * time.Millisecond
 	}
-	return &AlpacaConnector{
+	a := &AlpacaConnector{
 		cfg:            cfg,
 		client:         &http.Client{Timeout: 15 * time.Second},
 		eventBatches:   make(chan []MarketEvent, 1024),
@@ -261,6 +262,52 @@ func NewAlpacaConnectorWithConfig(cfg AlpacaConfig) *AlpacaConnector {
 		kafkaWorkerQueues: []chan MarketEvent{},
 		droppedBySymbol: map[string]int64{},
 	}
+	a.wsSymbolCap.Store(int64(alpacaConfiguredRealtimeCap(cfg.RealtimeSymbols)))
+	return a
+}
+
+func alpacaConfiguredRealtimeCap(cfgRealtime int) int {
+	cap := cfgRealtime
+	if cap <= 0 {
+		cap = 30
+	}
+	if cap > 30 {
+		cap = 30
+	}
+	return cap
+}
+
+func (a *AlpacaConnector) effectiveRealtimeSymbolCap() int {
+	configured := alpacaConfiguredRealtimeCap(a.cfg.RealtimeSymbols)
+	discovered := int(a.wsSymbolCap.Load())
+	if discovered > 0 && discovered < configured {
+		return discovered
+	}
+	return configured
+}
+
+func (a *AlpacaConnector) recordRealtimeSymbolCap(capacity int) {
+	if capacity <= 0 {
+		return
+	}
+	configured := alpacaConfiguredRealtimeCap(a.cfg.RealtimeSymbols)
+	if capacity > configured {
+		capacity = configured
+	}
+	for {
+		current := int(a.wsSymbolCap.Load())
+		if current > 0 && current <= capacity {
+			return
+		}
+		if a.wsSymbolCap.CompareAndSwap(int64(current), int64(capacity)) {
+			return
+		}
+	}
+}
+
+func isAlpacaSymbolLimitError(msg string) bool {
+	m := strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(m, "symbol limit exceeded")
 }
 
 func (a *AlpacaConnector) Name() string { return "alpaca" }
@@ -399,31 +446,55 @@ func (a *AlpacaConnector) subscribe(ctx context.Context, conn *websocket.Conn) e
 		return err
 	}
 	symbols = dedupeUpperSymbols(symbols)
-	const hardRealtimeLimit = 30
-	if len(symbols) > hardRealtimeLimit {
-		symbols = symbols[:hardRealtimeLimit]
+	maxSymbols := a.effectiveRealtimeSymbolCap()
+	if len(symbols) > maxSymbols {
+		symbols = symbols[:maxSymbols]
+	}
+	if len(symbols) == 0 {
+		return errors.New("alpaca subscribe skipped: no symbols after cap")
 	}
 
-	payload := map[string]any{
-		"action": "subscribe",
-	}
-	for _, ch := range normalizeAlpacaStreamChannels(a.cfg.StreamChannels) {
-		payload[ch] = symbols
-	}
-	if err := a.writeJSON(ctx, conn, payload); err != nil {
-		return err
-	}
-	ackCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	return a.waitForControlEvent(ackCtx, func(e alpacaStreamEvent) (bool, error) {
-		if e.EventType == "error" {
-			return false, fmt.Errorf("alpaca subscribe error: %s", e.Msg)
+	channels := normalizeAlpacaStreamChannels(a.cfg.StreamChannels)
+	attemptSymbols := append([]string(nil), symbols...)
+	for {
+		payload := map[string]any{
+			"action": "subscribe",
 		}
-		if e.EventType == "subscription" {
-			return true, nil
+		for _, ch := range channels {
+			payload[ch] = attemptSymbols
 		}
-		return false, nil
-	})
+		if err := a.writeJSON(ctx, conn, payload); err != nil {
+			return err
+		}
+		ackCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		waitErr := a.waitForControlEvent(ackCtx, func(e alpacaStreamEvent) (bool, error) {
+			if e.EventType == "error" {
+				return false, fmt.Errorf("alpaca subscribe error: %s", e.Msg)
+			}
+			if e.EventType == "subscription" {
+				return true, nil
+			}
+			return false, nil
+		})
+		cancel()
+		if waitErr == nil {
+			a.recordRealtimeSymbolCap(len(attemptSymbols))
+			return nil
+		}
+		if !isAlpacaSymbolLimitError(waitErr.Error()) {
+			return waitErr
+		}
+		if len(attemptSymbols) <= 1 {
+			return waitErr
+		}
+		nextLen := len(attemptSymbols) / 2
+		if nextLen < 1 {
+			nextLen = 1
+		}
+		log.Printf("alpaca subscribe symbol cap retry previous=%d next=%d", len(attemptSymbols), nextLen)
+		attemptSymbols = attemptSymbols[:nextLen]
+		a.recordRealtimeSymbolCap(nextLen)
+	}
 }
 
 func (a *AlpacaConnector) buildSubscriptionUniverse(ctx context.Context) ([]string, error) {
@@ -1693,13 +1764,13 @@ func (a *AlpacaConnector) rankSymbolsByDynamicScore(symbols []string, snapshots 
 }
 
 func (a *AlpacaConnector) updateWSSubscriptions(ctx context.Context, oldWS, newWS []string) error {
-	const hardRealtimeLimit = 30
 	const subscriptionMutationCooldown = 30 * time.Second
 
 	oldWS = dedupeUpperSymbols(oldWS)
 	newWS = dedupeUpperSymbols(newWS)
-	if len(newWS) > hardRealtimeLimit {
-		newWS = newWS[:hardRealtimeLimit]
+	maxSymbols := a.effectiveRealtimeSymbolCap()
+	if len(newWS) > maxSymbols {
+		newWS = newWS[:maxSymbols]
 	}
 
 	a.stateMu.RLock()
