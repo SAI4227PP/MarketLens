@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
@@ -14,8 +14,8 @@ import {
   type HeatmapCanvasPoint,
   type HeatmapSectorNode
 } from "./canvas/treemap";
-import { drawHeatmap, type DrawCache } from "./canvas/draw";
-import { ChevronLeft } from "lucide-react";
+import { drawHeatmap, drawSkeleton, type DrawCache } from "./canvas/draw";
+import { BarChart3, ChevronLeft, FilterX, SignalHigh } from "lucide-react";
 
 interface IndianCanvasHeatmapProps {
   height?: number;
@@ -47,6 +47,14 @@ type ThemeTokens = {
   tileBorderColor: string;
   hoverOutlineColor: string;
   sectorHoverFillColor: string;
+  emptyCardBackground: string;
+  emptyCardBorder: string;
+  emptyCardGlow: string;
+  emptyMutedText: string;
+  emptyIconBackground: string;
+  emptyIconColor: string;
+  emptyActionBackground: string;
+  emptyActionText: string;
 };
 
 const TOKENS: Record<"dark" | "light", ThemeTokens> = {
@@ -68,7 +76,15 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
     sectorTextColor: "#d1d4dc",
     tileBorderColor: "#1e293b",
     hoverOutlineColor: "#3b82f6",
-    sectorHoverFillColor: "rgba(59,130,246,0.08)"
+    sectorHoverFillColor: "rgba(59,130,246,0.08)",
+    emptyCardBackground: "rgba(13, 19, 34, 0.84)",
+    emptyCardBorder: "rgba(59, 130, 246, 0.26)",
+    emptyCardGlow: "rgba(59, 130, 246, 0.14)",
+    emptyMutedText: "#8f9bad",
+    emptyIconBackground: "rgba(59, 130, 246, 0.14)",
+    emptyIconColor: "#7fb0ff",
+    emptyActionBackground: "rgba(59, 130, 246, 0.22)",
+    emptyActionText: "#dbeafe"
   },
   light: {
     containerBackground: "#ffffff",
@@ -88,7 +104,15 @@ const TOKENS: Record<"dark" | "light", ThemeTokens> = {
     sectorTextColor: "#111827",
     tileBorderColor: "#ffffff",
     hoverOutlineColor: "#2563eb",
-    sectorHoverFillColor: "rgba(37,99,235,0.08)"
+    sectorHoverFillColor: "rgba(37,99,235,0.08)",
+    emptyCardBackground: "rgba(255, 255, 255, 0.92)",
+    emptyCardBorder: "rgba(37, 99, 235, 0.24)",
+    emptyCardGlow: "rgba(37, 99, 235, 0.12)",
+    emptyMutedText: "#5f6d80",
+    emptyIconBackground: "rgba(37, 99, 235, 0.12)",
+    emptyIconColor: "#1d4ed8",
+    emptyActionBackground: "rgba(37, 99, 235, 0.14)",
+    emptyActionText: "#1e3a8a"
   }
 };
 
@@ -156,12 +180,77 @@ function StockLogo({
   );
 }
 
+
+function HeatmapEmptyState({
+  title,
+  description,
+  tokens,
+  icon,
+  actionLabel,
+  onAction
+}: {
+  title: string;
+  description: string;
+  tokens: ThemeTokens;
+  icon: "waiting" | "filtered";
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  const IconMain = icon === "filtered" ? FilterX : BarChart3;
+  const AccentIcon = icon === "filtered" ? SignalHigh : BarChart3;
+
+  return (
+    <div className="absolute inset-0 flex items-center justify-center p-5 sm:p-6">
+      <div
+        className="relative w-full max-w-2xl overflow-hidden rounded-2xl border px-6 py-6 text-center shadow-[0_18px_48px_rgba(0,0,0,0.36)] sm:px-8 sm:py-8"
+        style={{
+          background: tokens.emptyCardBackground,
+          borderColor: tokens.emptyCardBorder,
+          backdropFilter: "blur(8px)"
+        }}
+      >
+        <div
+          className="pointer-events-none absolute -left-20 -top-20 h-44 w-44 animate-pulse rounded-full"
+          style={{ background: tokens.emptyCardGlow, filter: "blur(10px)" }}
+          aria-hidden="true"
+        />
+
+        <div className="relative mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl" style={{ background: tokens.emptyIconBackground }}>
+          <IconMain size={28} strokeWidth={2.2} color={tokens.emptyIconColor} />
+          <div
+            className="absolute -right-1 -top-1 flex h-6 w-6 items-center justify-center rounded-full border"
+            style={{ background: tokens.emptyCardBackground, borderColor: tokens.emptyCardBorder }}
+          >
+            <AccentIcon size={12} strokeWidth={2.4} color={tokens.emptyIconColor} />
+          </div>
+        </div>
+
+        <h3 className="text-base font-semibold" style={{ color: tokens.textColor }}>{title}</h3>
+        <p className="mx-auto mt-2 max-w-[54ch] text-sm leading-6" style={{ color: tokens.emptyMutedText }}>
+          {description}
+        </p>
+
+        {actionLabel && onAction && (
+          <button
+            type="button"
+            onClick={onAction}
+            className="mx-auto mt-5 inline-flex h-9 items-center justify-center rounded-lg px-4 text-sm font-medium transition-opacity hover:opacity-100"
+            style={{ background: tokens.emptyActionBackground, color: tokens.emptyActionText, opacity: 0.95 }}
+          >
+            {actionLabel}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapProps) {
   const { theme } = useTheme();
   const tokens = TOKENS[theme];
 
   const useExternalData = !!(data && data.length > 0);
-  const { livePoints } = useNseHeatmapStream(!useExternalData);
+  const { livePoints, connState } = useNseHeatmapStream(!useExternalData);
   const points = useMemo(() => (useExternalData ? data ?? [] : livePoints), [data, livePoints, useExternalData]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -174,6 +263,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   const hoveredSectorRef = useRef<string | null>(null);
   const drawCacheRef = useRef<DrawCache>(new Map());
   const rafRef = useRef<number | null>(null);
+  const skeletonRafRef = useRef<number | null>(null);
 
   const [size, setSize] = useState({ width: 0, height });
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; data: HeatmapCanvasPoint } | null>(null);
@@ -265,6 +355,20 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       return true;
     });
   }, [displayRows, excludedLegendBins, isValueInLegendSegment]);
+
+  const showSkeleton = !useExternalData && connState !== "live";
+
+  const skeletonRows = useMemo<HeatmapCanvasPoint[]>(() => {
+    if (displayRows.length === 0) return [];
+
+    return displayRows.map((row) => ({
+      ...row,
+      value: Math.max(Number.isFinite(row.value) ? row.value : resolveSizeWeight(row), 0.00001),
+      last: 0,
+      changePct: 0,
+      colorBucket: undefined
+    }));
+  }, [displayRows]);
 
   const toggleLegendBin = useCallback((binIndex: number) => {
     setExcludedLegendBins((prev) => {
@@ -404,6 +508,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   }, [buildGrid, size.height, size.width, visibleRows]);
 
   const redraw = useCallback(() => {
+    if (showSkeleton) return;
     const ctx = syncCanvasSize(size.width, size.height);
     if (!ctx) return;
 
@@ -460,7 +565,8 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     tokens.hoverOutlineColor,
     tokens.sectorHoverFillColor,
     minScale,
-    maxScale
+    maxScale,
+    showSkeleton
   ]);
 
   useEffect(() => {
@@ -496,6 +602,46 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
   }, [height]);
 
   useEffect(() => {
+    if (!showSkeleton) {
+      if (skeletonRafRef.current !== null) {
+        cancelAnimationFrame(skeletonRafRef.current);
+        skeletonRafRef.current = null;
+      }
+      return;
+    }
+
+    const tree = buildTreemap(skeletonRows, size.width, size.height);
+    const ctx = syncCanvasSize(size.width, size.height);
+    if (!ctx) return;
+
+    nodesRef.current = tree.leafNodes;
+    sectorsRef.current = tree.sectorNodes;
+    nodeGridRef.current = new Map();
+    sectorGridRef.current = new Map();
+    hoveredNodeRef.current = null;
+    hoveredSectorRef.current = null;
+
+    const renderFrame = (now: number) => {
+      drawSkeleton(ctx, tree.leafNodes, tree.sectorNodes, {
+        chartBackground: tokens.chartBackground,
+        neutralTileColor: tokens.neutralTileColor
+      }, size.width, size.height, now);
+      skeletonRafRef.current = requestAnimationFrame(renderFrame);
+    };
+
+    skeletonRafRef.current = requestAnimationFrame(renderFrame);
+
+    return () => {
+      if (skeletonRafRef.current !== null) {
+        cancelAnimationFrame(skeletonRafRef.current);
+        skeletonRafRef.current = null;
+      }
+    };
+  }, [showSkeleton, skeletonRows, size.width, size.height, syncCanvasSize, tokens.chartBackground, tokens.neutralTileColor]);
+
+  useEffect(() => {
+    if (showSkeleton) return;
+
     rebuildLayout();
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(() => {
@@ -509,11 +655,12 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
         rafRef.current = null;
       }
     };
-  }, [rebuildLayout, redraw, logoVersion]);
+  }, [rebuildLayout, redraw, logoVersion, showSkeleton]);
 
   useEffect(() => {
+    if (showSkeleton) return;
     redraw();
-  }, [redraw, zoomTransform]);
+  }, [redraw, zoomTransform, showSkeleton]);
 
   useEffect(() => {
     const target = getSectorZoomTarget(selectedSector);
@@ -522,7 +669,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || showSkeleton) return;
 
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
@@ -667,7 +814,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
       canvas.removeEventListener("mouseleave", onMouseLeave);
       canvas.removeEventListener("click", onClick);
     };
-  }, [hitTestGrid, redraw]);
+  }, [hitTestGrid, redraw, showSkeleton]);
   const LEGEND_HEIGHT = 44;
   const SECTOR_HEADER_HEIGHT = 34;
   const panelHeight = Math.max(height - (selectedSector ? SECTOR_HEADER_HEIGHT : 0), 120);
@@ -704,7 +851,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
             <ChevronLeft size={16} strokeWidth={2.5} aria-hidden="true" />
             <span>All</span>
           </button>
-          <span className="opacity-60">•</span>
+          <span className="opacity-60">&bull;</span>
           <span className="font-medium">{selectedSector}</span>
         </div>
       )}
@@ -716,14 +863,28 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
             ref={containerRef}
             className="relative w-full flex-1 overflow-hidden"
           >
-            {displayRows.length === 0 ? (
-              <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
-                Waiting for live NSE heatmap data...
-              </div>
+            {showSkeleton ? (
+              <canvas
+                ref={canvasRef}
+                className="block h-full w-full transition-opacity duration-300"
+                style={{ cursor: "default" }}
+              />
+            ) : displayRows.length === 0 ? (
+              <HeatmapEmptyState
+                title="Heatmap data is loading"
+                description="Live NSE snapshots have not arrived yet. The chart will appear automatically once the first batch is received."
+                icon="waiting"
+                tokens={tokens}
+              />
             ) : visibleRows.length === 0 ? (
-              <div className="grid h-full place-items-center text-[13px]" style={{ color: tokens.emptyText }}>
-                No stocks match selected legend filters.
-              </div>
+              <HeatmapEmptyState
+                title="No stocks match current filters"
+                description="Your legend selections are hiding all tiles. Clear filters to restore the full market view."
+                icon="filtered"
+                tokens={tokens}
+                actionLabel="Clear filters"
+                onAction={() => setExcludedLegendBins(new Set())}
+              />
             ) : (
               <canvas
                 ref={canvasRef}
@@ -733,7 +894,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
             )}
 
             {/* Tooltip stays above */}
-            {hoverInfo && (
+            {hoverInfo && !showSkeleton && visibleRows.length > 0 && (
               <div className="pointer-events-none absolute bottom-5 left-1/2 z-[1000] -translate-x-1/2">
                 <div
                   className="flex items-center gap-6 rounded-xl border px-6 py-4 shadow-[0_8px_24px_rgba(0,0,0,0.4)]"
@@ -778,45 +939,74 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
               borderColor: tokens.containerBorder
             }}
           >
-            <div className="w-[360px] max-w-[62%]" data-bins={bins}>
-              <div
-                className="flex justify-between text-[11px]"
-                style={{ color: theme === "dark" ? "#B2B5BE" : "#787b86" }}
-              >
-                {values.map((val, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    onClick={() => toggleLegendBin(i)}
-                    className="transition-opacity"
-                    style={{ opacity: excludedLegendBins.has(i) ? 0.35 : 1 }}
-                  >
-                    {formatLegendValue(val)}
-                  </button>
-                ))}
-              </div>
+            {showSkeleton ? (
+              <div className="w-[360px] max-w-[62%] animate-pulse" data-bins={bins}>
+                <div className="flex justify-between">
+                  {values.map((_, i) => (
+                    <span
+                      key={i}
+                      className="h-[11px] w-[32px] rounded"
+                      style={{ background: theme === "dark" ? "#2A2E39" : "#d1d5db" }}
+                    />
+                  ))}
+                </div>
 
-              <div className="mt-[6px] flex h-[6px] w-full gap-[2px]">
-                {values.map((val, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    onClick={() => toggleLegendBin(i)}
-                    className={i === 0 ? "flex-1 rounded-l-[2px] transition-opacity" : i === values.length - 1 ? "flex-1 rounded-r-[2px] transition-opacity" : "flex-1 transition-opacity"}
-                    style={{
-                      background: getTileFill(val, undefined, "#2A2E39", minScale, maxScale),
-                      opacity: excludedLegendBins.has(i) ? 0.35 : 1
-                    }}
-                    aria-label={`Toggle legend segment ${formatLegendValue(val)}`}
-                  />
-                ))}
+                <div className="mt-[6px] flex h-[6px] w-full gap-[2px]">
+                  {values.map((_, i) => (
+                    <span
+                      key={i}
+                      className={i === 0 ? "flex-1 rounded-l-[2px]" : i === values.length - 1 ? "flex-1 rounded-r-[2px]" : "flex-1"}
+                      style={{
+                        background: tokens.neutralTileColor,
+                        opacity: 0.55
+                      }}
+                    />
+                  ))}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="w-[360px] max-w-[62%]" data-bins={bins}>
+                <div
+                  className="flex justify-between text-[11px]"
+                  style={{ color: theme === "dark" ? "#B2B5BE" : "#787b86" }}
+                >
+                  {values.map((val, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => toggleLegendBin(i)}
+                      className="transition-opacity"
+                      style={{ opacity: excludedLegendBins.has(i) ? 0.35 : 1 }}
+                    >
+                      {formatLegendValue(val)}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mt-[6px] flex h-[6px] w-full gap-[2px]">
+                  {values.map((val, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => toggleLegendBin(i)}
+                      className={i === 0 ? "flex-1 rounded-l-[2px] transition-opacity" : i === values.length - 1 ? "flex-1 rounded-r-[2px] transition-opacity" : "flex-1 transition-opacity"}
+                      style={{
+                        background: getTileFill(val, undefined, "#2A2E39", minScale, maxScale),
+                        opacity: excludedLegendBins.has(i) ? 0.35 : 1
+                      }}
+                      aria-label={`Toggle legend segment ${formatLegendValue(val)}`}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
     </section>
   );
 }
+
+
 
 

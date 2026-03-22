@@ -1,4 +1,4 @@
-﻿import { getTileFill } from "./heatmapStream";
+import { getTileFill } from "./heatmapStream";
 import type { HeatmapCanvasNode, HeatmapSectorNode } from "./treemap";
 
 export type DrawCacheRecord = {
@@ -664,17 +664,82 @@ export function drawHeatmap(
   return nextCache;
 }
 
+export type SkeletonDrawTokens = {
+  chartBackground: string;
+  neutralTileColor: string;
+};
 
+export function drawSkeleton(
+  ctx: CanvasRenderingContext2D,
+  nodes: HeatmapCanvasNode[],
+  sectors: HeatmapSectorNode[],
+  tokens: SkeletonDrawTokens,
+  width: number,
+  height: number,
+  nowMs: number = performance.now()
+) {
+  const viewWidth = Math.max(width, 1);
+  const viewHeight = Math.max(height, 1);
 
+  ctx.clearRect(0, 0, viewWidth, viewHeight);
+  ctx.fillStyle = tokens.chartBackground;
+  ctx.fillRect(0, 0, viewWidth, viewHeight);
 
+  const shimmer = (Math.sin(nowMs / 800) + 1) / 2;
 
+  if (sectors.length === 0 || nodes.length === 0) {
+    const gap = 8;
+    const cols = 6;
+    const rows = 4;
+    const tileW = Math.max((viewWidth - gap * (cols + 1)) / cols, 6);
+    const tileH = Math.max((viewHeight - gap * (rows + 1)) / rows, 6);
 
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = 0; col < cols; col += 1) {
+        const x = gap + col * (tileW + gap);
+        const y = gap + row * (tileH + gap);
+        const grow = (row + col) % 5 === 0;
+        const w = Math.min(tileW * (grow ? 2 : 1) + (grow ? gap : 0), viewWidth - x - gap);
+        const h = Math.min(tileH * (grow ? 2 : 1) + (grow ? gap : 0), viewHeight - y - gap);
+        if (w <= 0 || h <= 0) continue;
 
+        ctx.globalAlpha = 0.26 + shimmer * 0.22;
+        ctx.fillStyle = tokens.neutralTileColor;
+        ctx.fillRect(x, y, w, h);
+      }
+    }
 
+    ctx.globalAlpha = 1;
+    return;
+  }
 
+  for (const sector of sectors) {
+    const x = sector.x0;
+    const y = sector.y0;
+    const w = sector.x1 - sector.x0;
+    const h = sector.y1 - sector.y0;
+    if (w <= 0 || h <= 0) continue;
 
+    ctx.globalAlpha = 0.15 + shimmer * 0.1;
+    ctx.fillStyle = tokens.neutralTileColor;
+    ctx.fillRect(x, y, w, h);
 
+    ctx.globalAlpha = 0.25 + shimmer * 0.1;
+    ctx.fillRect(x, y, w, 18);
+  }
 
+  for (const node of nodes) {
+    const x = node.x0;
+    const y = node.y0;
+    const w = node.x1 - node.x0;
+    const h = node.y1 - node.y0;
+    if (w <= 0 || h <= 0) continue;
 
+    ctx.globalAlpha = 0.35 + shimmer * 0.2;
+    ctx.fillStyle = tokens.neutralTileColor;
+    ctx.fillRect(x, y, w, h);
+  }
 
+  ctx.globalAlpha = 1;
+}
 
