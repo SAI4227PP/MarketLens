@@ -90,21 +90,6 @@ func durationMsEnvOrDefault(key string, fallbackMs int) time.Duration {
 	return time.Duration(parsed) * time.Millisecond
 }
 
-func boolEnvOrDefault(key string, fallback bool) bool {
-	raw := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
-	if raw == "" {
-		return fallback
-	}
-	switch raw {
-	case "1", "true", "yes", "y", "on":
-		return true
-	case "0", "false", "no", "n", "off":
-		return false
-	default:
-		return fallback
-	}
-}
-
 func withCORS(next http.Handler) http.Handler {
 	allowedOriginsRaw := strings.TrimSpace(envOrDefault("API_CORS_ALLOWED_ORIGINS", "*"))
 	allowAny := allowedOriginsRaw == "*"
