@@ -19,6 +19,16 @@
   box-sizing: border-box;
 }
 
+/* Hide scrollbar indicators globally while keeping scroll functionality. */
+* {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
+}
+
 html,
 body {
   margin: 0;
@@ -470,12 +480,62 @@ a {
   min-height: 470px;
 }
 
+.market-quotes-panel {
+  min-height: 470px;
+}
+
+.market-stories-panel {
+  min-height: 470px;
+}
+
 .market-watchlist-scroll {
   max-height: 400px;
   overflow: auto;
   border: 1px solid #d9e6e1;
   border-radius: 10px;
   background: #f9fcfb;
+}
+
+.market-quotes-scroll {
+  padding: 0;
+  overflow-x: auto;
+}
+
+.market-quotes-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 740px;
+}
+
+.market-quotes-table th,
+.market-quotes-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid #e4eeea;
+  text-align: left;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  color: #30584f;
+  vertical-align: top;
+}
+
+.market-quotes-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #edf5f2;
+  color: #355c52;
+  font-weight: 700;
+}
+
+.market-quotes-table tr:last-child td {
+  border-bottom: none;
+}
+
+.market-story-meta {
+  display: block;
+  margin-top: 4px;
+  color: #6b847e;
+  font-size: 0.72rem;
 }
 
 .market-watch-row {
@@ -537,6 +597,10 @@ a {
   .market-brief,
   .market-terminal-ribbon {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .market-quotes-table {
+    min-width: 640px;
   }
 }
 
@@ -1291,6 +1355,15 @@ html[data-theme="dark"] .top-nav-icon-btn:hover {
 }
 
 .top-nav-search-list::-webkit-scrollbar {
+  display: none;
+}
+
+.stories-scroll-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.stories-scroll-hide::-webkit-scrollbar {
   display: none;
 }
 

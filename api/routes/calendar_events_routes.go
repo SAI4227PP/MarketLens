@@ -148,11 +148,22 @@ func NSECalendarAllHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	total, err := countNSECalendarAllFromPostgres(ctx, date, from, to, symbol, eventType)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
 
 	if date != "" {
 		from = date
 		to = date
 	}
+
+	totalPages := 0
+	if limit > 0 && total > 0 {
+		totalPages = (total + limit - 1) / limit
+	}
+	hasMore := offset+len(events) < total
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":  1,
@@ -161,7 +172,10 @@ func NSECalendarAllHandler(w http.ResponseWriter, r *http.Request) {
 		"to":       to,
 		"limit":    limit,
 		"offset":   offset,
-		"total":    len(events),
+		"count":    len(events),
+		"total":    total,
+		"totalPages": totalPages,
+		"hasMore":  hasMore,
 		"events":   events,
 	})
 }
@@ -201,6 +215,11 @@ func handleNSECalendarPostgresResponse(
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	total, err := countNSECalendarFromPostgres(ctx, endpointType, date, from, to, symbol, eventType)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
 
 	lastFetchValue := any(nil)
 	if !lastFetchTime.IsZero() {
@@ -212,11 +231,17 @@ func handleNSECalendarPostgresResponse(
 		to = date
 	}
 
+	totalPages := 0
+	if limit > 0 && total > 0 {
+		totalPages = (total + limit - 1) / limit
+	}
+	hasMore := offset+len(events) < total
+
 	meta := map[string]any{
 		"version":             1,
 		"exchange":            "NSE",
 		"source":              "nse",
-		"totalCount":          len(events),
+		"totalCount":          total,
 		"count":               len(events),
 		"deltaCount":          len(events),
 		"lastFetchTime":       lastFetchValue,
@@ -225,6 +250,8 @@ func handleNSECalendarPostgresResponse(
 		"appliedTypeFilter":   eventType,
 		"limit":               limit,
 		"offset":              offset,
+		"totalPages":          totalPages,
+		"hasMore":             hasMore,
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -235,9 +262,157 @@ func handleNSECalendarPostgresResponse(
 		"to":            to,
 		"symbol_filter": symbol,
 		"type_filter":   eventType,
+		"count":         len(events),
+		"total":         total,
+		"limit":         limit,
+		"offset":        offset,
+		"totalPages":    totalPages,
+		"hasMore":       hasMore,
 		"events":        events,
 		"meta":          meta,
 	})
+}
+
+func countNSECalendarFromPostgres(
+	ctx context.Context,
+	endpointType string,
+	date string,
+	from string,
+	to string,
+	symbol string,
+	eventType string,
+) (int, error) {
+	pool, err := getNSECalendarPostgresPool(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	var baseSQL string
+	switch endpointType {
+	case "corporate_announcements":
+		baseSQL = `SELECT COUNT(*) FROM corporate_announcements WHERE UPPER(exchange) = 'NSE'`
+	case "corporate_actions":
+		baseSQL = `SELECT COUNT(*) FROM corporate_actions WHERE UPPER(exchange) = 'NSE'`
+	default:
+		return 0, fmt.Errorf("unsupported endpointType: %s", endpointType)
+	}
+
+	args := make([]any, 0, 5)
+	b := strings.Builder{}
+	b.WriteString(baseSQL)
+
+	appendArg := func(clause string, value any) {
+		args = append(args, value)
+		b.WriteString("\n")
+		b.WriteString(fmt.Sprintf(clause, len(args)))
+	}
+
+	if date != "" {
+		appendArg("AND date = $%d::date", date)
+	} else {
+		if from != "" {
+			appendArg("AND date >= $%d::date", from)
+		}
+		if to != "" {
+			appendArg("AND date <= $%d::date", to)
+		}
+	}
+	if symbol != "" {
+		appendArg("AND (UPPER(symbol) = UPPER($%d) OR name ILIKE '%%' || $%d || '%%')", symbol)
+	}
+	if eventType != "" && eventType != "all" {
+		appendArg("AND LOWER(event_type) = LOWER($%d)", eventType)
+	}
+
+	var total int
+	if err := pool.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("postgres calendar count query failed: %w", err)
+	}
+
+	return total, nil
+}
+
+func countNSECalendarAllFromPostgres(
+	ctx context.Context,
+	date string,
+	from string,
+	to string,
+	symbol string,
+	eventType string,
+) (int, error) {
+	pool, err := getNSECalendarPostgresPool(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	const baseSQL = `
+SELECT COUNT(*)
+FROM (
+	SELECT
+		event_id,
+		exchange,
+		symbol,
+		name,
+		event_type,
+		event_category,
+		date,
+		event_timestamp,
+		headline,
+		is_important,
+		importance_score,
+		'announcement'::text AS stream
+	FROM corporate_announcements
+	UNION ALL
+	SELECT
+		event_id,
+		exchange,
+		symbol,
+		name,
+		event_type,
+		event_category,
+		date,
+		event_timestamp,
+		headline,
+		is_important,
+		importance_score,
+		'action'::text AS stream
+	FROM corporate_actions
+) calendar_events
+WHERE UPPER(exchange) = 'NSE'`
+
+	args := make([]any, 0, 5)
+	b := strings.Builder{}
+	b.WriteString(baseSQL)
+
+	appendArg := func(clause string, value any) {
+		args = append(args, value)
+		b.WriteString("\n")
+		b.WriteString(fmt.Sprintf(clause, len(args)))
+	}
+
+	if date != "" {
+		appendArg("AND date = $%d::date", date)
+	} else {
+		if from != "" {
+			appendArg("AND date >= $%d::date", from)
+		}
+		if to != "" {
+			appendArg("AND date <= $%d::date", to)
+		}
+	}
+	if symbol != "" {
+		appendArg("AND (UPPER(symbol) = UPPER($%d) OR name ILIKE '%%' || $%d || '%%')", symbol)
+	}
+	if eventType != "" && eventType != "all" {
+		appendArg("AND LOWER(event_type) = LOWER($%d)", eventType)
+	}
+
+	var total int
+	if err := pool.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("postgres all-calendar count query failed: %w", err)
+	}
+
+	return total, nil
 }
 
 func fetchNSECalendarFromPostgres(

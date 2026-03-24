@@ -4,6 +4,8 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'market_data')
 
 \connect market_data
 
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
 CREATE TABLE IF NOT EXISTS market_data (
     id BIGSERIAL PRIMARY KEY,
     provider VARCHAR(64) NOT NULL,
@@ -221,6 +223,10 @@ CREATE INDEX IF NOT EXISTS idx_instruments_search
     ON instruments USING gin (to_tsvector('english', coalesce(name, '') || ' ' || coalesce(symbol, '')));
 CREATE INDEX IF NOT EXISTS idx_instruments_symbol_prefix
     ON instruments (symbol text_pattern_ops);
+CREATE INDEX IF NOT EXISTS idx_symbol_lower ON instruments (LOWER(symbol));
+CREATE INDEX IF NOT EXISTS idx_name_lower ON instruments (LOWER(name));
+CREATE INDEX IF NOT EXISTS idx_symbol_trgm ON instruments USING gin (symbol gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_name_trgm ON instruments USING gin (name gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_instrument_id ON instrument_identifiers(instrument_id);
 CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_exchange_ticker ON instrument_identifiers(exchange_ticker);
 CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_exchange_ticker_norm ON instrument_identifiers ((upper(trim(exchange_ticker))));

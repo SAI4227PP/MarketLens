@@ -32,5 +32,8 @@ export const endpoints = {
   ) => apiGet<unknown>("/v1/calendar-events/actions", params),
   calendarAnnouncements: (
     params: Record<string, string | number | undefined> = { limit: 8 }
-  ) => apiGet<unknown>("/v1/calendar-events/announcements", params)
+  ) => apiGet<unknown>("/v1/calendar-events/announcements", params),
+  calendarAll: (
+    params: Record<string, string | number | undefined> = { limit: 50, offset: 0 }
+  ) => apiGet<unknown>("/v1/calendar-events/all", params)
 };

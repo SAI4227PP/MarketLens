@@ -5,13 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"hash/fnv"
 	"io"
+	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 )
 
 type SearchEngineConfig struct {
@@ -19,6 +26,12 @@ type SearchEngineConfig struct {
 	ClickHouseDatabase string
 	PostgresDSN        string
 	RequestTimeout     time.Duration
+	RedisAddr          string
+	RedisPassword      string
+	RedisDB            int
+	SearchCacheTTL     time.Duration
+	BloomExpectedItems int
+	BloomFalsePositive float64
 }
 
 type InstrumentsIntradayFilter struct {
@@ -29,12 +42,18 @@ type InstrumentsIntradayFilter struct {
 	Query        string
 	Interval     string
 	Limit        int
+	Offset       int
 	ActiveOnly   bool
 }
 
 type SearchEngine struct {
-	cfg    SearchEngineConfig
-	client *http.Client
+	cfg       SearchEngineConfig
+	client    *http.Client
+	pg        *pgxpool.Pool
+	pgInitErr error
+	cache     *redis.Client
+	bloom     atomic.Value // stores *simpleBloom
+	bloomOnce sync.Once
 }
 
 func NewSearchEngineWithConfig(cfg SearchEngineConfig) *SearchEngine {
@@ -44,50 +63,554 @@ func NewSearchEngineWithConfig(cfg SearchEngineConfig) *SearchEngine {
 	if strings.TrimSpace(cfg.ClickHouseDatabase) == "" {
 		cfg.ClickHouseDatabase = "market_data"
 	}
+	if !isSafeIdentifier(cfg.ClickHouseDatabase) {
+		// Fall back to a known-safe identifier if configuration is invalid.
+		cfg.ClickHouseDatabase = "market_data"
+	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second
 	}
-	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout:     90 * time.Second,
+	if cfg.SearchCacheTTL <= 0 {
+		cfg.SearchCacheTTL = 30 * time.Second
 	}
-	return &SearchEngine{
+	if cfg.BloomExpectedItems <= 0 {
+		cfg.BloomExpectedItems = 1_000_000
+	}
+	if cfg.BloomFalsePositive <= 0 || cfg.BloomFalsePositive >= 1 {
+		cfg.BloomFalsePositive = 0.01
+	}
+
+	transport := &http.Transport{
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	engine := &SearchEngine{
 		cfg: cfg,
 		client: &http.Client{
 			Timeout:   cfg.RequestTimeout,
 			Transport: transport,
 		},
 	}
+
+	if dsn := strings.TrimSpace(cfg.PostgresDSN); dsn != "" {
+		initCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pool, err := pgxpool.New(initCtx, dsn)
+		if err == nil {
+			if pingErr := pool.Ping(initCtx); pingErr != nil {
+				pool.Close()
+				err = pingErr
+			}
+		}
+		if err != nil {
+			engine.pgInitErr = fmt.Errorf("postgres connect failed: %w", err)
+		} else {
+			engine.pg = pool
+		}
+	}
+
+	if addr := strings.TrimSpace(cfg.RedisAddr); addr != "" {
+		engine.cache = redis.NewClient(&redis.Options{
+			Addr:         addr,
+			Password:     cfg.RedisPassword,
+			DB:           cfg.RedisDB,
+			PoolSize:     20,
+			MinIdleConns: 5,
+			ReadTimeout:  1500 * time.Millisecond,
+			WriteTimeout: 1500 * time.Millisecond,
+		})
+	}
+
+	return engine
 }
 
-func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int) (map[string]any, error) {
-	q := strings.TrimSpace(rawQuery)
-	if q == "" {
+func (s *SearchEngine) RequestTimeout() time.Duration {
+	if s.cfg.RequestTimeout <= 0 {
+		return 10 * time.Second
+	}
+	return s.cfg.RequestTimeout
+}
+
+func (s *SearchEngine) postgresPool() (*pgxpool.Pool, error) {
+	if s.pg != nil {
+		return s.pg, nil
+	}
+	if s.pgInitErr != nil {
+		return nil, s.pgInitErr
+	}
+	return nil, errors.New("postgres dsn is not configured")
+}
+
+func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int, offset int) (map[string]any, error) {
+	qRaw := strings.TrimSpace(rawQuery)
+	if qRaw == "" {
 		return nil, errors.New("q is required")
 	}
+	qNorm := normalizeQuery(qRaw)
+
 	if limit <= 0 {
 		limit = 20
 	}
 	if limit > 100 {
 		limit = 100
 	}
+	if offset < 0 {
+		offset = 0
+	}
 
-	// Search is sourced from PostgreSQL security-master tables only.
-	rows, err := s.searchSecurityMasterPostgres(ctx, q, limit)
+	// Warm bloom asynchronously; never block the first request.
+	s.bloomOnce.Do(func() {
+        bloomCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+        go func() {
+            defer cancel()
+            s.loadBloom(bloomCtx)
+        }()
+	})
+
+	bf := s.currentBloom()
+    if s.shouldUseBloom(qNorm) && bf != nil && !bf.Test(qNorm) {
+        // For short symbols (e.g. TCS/AAPL), avoid bloom-only skips.
+        if len(qNorm) > 3 {
+            return map[string]any{
+                "source":  "postgres",
+                "cache":   "bloom_skip",
+                "query":   qRaw,
+                "count":   0,
+                "hasMore": false,
+                "limit":   limit,
+                "offset":  offset,
+                "results": []map[string]any{},
+            }, nil
+        }
+    }
+
+	cacheKey := s.searchCacheKey(qNorm, limit, offset)
+	if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
+		cached["cache"] = "hit"
+		return cached, nil
+	}
+
+	rows, hasMore, err := s.searchSecurityMasterPostgres(ctx, qRaw, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("postgres search failed: %w", err)
 	}
-	return map[string]any{
+
+	rows = rankSearchResults(qNorm, rows)
+
+	response := map[string]any{
 		"source":  "postgres",
-		"query":   q,
+		"cache":   "miss",
+		"query":   qRaw,
 		"count":   len(rows),
+		"hasMore": hasMore,
+		"limit":   limit,
+		"offset":  offset,
 		"results": rows,
-	}, nil
+	}
+
+	s.setSearchCache(ctx, cacheKey, response, s.cacheTTLForSearch(qNorm, rows))
+	return response, nil
+}
+
+func isSafeIdentifier(identifier string) bool {
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" {
+		return false
+	}
+	for i, r := range identifier {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' {
+			continue
+		}
+		if i > 0 && (r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+func normalizeQuery(q string) string {
+	q = strings.ToLower(strings.TrimSpace(q))
+	q = strings.ReplaceAll(q, " ", "")
+	return q
+}
+
+func (s *SearchEngine) searchCacheKey(normalizedQuery string, limit int, offset int) string {
+	return fmt.Sprintf("search:v4:rank2:%s:%d:%d", normalizedQuery, limit, offset)
+}
+
+func (s *SearchEngine) cacheTTLForSearch(normalizedQuery string, rows []map[string]any) time.Duration {
+	if s.cfg.SearchCacheTTL <= 0 {
+		return 0
+	}
+
+	capTTL := func(candidate time.Duration) time.Duration {
+		if candidate <= 0 {
+			return 0
+		}
+		if candidate > s.cfg.SearchCacheTTL {
+			return s.cfg.SearchCacheTTL
+		}
+		return candidate
+	}
+
+	if len(rows) == 0 {
+		return capTTL(10 * time.Second)
+	}
+
+	q := strings.TrimSpace(normalizedQuery)
+	if q == "" {
+		return capTTL(10 * time.Second)
+	}
+
+	symbol := normalizeQuery(stringVal(rows[0]["symbol"]))
+	name := normalizeQuery(stringVal(rows[0]["name"]))
+	if symbol == q {
+		return capTTL(60 * time.Second)
+	}
+	if strings.HasPrefix(symbol, q) || strings.HasPrefix(name, q) {
+		return capTTL(30 * time.Second)
+	}
+	return capTTL(10 * time.Second)
+}
+
+func (s *SearchEngine) getSearchCache(ctx context.Context, key string) (map[string]any, bool) {
+	if s.cache == nil {
+		return nil, false
+	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+
+	value, err := s.cache.Get(cacheCtx, key).Result()
+	if err != nil {
+		if err == redis.Nil {
+			return nil, false
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, false
+		}
+		return nil, false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(value), &payload); err != nil {
+		return nil, false
+	}
+	return payload, true
+}
+
+func (s *SearchEngine) setSearchCache(ctx context.Context, key string, payload map[string]any, ttl time.Duration) {
+	if s.cache == nil {
+		return
+	}
+	if ttl <= 0 {
+		ttl = s.cfg.SearchCacheTTL
+	}
+	if ttl <= 0 {
+		return
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	_ = s.cache.Set(cacheCtx, key, body, ttl).Err()
+}
+
+func (s *SearchEngine) loadBloom(ctx context.Context) {
+	pool, err := s.postgresPool()
+	if err != nil {
+		return
+	}
+
+	b := newSimpleBloom(s.cfg.BloomExpectedItems, s.cfg.BloomFalsePositive)
+	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rows, err := pool.Query(initCtx, `
+		SELECT symbol
+		FROM instruments
+		WHERE active = TRUE AND symbol IS NOT NULL
+		ORDER BY popularity_score DESC
+		LIMIT 500000
+	`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var symbol string
+		if err := rows.Scan(&symbol); err != nil {
+			continue
+		}
+		symbol = normalizeQuery(symbol)
+		if symbol != "" {
+			b.Add(symbol)
+		}
+	}
+
+	if b.Count() > 0 {
+		s.bloom.Store(b)
+	}
+}
+
+func (s *SearchEngine) currentBloom() *simpleBloom {
+	v := s.bloom.Load()
+	if v == nil {
+		return nil
+	}
+	if b, ok := v.(*simpleBloom); ok {
+		return b
+	}
+	return nil
+}
+
+func (s *SearchEngine) shouldUseBloom(normalizedQuery string) bool {
+	q := strings.TrimSpace(normalizedQuery)
+	if q == "" || len(q) > 16 {
+		return false
+	}
+	for _, r := range q {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func rankSearchResults(normalizedQuery string, rows []map[string]any) []map[string]any {
+	if len(rows) <= 1 {
+		return rows
+	}
+	q := normalizedQuery
+
+	for _, row := range rows {
+		symbol := normalizeQuery(stringVal(row["symbol"]))
+		name := normalizeQuery(stringVal(row["name"]))
+		exchange := strings.ToUpper(strings.TrimSpace(stringVal(row["exchange"])))
+		marketCap := floatVal(row["market_cap"])
+
+		score := 0.0
+		if symbol == q {
+			score += 100
+		}
+		if strings.HasPrefix(symbol, q) {
+			score += 50
+		}
+		if strings.HasPrefix(name, q) {
+			score += 20
+		}
+		if exchange == "NSE" {
+			score += 10
+			if len(q) <= 6 {
+				score += 5
+			}
+		}
+		if len(symbol) <= 5 {
+			score += float64(5-len(symbol)) * 0.5
+		}
+
+		if score < 70 && len(q) >= 3 {
+			distSymbol := levenshteinDistance(q, symbol)
+			distName := levenshteinDistance(q, name)
+			dist := distSymbol
+			if distName < dist {
+				dist = distName
+			}
+			fuzzyBonus := 30 - dist
+			if fuzzyBonus > 0 {
+				score += float64(fuzzyBonus)
+			}
+		}
+
+		if marketCap > 0 {
+			score += math.Log1p(marketCap)
+		}
+		row["score"] = score
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		si := floatVal(rows[i]["score"])
+		sj := floatVal(rows[j]["score"])
+		if si == sj {
+			mi := floatVal(rows[i]["market_cap"])
+			mj := floatVal(rows[j]["market_cap"])
+			if mi == mj {
+				return normalizeQuery(stringVal(rows[i]["symbol"])) < normalizeQuery(stringVal(rows[j]["symbol"]))
+			}
+			return mi > mj
+		}
+		return si > sj
+	})
+
+	return rows
+}
+
+func stringVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func floatVal(v any) float64 {
+	switch t := v.(type) {
+	case float64:
+		return t
+	case float32:
+		return float64(t)
+	case int:
+		return float64(t)
+	case int64:
+		return float64(t)
+	case int32:
+		return float64(t)
+	case json.Number:
+		f, _ := t.Float64()
+		return f
+	default:
+		return 0
+	}
+}
+
+func levenshteinDistance(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return len(b)
+	}
+	if b == "" {
+		return len(a)
+	}
+
+	prev := make([]int, len(b)+1)
+	curr := make([]int, len(b)+1)
+	for j := 0; j <= len(b); j++ {
+		prev[j] = j
+	}
+
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 0
+			if a[i-1] != b[j-1] {
+				cost = 1
+			}
+			curr[j] = min3(curr[j-1]+1, prev[j]+1, prev[j-1]+cost)
+		}
+		prev, curr = curr, prev
+	}
+
+	return prev[len(b)]
+}
+
+func min3(a, b, c int) int {
+	if a <= b && a <= c {
+		return a
+	}
+	if b <= c {
+		return b
+	}
+	return c
+}
+
+type simpleBloom struct {
+	bits  []uint64
+	m     uint64
+	k     uint64
+	count uint64
+}
+
+func newSimpleBloom(expected int, falsePositive float64) *simpleBloom {
+	n := float64(expected)
+	p := falsePositive
+	m := uint64(math.Ceil(-(n * math.Log(p)) / (math.Ln2 * math.Ln2)))
+	if m < 1024 {
+		m = 1024
+	}
+	k := uint64(math.Ceil((float64(m) / n) * math.Ln2))
+	if k < 1 {
+		k = 1
+	}
+	return &simpleBloom{
+		bits: make([]uint64, (m+63)/64),
+		m:    m,
+		k:    k,
+	}
+}
+
+func (b *simpleBloom) Add(s string) {
+	if b == nil || b.m == 0 {
+		return
+	}
+	h1 := hashFNV64(s)
+	h2 := uint64(crc32.ChecksumIEEE([]byte(s)))
+	if h2 == 0 {
+		h2 = 0x9e3779b97f4a7c15
+	}
+	for i := uint64(0); i < b.k; i++ {
+		idx := (h1 + i*h2) % b.m
+		b.bits[idx/64] |= 1 << (idx % 64)
+	}
+	b.count++
+}
+
+func (b *simpleBloom) Test(s string) bool {
+	if b == nil || b.m == 0 {
+		return false
+	}
+	h1 := hashFNV64(s)
+	h2 := uint64(crc32.ChecksumIEEE([]byte(s)))
+	if h2 == 0 {
+		h2 = 0x9e3779b97f4a7c15
+	}
+	for i := uint64(0); i < b.k; i++ {
+		idx := (h1 + i*h2) % b.m
+		if (b.bits[idx/64] & (1 << (idx % 64))) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *simpleBloom) Count() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.count
+}
+
+func hashFNV64(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
 }
 
 func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter InstrumentsIntradayFilter) (map[string]any, error) {
-	rows, err := s.fetchInstrumentsIntradayPostgres(ctx, filter)
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	normalizedFilter := filter
+	normalizedFilter.Limit = limit
+	normalizedFilter.Offset = offset
+
+	rows, err := s.fetchInstrumentsIntradayPostgres(ctx, normalizedFilter)
+	if err != nil {
+		return nil, err
+	}
+	total, err := s.countInstrumentsIntradayPostgres(ctx, normalizedFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -97,9 +620,20 @@ func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter Instrumen
 		interval = "any"
 	}
 
+	totalPages := 0
+	if limit > 0 && total > 0 {
+		totalPages = (total + limit - 1) / limit
+	}
+	hasMore := offset+len(rows) < total
+
 	return map[string]any{
 		"source":     "postgres",
 		"count":      len(rows),
+		"total":      total,
+		"totalPages": totalPages,
+		"hasMore":    hasMore,
+		"limit":      limit,
+		"offset":     offset,
 		"interval":   interval,
 		"exchange":   strings.TrimSpace(filter.Exchange),
 		"country":    strings.TrimSpace(filter.Country),
@@ -110,23 +644,21 @@ func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter Instrumen
 }
 
 func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, filter InstrumentsIntradayFilter) ([]map[string]any, error) {
-	dsn := strings.TrimSpace(s.cfg.PostgresDSN)
-	if dsn == "" {
-		return nil, errors.New("postgres dsn is not configured")
-	}
-
-	pool, err := pgxpool.New(ctx, dsn)
+	pool, err := s.postgresPool()
 	if err != nil {
-		return nil, fmt.Errorf("postgres connect failed: %w", err)
+		return nil, err
 	}
-	defer pool.Close()
 
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 20
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 100 {
+		limit = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
 	}
 
 	instrumentID := strings.TrimSpace(filter.InstrumentID)
@@ -191,9 +723,9 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 	)
 	AND (NOT $7 OR i.active = TRUE)
 ORDER BY COALESCE(p.bar_time, i.updated_at) DESC, i.popularity_score DESC, i.symbol ASC
-LIMIT $8`
+LIMIT $8 OFFSET $9`
 
-	rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit)
+	rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("postgres query failed: %w", err)
 	}
@@ -295,7 +827,55 @@ LIMIT $8`
 	return out, nil
 }
 
+func (s *SearchEngine) countInstrumentsIntradayPostgres(ctx context.Context, filter InstrumentsIntradayFilter) (int, error) {
+	pool, err := s.postgresPool()
+	if err != nil {
+		return 0, err
+	}
+
+	instrumentID := strings.TrimSpace(filter.InstrumentID)
+	symbol := strings.TrimSpace(filter.Symbol)
+	exchange := strings.TrimSpace(filter.Exchange)
+	country := strings.TrimSpace(filter.Country)
+	query := strings.TrimSpace(filter.Query)
+
+	sql := `SELECT COUNT(*)
+FROM instruments i
+WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
+	AND ($2 = '' OR upper(i.symbol) = upper($2))
+	AND (
+		$3 = ''
+		OR (position(',' in $3) > 0 AND upper(i.exchange) = ANY(regexp_split_to_array(upper($3), '\\s*,\\s*')))
+		OR (position(',' in $3) = 0 AND i.exchange ILIKE '%' || $3 || '%')
+	)
+	AND (
+		$4 = ''
+		OR (position(',' in $4) > 0 AND upper(i.country) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*')))
+		OR (position(',' in $4) = 0 AND i.country ILIKE '%' || $4 || '%')
+	)
+	AND (
+		$5 = ''
+		OR i.symbol ILIKE '%' || $5 || '%'
+		OR COALESCE(i.name, '') ILIKE '%' || $5 || '%'
+		OR i.instrument_id ILIKE '%' || $5 || '%'
+		OR COALESCE(i.exchange, '') ILIKE '%' || $5 || '%'
+		OR COALESCE(i.country, '') ILIKE '%' || $5 || '%'
+	)
+	AND (NOT $6 OR i.active = TRUE)`
+
+	var total int
+	if err := pool.QueryRow(ctx, sql, instrumentID, symbol, exchange, country, query, filter.ActiveOnly).Scan(&total); err != nil {
+		return 0, fmt.Errorf("postgres count query failed: %w", err)
+	}
+
+	return total, nil
+}
+
 func (s *SearchEngine) searchSecurityMaster(ctx context.Context, q string, limit int) ([]map[string]any, error) {
+	if !isSafeIdentifier(s.cfg.ClickHouseDatabase) {
+		return nil, errors.New("invalid clickhouse database identifier")
+	}
+
 	query := fmt.Sprintf(`SELECT
 symbol,
 name,
@@ -361,19 +941,19 @@ FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.C
 	}, limit)
 }
 
-func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q string, limit int) ([]map[string]any, error) {
-	dsn := strings.TrimSpace(s.cfg.PostgresDSN)
-	if dsn == "" {
-		return nil, errors.New("postgres dsn is not configured")
-	}
-
-	pool, err := pgxpool.New(ctx, dsn)
+func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q string, limit int, offset int) ([]map[string]any, bool, error) {
+	pool, err := s.postgresPool()
 	if err != nil {
-		return nil, fmt.Errorf("postgres connect failed: %w", err)
+		return nil, false, err
 	}
-	defer pool.Close()
 
-	sql := `SELECT
+	target := offset + limit + 1
+	if target < 1 {
+		target = limit + 1
+	}
+
+	prefixSQL := `SELECT
+	i.instrument_id,
 	i.symbol,
 	COALESCE(f.name, i.name) AS name,
 	COALESCE(i.asset_class, '') AS type,
@@ -382,23 +962,15 @@ func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q strin
 	COALESCE(i.country, f.country, '') AS country,
 	COALESCE(f.sector, '') AS sector,
 	'' AS industry,
-	COALESCE(f.market_cap, 0) AS market_cap,
-	to_jsonb(i) AS instrument,
-	CASE WHEN ii.instrument_id IS NULL THEN NULL ELSE to_jsonb(ii) END AS instrument_identifiers,
-	CASE WHEN ex.exchange_id IS NULL THEN NULL ELSE to_jsonb(ex) END AS exchange_record
+	COALESCE(f.market_cap, 0) AS market_cap
 FROM instruments i
 LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
-LEFT JOIN LATERAL (
-	SELECT e.*
-	FROM exchanges e
-	WHERE e.exchange_id = COALESCE(NULLIF(i.exchange_id, ''), NULLIF(i.exchange, ''))
-	LIMIT 1
-) ex ON TRUE
 WHERE i.active = TRUE
 AND (
-	i.symbol ILIKE '%' || $1 || '%'
-	OR COALESCE(f.name, i.name) ILIKE '%' || $1 || '%'
+	LOWER(i.symbol) = LOWER($1)
+	OR LOWER(i.symbol) LIKE LOWER($1) || '%'
+	OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
 	OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
 	OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
 	OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
@@ -409,22 +981,25 @@ AND (
 	OR UPPER(i.instrument_id) = UPPER($1)
 )
 ORDER BY
-	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 0 ELSE 1 END,
-	CASE WHEN LOWER(i.symbol) LIKE LOWER($1) || '%' THEN 0 ELSE 1 END,
-	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 0 ELSE 1 END,
+	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
+	CASE WHEN LOWER(i.symbol) LIKE LOWER($1) || '%' THEN 50 ELSE 0 END DESC,
+	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
 	COALESCE(f.market_cap, 0) DESC,
 	i.symbol ASC
 LIMIT $2`
 
-	rows, err := pool.Query(ctx, sql, q, limit)
+	prefixRows, err := pool.Query(ctx, prefixSQL, q, target)
 	if err != nil {
-		return nil, fmt.Errorf("postgres query failed: %w", err)
+		return nil, false, fmt.Errorf("postgres prefix query failed: %w", err)
 	}
-	defer rows.Close()
+	defer prefixRows.Close()
 
-	out := make([]map[string]any, 0, limit)
-	for rows.Next() {
+	combined := make([]map[string]any, 0, target)
+	seen := make(map[string]struct{}, target)
+
+	for prefixRows.Next() {
 		var (
+			instrumentID       string
 			symbol             string
 			name               string
 			typeName           string
@@ -434,11 +1009,9 @@ LIMIT $2`
 			sector             string
 			industry           string
 			marketCap          float64
-			instrumentJSON     []byte
-			identifiersJSON    []byte
-			exchangeRecordJSON []byte
 		)
-		if err := rows.Scan(
+		if err := prefixRows.Scan(
+			&instrumentID,
 			&symbol,
 			&name,
 			&typeName,
@@ -448,27 +1021,13 @@ LIMIT $2`
 			&sector,
 			&industry,
 			&marketCap,
-			&instrumentJSON,
-			&identifiersJSON,
-			&exchangeRecordJSON,
 		); err != nil {
-			return nil, fmt.Errorf("postgres scan failed: %w", err)
+			return nil, false, fmt.Errorf("postgres prefix scan failed: %w", err)
 		}
 
-		instrument, err := decodeJSONMap(instrumentJSON)
-		if err != nil {
-			return nil, fmt.Errorf("postgres instrument decode failed: %w", err)
-		}
-		identifiers, err := decodeJSONMap(identifiersJSON)
-		if err != nil {
-			return nil, fmt.Errorf("postgres identifiers decode failed: %w", err)
-		}
-		exchangeRecord, err := decodeJSONMap(exchangeRecordJSON)
-		if err != nil {
-			return nil, fmt.Errorf("postgres exchange decode failed: %w", err)
-		}
-
-		out = append(out, map[string]any{
+		seen[instrumentID] = struct{}{}
+		combined = append(combined, map[string]any{
+			"instrument_id":         instrumentID,
 			"symbol":                 symbol,
 			"name":                   name,
 			"type":                   typeName,
@@ -478,26 +1037,136 @@ LIMIT $2`
 			"sector":                 sector,
 			"industry":               industry,
 			"market_cap":             marketCap,
-			"instrument":             instrument,
-			"instrument_identifiers": identifiers,
-			"exchange_record":        exchangeRecord,
 		})
+		if len(combined) >= target {
+			break
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("postgres rows error: %w", err)
+	if err := prefixRows.Err(); err != nil {
+		return nil, false, fmt.Errorf("postgres prefix rows error: %w", err)
 	}
-	return out, nil
-}
 
-func decodeJSONMap(raw []byte) (map[string]any, error) {
-	if len(raw) == 0 {
-		return nil, nil
+	if len(combined) < target {
+		excludeIDs := make([]string, 0, len(seen))
+		for id := range seen {
+			excludeIDs = append(excludeIDs, id)
+		}
+		if len(excludeIDs) > 500 {
+			excludeIDs = excludeIDs[:500]
+		}
+
+		fuzzySQL := `SELECT
+	i.instrument_id,
+	i.symbol,
+	COALESCE(f.name, i.name) AS name,
+	COALESCE(i.asset_class, '') AS type,
+	COALESCE(i.exchange, '') AS exchange,
+	COALESCE(f.currency, '') AS currency,
+	COALESCE(i.country, f.country, '') AS country,
+	COALESCE(f.sector, '') AS sector,
+	'' AS industry,
+	COALESCE(f.market_cap, 0) AS market_cap
+FROM instruments i
+LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
+LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+WHERE i.active = TRUE
+	AND (
+		i.symbol % $1
+		OR COALESCE(f.name, i.name) % $1
+	)
+	AND NOT (
+		LOWER(i.symbol) = LOWER($1)
+		OR LOWER(i.symbol) LIKE LOWER($1) || '%'
+		OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
+		OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
+		OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
+		OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
+		OR UPPER(COALESCE(ii.figi, '')) = UPPER($1)
+		OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
+		OR UPPER(COALESCE(ii.reuters_ticker, '')) = UPPER($1)
+		OR UPPER(COALESCE(ii.sedol, '')) = UPPER($1)
+		OR UPPER(i.instrument_id) = UPPER($1)
+	)
+	AND (cardinality($2::text[]) = 0 OR i.instrument_id <> ALL($2::text[]))
+ORDER BY
+	CASE WHEN LOWER(i.symbol) LIKE LOWER($1) || '%' THEN 10 ELSE 0 END DESC,
+	COALESCE(f.market_cap, 0) DESC,
+	i.symbol ASC
+LIMIT $3`
+
+		remaining := target - len(combined)
+		if remaining > 0 {
+			fuzzyRows, err := pool.Query(ctx, fuzzySQL, q, excludeIDs, remaining)
+			if err != nil {
+				return nil, false, fmt.Errorf("postgres fuzzy query failed: %w", err)
+			}
+			defer fuzzyRows.Close()
+
+			for fuzzyRows.Next() {
+				var (
+					instrumentID string
+					symbol       string
+					name         string
+					typeName     string
+					exchange     string
+					currency     string
+					country      string
+					sector       string
+					industry     string
+					marketCap    float64
+				)
+				if err := fuzzyRows.Scan(
+					&instrumentID,
+					&symbol,
+					&name,
+					&typeName,
+					&exchange,
+					&currency,
+					&country,
+					&sector,
+					&industry,
+					&marketCap,
+				); err != nil {
+					return nil, false, fmt.Errorf("postgres fuzzy scan failed: %w", err)
+				}
+				if _, exists := seen[instrumentID]; exists {
+					continue
+				}
+				seen[instrumentID] = struct{}{}
+				combined = append(combined, map[string]any{
+					"instrument_id": instrumentID,
+					"symbol":        symbol,
+					"name":          name,
+					"type":          typeName,
+					"exchange":      exchange,
+					"currency":      currency,
+					"country":       country,
+					"sector":        sector,
+					"industry":      industry,
+					"market_cap":    marketCap,
+				})
+				if len(combined) >= target {
+					break
+				}
+			}
+			if err := fuzzyRows.Err(); err != nil {
+				return nil, false, fmt.Errorf("postgres fuzzy rows error: %w", err)
+			}
+		}
 	}
-	out := map[string]any{}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+
+	if offset >= len(combined) {
+		return []map[string]any{}, false, nil
 	}
-	return out, nil
+
+	end := offset + limit
+	if end > len(combined) {
+		end = len(combined)
+	}
+	hasMore := len(combined) > offset+limit
+
+	results := combined[offset:end]
+	return results, hasMore, nil
 }
 func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(s.cfg.ClickHouseEndpoint, "/")
@@ -542,4 +1211,3 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
-

@@ -1,297 +1,371 @@
 "use client";
 
-import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { endpoints } from "@/lib/api/endpoints";
-import { useMarketStream } from "@/lib/ws/useMarketStream";
 
-type FeedRow = Record<string, unknown>;
-
-type StockSnapshot = {
+type FinancialQuote = {
+  key: string;
   symbol: string;
   name: string;
-  price?: number;
-  changePct?: number;
-  volume?: number;
+  price: number;
+  change: number;
+  pct: number;
+  open: number;
+  high: number;
+  low: number;
+  prev: number;
 };
 
-type CalendarSnapshot = {
-  id: string;
-  symbol: string;
-  title: string;
-  date: string;
-  kind: string;
+type IntradayPrice = {
+  close?: number;
+  open?: number;
+  high?: number;
+  low?: number;
 };
 
-function toNumber(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return undefined;
+type IntradayResult = {
+  instrument_id?: string;
+  symbol?: string;
+  name?: string;
+  price?: IntradayPrice;
+};
+
+type InstrumentsIntradayResponse = {
+  count?: number;
+  total?: number;
+  totalPages?: number;
+  hasMore?: boolean;
+  limit?: number;
+  offset?: number;
+  results?: IntradayResult[];
+};
+
+type CalendarEvent = {
+  eventId: string;
+  symbol?: string;
+  headline?: string;
+  attchmntText?: string;
+  date?: string;
+};
+
+type CalendarEventsResponse = {
+  events?: CalendarEvent[];
+  limit?: number;
+  offset?: number;
+  total?: number;
+};
+
+const STORIES_PAGE_SIZE = 50;
+const QUOTES_PAGE_SIZE = 20;
+const MIN_NEXT_PAGE_LOADER_MS = 280;
+
+function fmt(num: number): string {
+  return num.toFixed(2);
 }
 
-function toText(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function pickText(row: FeedRow, keys: string[]): string {
-  for (const key of keys) {
-    const value = toText(row[key]);
-    if (value) return value;
-  }
-  return "";
-}
-
-function pickNumber(row: FeedRow, keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = toNumber(row[key]);
-    if (value !== undefined) return value;
-  }
-  return undefined;
-}
-
-function extractRows(payload: unknown): FeedRow[] {
-  if (Array.isArray(payload)) {
-    return payload.filter((row): row is FeedRow => Boolean(row) && typeof row === "object");
-  }
-  if (!payload || typeof payload !== "object") return [];
-
-  const rec = payload as Record<string, unknown>;
-  const rows = Array.isArray(rec.events)
-    ? rec.events
-    : Array.isArray(rec.results)
-      ? rec.results
-      : Array.isArray(rec.data)
-        ? rec.data
-        : null;
-
-  if (!rows) return [];
-  return rows.filter((row): row is FeedRow => Boolean(row) && typeof row === "object");
-}
-
-function toStockSnapshots(payload: unknown, limit = 12): StockSnapshot[] {
-  return extractRows(payload)
-    .map((row) => {
-      const symbol = pickText(row, ["symbol", "ticker", "code"]);
-      const nestedPrice =
-        row.price && typeof row.price === "object" ? (row.price as Record<string, unknown>) : undefined;
-      const close = pickNumber(row, ["price", "last_price", "close", "ltp", "last"]);
-      const nestedClose = nestedPrice ? pickNumber(nestedPrice, ["close", "last", "price"]) : undefined;
-      const open = nestedPrice ? pickNumber(nestedPrice, ["open"]) : undefined;
-      const explicitChangePct = pickNumber(row, ["change_pct", "change_percent", "pct_change", "return"]);
-      const derivedChangePct =
-        explicitChangePct === undefined && open !== undefined && open > 0 && nestedClose !== undefined
-          ? ((nestedClose - open) / open) * 100
-          : undefined;
-      return {
-        symbol,
-        name: pickText(row, ["name", "company_name", "security_name"]) || symbol,
-        price: close ?? nestedClose,
-        changePct: explicitChangePct ?? derivedChangePct,
-        volume: pickNumber(row, ["volume", "traded_volume", "total_volume"]) ??
-          (nestedPrice ? pickNumber(nestedPrice, ["volume"]) : undefined)
-      };
-    })
-    .filter((row) => row.symbol)
-    .slice(0, limit);
-}
-
-function toCalendarSnapshots(payload: unknown, limit = 8): CalendarSnapshot[] {
-  return extractRows(payload)
-    .map((row) => {
-      const symbol = pickText(row, ["symbol", "ticker", "code"]);
-      const title = pickText(row, ["headline", "shortTitle", "description", "announcementText", "attchmntText"]);
-      const date = pickText(row, ["displayDate", "date", "eventTime"]);
-      const kind = pickText(row, ["eventType", "eventSubtype", "eventCategory", "rawType"]);
-      const id = pickText(row, ["eventId", "id", "seqId"]);
-
-      return {
-        id: id || `${symbol}-${title}-${date}`,
-        symbol,
-        title: title || "Update",
-        date: date || "TBA",
-        kind: kind || "event"
-      };
-    })
-    .filter((row) => row.title)
-    .slice(0, limit);
-}
-
-function formatCompactNumber(value?: number): string {
-  if (value === undefined) return "--";
-  return Intl.NumberFormat("en-IN", {
-    notation: "compact",
-    maximumFractionDigits: 2
-  }).format(value);
-}
-
-function formatPrice(value?: number): string {
-  if (value === undefined) return "--";
-  return Intl.NumberFormat("en-IN", {
-    maximumFractionDigits: 2
-  }).format(value);
-}
-
-function formatPct(value?: number): string {
-  if (value === undefined) return "--";
-  const sign = value > 0 ? "+" : "";
-  return `${sign}${value.toFixed(2)}%`;
-}
-
-function formatEventDate(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) return "TBA";
-
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime())) return trimmed;
-
-  return Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric"
-  }).format(parsed);
+function cls(value: number): string {
+  return value >= 0 ? "text-[#22c07f]" : "text-[#ff5d78]";
 }
 
 export function MarketOverviewWorkspace() {
-  const [stocks, setStocks] = useState<StockSnapshot[]>([]);
-  const [actions, setActions] = useState<CalendarSnapshot[]>([]);
-  const [announcements, setAnnouncements] = useState<CalendarSnapshot[]>([]);
-  const [feedLoading, setFeedLoading] = useState(true);
-  const [feedError, setFeedError] = useState("");
-  const { latest } = useMarketStream("/v1/ws/market/stream?provider=nse");
+  const sector = "Financial";
+  const [quotes, setQuotes] = useState<FinancialQuote[]>([]);
+  const [quotesOffset, setQuotesOffset] = useState(0);
+  const [quotesHasMore, setQuotesHasMore] = useState(true);
+  const [quotesLoading, setQuotesLoading] = useState(false);
+  const [quotesLoadingMore, setQuotesLoadingMore] = useState(false);
+  const [quotesError, setQuotesError] = useState<string | null>(null);
+  const [quotesInitialized, setQuotesInitialized] = useState(false);
+  const [stories, setStories] = useState<CalendarEvent[]>([]);
+  const [storiesOffset, setStoriesOffset] = useState(0);
+  const [storiesHasMore, setStoriesHasMore] = useState(true);
+  const [storiesLoading, setStoriesLoading] = useState(false);
+  const [storiesError, setStoriesError] = useState<string | null>(null);
+  const [storiesInitialized, setStoriesInitialized] = useState(false);
+  const quotesFetchLockRef = useRef(false);
+  const storiesFetchLockRef = useRef(false);
 
-  const loadDeskFeed = async () => {
-    setFeedLoading(true);
-    setFeedError("");
+  const loadMoreQuotes = useCallback(async () => {
+    if (quotesFetchLockRef.current || quotesLoading || !quotesHasMore) {
+      return;
+    }
+
+    quotesFetchLockRef.current = true;
+    const fetchStartedAt = Date.now();
+    const isNextPageFetch = quotes.length > 0;
+    if (isNextPageFetch) {
+      setQuotesLoadingMore(true);
+    }
+
+    setQuotesLoading(true);
+    setQuotesError(null);
 
     try {
-      const [stocksPayload, actionsPayload, announcementsPayload] = await Promise.all([
-        endpoints.instrumentsIntraday({ limit: 20, active_only: 1 }),
-        endpoints.calendarActions({ limit: 12 }),
-        endpoints.calendarAnnouncements({ limit: 12 })
-      ]);
+      const payload = (await endpoints.instrumentsIntraday({
+        country: "IN",
+        active_only: "true",
+        limit: QUOTES_PAGE_SIZE,
+        offset: quotesOffset
+      })) as InstrumentsIntradayResponse;
 
-      setStocks(toStockSnapshots(stocksPayload, 20));
-      setActions(toCalendarSnapshots(actionsPayload, 12));
-      setAnnouncements(toCalendarSnapshots(announcementsPayload, 12));
-    } catch (err) {
-      setFeedError(err instanceof Error ? err.message : "Failed to load market feed");
+      const nextResults = payload.results ?? [];
+      const nextQuotes = nextResults.map((item): FinancialQuote => {
+        const open = item.price?.open ?? 0;
+        const close = item.price?.close ?? open;
+        const high = item.price?.high ?? close;
+        const low = item.price?.low ?? close;
+        const change = close - open;
+        const pct = open !== 0 ? (change / open) * 100 : 0;
+
+        return {
+          key: item.instrument_id ?? item.symbol ?? `${item.name ?? "unknown"}-${quotesOffset}`,
+          symbol: item.symbol ?? "-",
+          name: item.name ?? "Unknown",
+          price: close,
+          change,
+          pct,
+          open,
+          high,
+          low,
+          prev: open
+        };
+      });
+
+      setQuotes((prev) => {
+        const merged = new Map<string, FinancialQuote>();
+        for (const q of prev) {
+          merged.set(q.key, q);
+        }
+        for (const q of nextQuotes) {
+          merged.set(q.key, q);
+        }
+        return Array.from(merged.values());
+      });
+
+      const nextOffset = quotesOffset + nextResults.length;
+      setQuotesOffset(nextOffset);
+
+      if (typeof payload.hasMore === "boolean") {
+        setQuotesHasMore(payload.hasMore);
+      } else {
+        const pageSize = payload.limit ?? QUOTES_PAGE_SIZE;
+        const reachedEnd = nextResults.length < pageSize || nextResults.length === 0;
+        setQuotesHasMore(!reachedEnd);
+      }
+    } catch (error) {
+      setQuotesError(error instanceof Error ? error.message : "Failed to load quotes");
     } finally {
-      setFeedLoading(false);
+      if (isNextPageFetch) {
+        const elapsedMs = Date.now() - fetchStartedAt;
+        const remainingMs = MIN_NEXT_PAGE_LOADER_MS - elapsedMs;
+        if (remainingMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remainingMs));
+        }
+        setQuotesLoadingMore(false);
+      }
+      quotesFetchLockRef.current = false;
+      setQuotesLoading(false);
+      setQuotesInitialized(true);
     }
-  };
+  }, [quotes.length, quotesHasMore, quotesLoading, quotesOffset]);
+
+  const loadMoreStories = useCallback(async () => {
+    if (storiesFetchLockRef.current || storiesLoading || !storiesHasMore) {
+      return;
+    }
+
+    storiesFetchLockRef.current = true;
+    const fetchStartedAt = Date.now();
+    const isNextPageFetch = stories.length > 0;
+
+    setStoriesLoading(true);
+    setStoriesError(null);
+
+    try {
+      const payload = (await endpoints.calendarAll({
+        limit: STORIES_PAGE_SIZE,
+        offset: storiesOffset
+      })) as CalendarEventsResponse;
+      const nextEvents = payload.events ?? [];
+
+      setStories((prev) => {
+        const merged = new Map<string, CalendarEvent>();
+        for (const item of prev) {
+          merged.set(item.eventId, item);
+        }
+        for (const item of nextEvents) {
+          merged.set(item.eventId, item);
+        }
+        return Array.from(merged.values());
+      });
+
+      const nextOffset = storiesOffset + nextEvents.length;
+      setStoriesOffset(nextOffset);
+
+      const pageSize = payload.limit ?? STORIES_PAGE_SIZE;
+      const reachedEndByPage = nextEvents.length < pageSize;
+      const reachedEndByTotal = typeof payload.total === "number" ? nextOffset >= payload.total : false;
+      setStoriesHasMore(!(reachedEndByPage || reachedEndByTotal));
+    } catch (error) {
+      setStoriesError(error instanceof Error ? error.message : "Failed to load stories");
+    } finally {
+      if (isNextPageFetch) {
+        const elapsedMs = Date.now() - fetchStartedAt;
+        const remainingMs = MIN_NEXT_PAGE_LOADER_MS - elapsedMs;
+        if (remainingMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remainingMs));
+        }
+      }
+      storiesFetchLockRef.current = false;
+      setStoriesLoading(false);
+      setStoriesInitialized(true);
+    }
+  }, [stories.length, storiesHasMore, storiesLoading, storiesOffset]);
 
   useEffect(() => {
-    void loadDeskFeed();
+    void loadMoreQuotes();
+    void loadMoreStories();
+    // Initial page load only; subsequent pages are loaded from scroll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    if (!latest || typeof latest !== "object") return;
+  const handleQuotesScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const nearBottom = element.scrollTop + element.clientHeight >= element.scrollHeight - 120;
+    if (nearBottom) {
+      void loadMoreQuotes();
+    }
+  }, [loadMoreQuotes]);
 
-    const symbol = toText((latest as Record<string, unknown>).symbol).toUpperCase();
-    const price = toNumber((latest as Record<string, unknown>).price);
-    const changePct =
-      toNumber((latest as Record<string, unknown>).change_pct) ??
-      toNumber((latest as Record<string, unknown>).change_percent) ??
-      toNumber((latest as Record<string, unknown>).pct_change);
-
-    if (!symbol || price === undefined) return;
-
-    setStocks((prev) => {
-      const idx = prev.findIndex((row) => row.symbol.toUpperCase() === symbol);
-      if (idx === -1) {
-        return [{ symbol, name: symbol, price, changePct }, ...prev].slice(0, 20);
-      }
-
-      const next = [...prev];
-      next[idx] = {
-        ...next[idx],
-        price,
-        changePct: changePct ?? next[idx].changePct
-      };
-      return next;
-    });
-  }, [latest]);
+  const handleStoriesScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const nearBottom = element.scrollTop + element.clientHeight >= element.scrollHeight - 120;
+    if (nearBottom) {
+      void loadMoreStories();
+    }
+  }, [loadMoreStories]);
 
   return (
-    <div className="page-stack">
-      <div className="grid">
-        <section className="col-4 panel market-watchlist-panel">
-          <div className="market-control-head">
-            <h3>Live Stocks (NSE)</h3>
-            <button className="button" onClick={loadDeskFeed} disabled={feedLoading}>
-              {feedLoading ? "Loading" : "Refresh"}
-            </button>
-          </div>
-          {feedError ? <div className="badge">{feedError}</div> : null}
-          <div className="market-watchlist-scroll">
-            {stocks.length === 0 ? (
-              <div className="market-watch-row">No stock rows available.</div>
-            ) : (
-              stocks.map((row) => (
-                <div key={row.symbol} className="market-watch-row">
-                  <div className="market-watch-main">
-                    <Link href={`/stocks/${encodeURIComponent(row.symbol)}`} className="market-symbol-link">
-                      {row.symbol}
-                    </Link>
-                    <span>{formatPrice(row.price)}</span>
-                    <span
-                      className={`market-move ${
-                        row.changePct === undefined ? "neutral" : row.changePct > 0 ? "up" : row.changePct < 0 ? "down" : "neutral"
-                      }`}
-                    >
-                      {formatPct(row.changePct)}
-                    </span>
-                    <span>Vol {formatCompactNumber(row.volume)}</span>
-                  </div>
-                  <div className="market-watch-sub">{row.name}</div>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
+    <div className="market-overview-pro flex min-h-0 flex-col gap-3.5 min-[1201px]:h-[calc(100dvh-94px)] min-[1201px]:overflow-hidden">
+      <section className="flex flex-1 flex-col items-stretch gap-3 min-[1201px]:h-full min-[1201px]:flex-row">
+        <div className="min-[1201px]:basis-[67.6%] min-[1201px]:min-w-0 min-[1201px]:h-full rounded-xl border border-(--border) bg-(--panel) p-2.5 flex h-full flex-col">
+          <div className="mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.3rem] text-(--text)">{sector.toUpperCase()} Quotes</div>
+          <div className="relative min-h-0 flex-1 overflow-auto scroll-smooth rounded-[10px] border border-(--border)" onScroll={handleQuotesScroll}>
+            <table className="w-full min-w-190 border-collapse">
+              <thead>
+                <tr>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Name</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Value</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Change</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Chg%</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Open</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">High</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Low</th>
+                  <th className="sticky top-0 bg-(--panel-soft) px-2.5 py-2.25 text-left text-[0.86rem] text-(--text-muted)">Prev</th>
+                </tr>
+              </thead>
+              <tbody>
+                {quotes.map((q) => (
+                  <tr key={`tbl-${q.key}`}>
+                    <td className="border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] text-(--text)">{q.symbol} {q.name}</td>
+                    <td className="border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] text-(--text)">{fmt(q.price)}</td>
+                    <td className={`border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] ${cls(q.change)}`}>{q.change >= 0 ? "+" : ""}{fmt(q.change)}</td>
+                    <td className={`border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] ${cls(q.pct)}`}>{q.pct >= 0 ? "+" : ""}{fmt(q.pct)}%</td>
+                    <td className="border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] text-(--text)">{fmt(q.open)}</td>
+                    <td className="border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] text-(--text)">{fmt(q.high)}</td>
+                    <td className="border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] text-(--text)">{fmt(q.low)}</td>
+                    <td className="border-b border-(--border) px-2.5 py-2.25 text-[0.86rem] text-(--text)">{fmt(q.prev)}</td>
+                  </tr>
+                ))}
 
-        <section className="col-4 panel market-watchlist-panel">
-          <h3>Calendar Actions</h3>
-          <div className="market-watchlist-scroll">
-            {actions.length === 0 ? (
-              <div className="market-watch-row">No calendar actions found.</div>
-            ) : (
-              actions.map((row) => (
-                <div key={row.id} className="market-watch-row">
-                  <div className="market-watch-main">
-                    <strong>{row.symbol || "NSE"}</strong>
-                    <span>{row.kind}</span>
-                    <span>{formatEventDate(row.date)}</span>
-                  </div>
-                  <div className="market-watch-sub">{row.title}</div>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
+                {quotes.length === 0 && quotesLoading ? (
+                  Array.from({ length: 8 }).map((_, idx) => (
+                    <tr key={`quotes-skeleton-${idx}`}>
+                      <td className="border-b border-(--border) px-2.5 py-2.25" colSpan={8}>
+                        <div className="h-4 w-full animate-pulse rounded bg-(--panel-soft)" />
+                      </td>
+                    </tr>
+                  ))
+                ) : null}
 
-        <section className="col-4 panel market-watchlist-panel">
-          <h3>Announcements</h3>
-          <div className="market-watchlist-scroll">
-            {announcements.length === 0 ? (
-              <div className="market-watch-row">No announcements found.</div>
-            ) : (
-              announcements.map((row) => (
-                <div key={row.id} className="market-watch-row">
-                  <div className="market-watch-main">
-                    <strong>{row.symbol || "NSE"}</strong>
-                    <span>{formatEventDate(row.date)}</span>
-                  </div>
-                  <div className="market-watch-sub">{row.title}</div>
-                </div>
-              ))
-            )}
+                {quotesError ? (
+                  <tr>
+                    <td className="border-b border-(--border) px-2.5 py-2 text-[0.82rem] text-[#ff5d78]" colSpan={8}>{quotesError}</td>
+                  </tr>
+                ) : null}
+
+                {quotesInitialized && !quotesLoading && !quotesError && quotes.length === 0 ? (
+                  <tr>
+                    <td className="border-b border-(--border) px-2.5 py-2 text-[0.82rem] text-(--text-muted)" colSpan={8}>No quotes available.</td>
+                  </tr>
+                ) : null}
+
+              </tbody>
+            </table>
+
+            {quotes.length > 0 && quotesLoadingMore ? (
+              <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 space-y-2 bg-linear-to-t from-(--panel) via-(--panel)/95 to-transparent px-2.5 py-2.5">
+                <div className="h-4 w-full animate-pulse rounded bg-(--panel-soft)" />
+                <div className="h-4 w-full animate-pulse rounded bg-(--panel-soft)" />
+                <div className="h-4 w-full animate-pulse rounded bg-(--panel-soft)" />
+              </div>
+            ) : null}
           </div>
-        </section>
-      </div>
+        </div>
+
+        <div className="min-[1201px]:basis-[32.4%] min-[1201px]:h-full rounded-xl border border-(--border) bg-(--panel) p-2.5 flex h-full max-h-full flex-col">
+          <div className="mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.3rem] text-(--text)">Top Stories</div>
+          <div className="stories-scroll-hide relative min-h-0 flex-1 overflow-auto scroll-smooth rounded-[10px] border border-(--border)" onScroll={handleStoriesScroll}>
+            <div className="divide-y divide-(--border)">
+              {stories.length === 0 && storiesLoading ? (
+                Array.from({ length: 6 }).map((_, idx) => (
+                  <div key={`stories-skeleton-${idx}`} className="space-y-2 px-2.5 py-2.5">
+                    <div className="h-5 w-3/4 animate-pulse rounded bg-(--panel-soft)" />
+                    <div className="h-4 w-full animate-pulse rounded bg-(--panel-soft)" />
+                    <div className="h-4 w-5/6 animate-pulse rounded bg-(--panel-soft)" />
+                    <div className="h-3 w-20 animate-pulse rounded bg-(--panel-soft)" />
+                  </div>
+                ))
+              ) : null}
+
+              {stories.map((story) => {
+                const title = story.headline?.trim() || story.attchmntText?.trim() || `${story.symbol ?? "Market"} update`;
+                const detail = story.attchmntText?.trim();
+
+                return (
+                  <div key={story.eventId} className="px-2.5 py-2.5">
+                    <div className="leading-[1.45] text-(--text)">{title}</div>
+                    {detail && detail !== title ? (
+                      <div className="mt-1 text-[0.82rem] leading-[1.35] text-(--text-muted)">{detail}</div>
+                    ) : null}
+                    {story.date ? (
+                      <div className="mt-1 text-[0.76rem] text-(--text-muted)">{story.date}</div>
+                    ) : null}
+                  </div>
+                );
+              })}
+
+              {storiesError ? (
+                <div className="px-2.5 py-2 text-[0.82rem] text-[#ff5d78]">{storiesError}</div>
+              ) : null}
+
+              {storiesInitialized && !storiesLoading && !storiesError && stories.length === 0 ? (
+                <div className="px-2.5 py-2 text-[0.82rem] text-(--text-muted)">No stories available.</div>
+              ) : null}
+
+            </div>
+
+            {stories.length > 0 && storiesLoading ? (
+              <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 space-y-2 bg-linear-to-t from-(--panel) via-(--panel)/95 to-transparent px-2.5 py-2.5">
+                <div className="h-5 w-3/4 animate-pulse rounded bg-(--panel-soft)" />
+                <div className="h-4 w-full animate-pulse rounded bg-(--panel-soft)" />
+                <div className="h-4 w-5/6 animate-pulse rounded bg-(--panel-soft)" />
+                <div className="h-3 w-20 animate-pulse rounded bg-(--panel-soft)" />
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
