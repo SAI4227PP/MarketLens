@@ -21,6 +21,17 @@ type SearchEngineConfig struct {
 	RequestTimeout     time.Duration
 }
 
+type InstrumentsIntradayFilter struct {
+	InstrumentID string
+	Symbol       string
+	Exchange     string
+	Country      string
+	Query        string
+	Interval     string
+	Limit        int
+	ActiveOnly   bool
+}
+
 type SearchEngine struct {
 	cfg    SearchEngineConfig
 	client *http.Client
@@ -73,6 +84,215 @@ func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int) (
 		"count":   len(rows),
 		"results": rows,
 	}, nil
+}
+
+func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter InstrumentsIntradayFilter) (map[string]any, error) {
+	rows, err := s.fetchInstrumentsIntradayPostgres(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	interval := strings.TrimSpace(filter.Interval)
+	if interval == "" {
+		interval = "any"
+	}
+
+	return map[string]any{
+		"source":     "postgres",
+		"count":      len(rows),
+		"interval":   interval,
+		"exchange":   strings.TrimSpace(filter.Exchange),
+		"country":    strings.TrimSpace(filter.Country),
+		"q":          strings.TrimSpace(filter.Query),
+		"activeOnly": filter.ActiveOnly,
+		"results":    rows,
+	}, nil
+}
+
+func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, filter InstrumentsIntradayFilter) ([]map[string]any, error) {
+	dsn := strings.TrimSpace(s.cfg.PostgresDSN)
+	if dsn == "" {
+		return nil, errors.New("postgres dsn is not configured")
+	}
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("postgres connect failed: %w", err)
+	}
+	defer pool.Close()
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	instrumentID := strings.TrimSpace(filter.InstrumentID)
+	symbol := strings.TrimSpace(filter.Symbol)
+	exchange := strings.TrimSpace(filter.Exchange)
+	country := strings.TrimSpace(filter.Country)
+	query := strings.TrimSpace(filter.Query)
+	interval := strings.TrimSpace(filter.Interval)
+
+	sql := `SELECT
+	i.instrument_id,
+	i.symbol,
+	COALESCE(i.name, '') AS name,
+	COALESCE(i.exchange, '') AS exchange,
+	COALESCE(i.market, '') AS market,
+	COALESCE(i.country, '') AS country,
+	COALESCE(i.asset_class, '') AS asset_class,
+	COALESCE(i.security_type, '') AS security_type,
+	i.active,
+	i.updated_at,
+	p.bar_time,
+	COALESCE(p.interval, '') AS interval,
+	p.open::double precision,
+	p.high::double precision,
+	p.low::double precision,
+	p.close::double precision,
+	COALESCE(p.volume, 0) AS volume,
+	COALESCE(p.trades_count, 0) AS trades_count,
+	p.vwap::double precision,
+	p.bid::double precision,
+	p.ask::double precision,
+	COALESCE(p.exchange, '') AS price_exchange,
+	COALESCE(p.currency, '') AS price_currency
+FROM instruments i
+LEFT JOIN LATERAL (
+	SELECT p.*
+	FROM prices_intraday p
+	WHERE p.instrument_id = i.instrument_id
+	  AND ($1 = '' OR p.interval = $1)
+	ORDER BY p.bar_time DESC
+	LIMIT 1
+) p ON TRUE
+WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
+	AND ($3 = '' OR upper(i.symbol) = upper($3))
+	AND (
+		$4 = ''
+		OR (position(',' in $4) > 0 AND upper(i.exchange) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*')))
+		OR (position(',' in $4) = 0 AND i.exchange ILIKE '%' || $4 || '%')
+	)
+	AND (
+		$5 = ''
+		OR (position(',' in $5) > 0 AND upper(i.country) = ANY(regexp_split_to_array(upper($5), '\\s*,\\s*')))
+		OR (position(',' in $5) = 0 AND i.country ILIKE '%' || $5 || '%')
+	)
+	AND (
+		$6 = ''
+		OR i.symbol ILIKE '%' || $6 || '%'
+		OR COALESCE(i.name, '') ILIKE '%' || $6 || '%'
+		OR i.instrument_id ILIKE '%' || $6 || '%'
+		OR COALESCE(i.exchange, '') ILIKE '%' || $6 || '%'
+		OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
+	)
+	AND (NOT $7 OR i.active = TRUE)
+ORDER BY COALESCE(p.bar_time, i.updated_at) DESC, i.popularity_score DESC, i.symbol ASC
+LIMIT $8`
+
+	rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit)
+	if err != nil {
+		return nil, fmt.Errorf("postgres query failed: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			rowInstrumentID string
+			rowSymbol       string
+			rowName         string
+			rowExchange     string
+			rowMarket       string
+			rowCountry      string
+			rowAssetClass   string
+			rowSecurityType string
+			rowActive       bool
+			rowUpdatedAt    time.Time
+			barTime         *time.Time
+			rowInterval     string
+			open            *float64
+			high            *float64
+			low             *float64
+			closePrice      *float64
+			volume          int64
+			tradesCount     int32
+			vwap            *float64
+			bid             *float64
+			ask             *float64
+			priceExchange   string
+			priceCurrency   string
+		)
+
+		if err := rows.Scan(
+			&rowInstrumentID,
+			&rowSymbol,
+			&rowName,
+			&rowExchange,
+			&rowMarket,
+			&rowCountry,
+			&rowAssetClass,
+			&rowSecurityType,
+			&rowActive,
+			&rowUpdatedAt,
+			&barTime,
+			&rowInterval,
+			&open,
+			&high,
+			&low,
+			&closePrice,
+			&volume,
+			&tradesCount,
+			&vwap,
+			&bid,
+			&ask,
+			&priceExchange,
+			&priceCurrency,
+		); err != nil {
+			return nil, fmt.Errorf("postgres scan failed: %w", err)
+		}
+
+		var barTimeValue any
+		if barTime != nil {
+			barTimeValue = barTime.UTC().Format(time.RFC3339)
+		}
+
+		out = append(out, map[string]any{
+			"instrument_id": rowInstrumentID,
+			"symbol":        rowSymbol,
+			"name":          rowName,
+			"exchange":      rowExchange,
+			"market":        rowMarket,
+			"country":       rowCountry,
+			"asset_class":   rowAssetClass,
+			"security_type": rowSecurityType,
+			"active":        rowActive,
+			"updated_at":    rowUpdatedAt.UTC().Format(time.RFC3339),
+			"price": map[string]any{
+				"bar_time":     barTimeValue,
+				"interval":     rowInterval,
+				"open":         open,
+				"high":         high,
+				"low":          low,
+				"close":        closePrice,
+				"volume":       volume,
+				"trades_count": tradesCount,
+				"vwap":         vwap,
+				"bid":          bid,
+				"ask":          ask,
+				"exchange":     priceExchange,
+				"currency":     priceCurrency,
+			},
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres rows error: %w", err)
+	}
+
+	return out, nil
 }
 
 func (s *SearchEngine) searchSecurityMaster(ctx context.Context, q string, limit int) ([]map[string]any, error) {

@@ -7,6 +7,8 @@ export const endpoints = {
     apiGet<unknown>("/v1/macro/regime", { market }),
   screener: (exchange = "NASDAQ", limit = 20) =>
     apiGet<unknown>("/v1/screener", { exchange, limit }),
+  instrumentsIntraday: (params: Record<string, string | number | undefined> = { limit: 20 }) =>
+    apiGet<unknown>("/v1/instruments/intraday", params),
   correlation: (a = "AAPL", b = "MSFT", exchange = "NASDAQ") =>
     apiGet<unknown>("/v1/correlation", { symbol_a: a, symbol_b: b, exchange }),
   alphaSignals: (symbol = "AAPL", exchange = "NASDAQ") =>
@@ -24,5 +26,11 @@ export const endpoints = {
   secRatios: (instrumentId: string, page = 1, limit = 100) =>
     apiGet<unknown>("/v1/ratios", { instrument_id: instrumentId, page, limit }),
   secEarnings: (instrumentId: string, page = 1, limit = 100) =>
-    apiGet<unknown>("/v1/earnings", { instrument_id: instrumentId, page, limit })
+    apiGet<unknown>("/v1/earnings", { instrument_id: instrumentId, page, limit }),
+  calendarActions: (
+    params: Record<string, string | number | undefined> = { limit: 8 }
+  ) => apiGet<unknown>("/v1/calendar-events/actions", params),
+  calendarAnnouncements: (
+    params: Record<string, string | number | undefined> = { limit: 8 }
+  ) => apiGet<unknown>("/v1/calendar-events/announcements", params)
 };

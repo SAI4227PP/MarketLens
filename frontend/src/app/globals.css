@@ -486,6 +486,45 @@ a {
   color: #30584f;
 }
 
+.market-watch-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.market-watch-sub {
+  margin-top: 5px;
+  color: #56716a;
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
+.market-symbol-link {
+  color: #1a5f4f;
+  font-weight: 700;
+}
+
+.market-symbol-link:hover {
+  text-decoration: underline;
+}
+
+.market-move {
+  font-weight: 700;
+}
+
+.market-move.up {
+  color: #1f8a70;
+}
+
+.market-move.down {
+  color: #c0392b;
+}
+
+.market-move.neutral {
+  color: #5b766f;
+}
+
 .market-watch-row:last-child {
   border-bottom: none;
 }

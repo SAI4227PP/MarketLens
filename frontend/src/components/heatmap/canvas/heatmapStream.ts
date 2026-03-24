@@ -59,6 +59,19 @@ type WsDeltaTile = {
   p_change?: number;
   color_bucket?: ColorBucket;
   updated_at?: number;
+  deleted?: boolean;
+};
+
+type WsDeltaBatch = {
+  data?: WsDeltaTile[];
+  updated_at?: number;
+  timestamp?: number;
+  seq?: number;
+  scope?: string;
+  changed_index?: string;
+  index_key?: string;
+  index?: string;
+  index_name?: string;
 };
 
 type WsEnvelope = {
@@ -82,18 +95,27 @@ type WsEnvelope = {
         data?: WsDeltaTile[];
         updated_at?: number;
         timestamp?: number;
+        seq?: number;
+        scope?: string;
+        changed_index?: string;
+        index_key?: string;
+        index?: string;
+        index_name?: string;
         sector_names?: string[];
       }
     | Array<{
         type?: string;
         stream?: string;
         provider?: string;
-        data?: {
-          data?: WsDeltaTile[];
-          updated_at?: number;
-          timestamp?: number;
-        };
+        data?: WsDeltaBatch;
       }>;
+};
+
+type WsDeltaChunk = {
+  rows: WsDeltaTile[];
+  updatedAt: number;
+  seq?: number;
+  scopeKey: string;
 };
 
 const TILE_COLOR_BY_BUCKET: Record<string, string> = {
@@ -249,20 +271,53 @@ function extractSectorNames(payload: WsEnvelope): string[] {
   return [];
 }
 
-function extractWsDeltaTiles(payload: WsEnvelope): WsDeltaTile[] {
-  const rows: WsDeltaTile[] = [];
+function resolveDeltaScopeKey(batch: WsDeltaBatch | undefined): string {
+  const scope = String(batch?.scope ?? "global").trim().toLowerCase() || "global";
+  const changedIndex = String(batch?.changed_index ?? "")
+    .trim()
+    .toUpperCase();
+  const indexKey = String(batch?.index_key ?? batch?.index ?? batch?.index_name ?? "")
+    .trim()
+    .toUpperCase();
+
+  // Some delta batches publish index_key=GLOBAL while changed_index carries the actual index scope.
+  const key =
+    (changedIndex && (!indexKey || indexKey === "GLOBAL") ? changedIndex : indexKey) ||
+    changedIndex ||
+    "GLOBAL";
+  return `${scope}:${key}`;
+}
+
+function extractWsDeltaChunks(payload: WsEnvelope): WsDeltaChunk[] {
+  const chunks: WsDeltaChunk[] = [];
 
   if (payload.data && !Array.isArray(payload.data) && Array.isArray(payload.data.data)) {
-    rows.push(...payload.data.data);
+    const batch = payload.data as WsDeltaBatch;
+    const rows = Array.isArray(batch.data) ? batch.data : [];
+    const seq = Number(batch.seq);
+    chunks.push({
+      rows,
+      updatedAt: resolveEnvelopeUpdatedAt(payload),
+      seq: Number.isFinite(seq) ? seq : undefined,
+      scopeKey: resolveDeltaScopeKey(batch)
+    });
   }
 
   if (Array.isArray(payload.data)) {
     for (const item of payload.data) {
-      if (Array.isArray(item?.data?.data)) rows.push(...item.data.data);
+      const batch = item?.data;
+      if (!Array.isArray(batch?.data)) continue;
+      const seq = Number(batch.seq);
+      chunks.push({
+        rows: batch.data,
+        updatedAt: resolveEnvelopeUpdatedAt({ data: batch }),
+        seq: Number.isFinite(seq) ? seq : undefined,
+        scopeKey: resolveDeltaScopeKey(batch)
+      });
     }
   }
 
-  return rows;
+  return chunks;
 }
 
 function resolveEnvelopeUpdatedAt(payload: WsEnvelope): number {
@@ -339,6 +394,13 @@ function mergeDeltaIntoPoints(
     const symbol = delta.symbol;
     if (!symbol) continue;
 
+    if (delta.deleted) {
+      if (bySymbol.delete(symbol)) {
+        changed = true;
+      }
+      continue;
+    }
+
     const prev = bySymbol.get(symbol);
     if (!prev) continue;
 
@@ -379,7 +441,9 @@ function mergeDeltaIntoPoints(
   }
 
   if (!changed) return current;
-  return current.map((row) => bySymbol.get(row.symbol) ?? row);
+  return current
+    .filter((row) => bySymbol.has(row.symbol))
+    .map((row) => bySymbol.get(row.symbol) ?? row);
 }
 
 export function useNseHeatmapStream(enabled: boolean): {
@@ -391,6 +455,7 @@ export function useNseHeatmapStream(enabled: boolean): {
 
   const hasLiveDataRef = useRef(false);
   const bufferRef = useRef<IndianStockHeatmapPoint[]>([]);
+  const lastSeqByScopeRef = useRef<Map<string, number>>(new Map());
   const rafRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -430,21 +495,38 @@ export function useNseHeatmapStream(enabled: boolean): {
           const snapshotRows = toPointsFromWs(payload);
           if (snapshotRows.length > 0) {
             bufferRef.current = snapshotRows;
+            lastSeqByScopeRef.current.clear();
             flushBuffered();
             hasLiveDataRef.current = true;
             setConnState("live");
             return;
           }
 
-          const deltas = extractWsDeltaTiles(payload);
-          if (deltas.length > 0 && bufferRef.current.length > 0) {
-            const merged = mergeDeltaIntoPoints(
-              bufferRef.current,
-              deltas,
-              resolveEnvelopeUpdatedAt(payload)
-            );
-            if (merged !== bufferRef.current) {
-              bufferRef.current = merged;
+          const chunks = extractWsDeltaChunks(payload);
+          if (chunks.length > 0 && bufferRef.current.length > 0) {
+            let nextPoints = bufferRef.current;
+            let appliedAny = false;
+
+            for (const chunk of chunks) {
+              const { rows, updatedAt, seq, scopeKey } = chunk;
+              if (rows.length === 0) continue;
+
+              const parsedSeq = typeof seq === "number" && Number.isFinite(seq) ? seq : null;
+              if (parsedSeq !== null) {
+                const previousSeq = lastSeqByScopeRef.current.get(scopeKey) ?? -1;
+                if (parsedSeq <= previousSeq) continue;
+                lastSeqByScopeRef.current.set(scopeKey, parsedSeq);
+              }
+
+              const merged = mergeDeltaIntoPoints(nextPoints, rows, updatedAt);
+              if (merged !== nextPoints) {
+                nextPoints = merged;
+                appliedAny = true;
+              }
+            }
+
+            if (appliedAny) {
+              bufferRef.current = nextPoints;
               flushBuffered();
             }
             hasLiveDataRef.current = true;

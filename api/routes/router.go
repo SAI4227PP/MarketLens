@@ -101,6 +101,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 
 	// Asset symbol search endpoint.  // done
 	mux.HandleFunc("/v1/search", SearchHandler)
+	mux.HandleFunc("/v1/instruments/intraday", InstrumentsIntradayHandler)
 
 	// Time-series analytics endpoint.
 	mux.HandleFunc("/v1/timeseries", TimeSeriesHandler)
