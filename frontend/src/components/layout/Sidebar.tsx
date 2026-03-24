@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { endpoints } from "@/lib/api/endpoints";
+import { ApiError } from "@/lib/api/client";
 import type { SearchSymbolResult } from "@/lib/types/api";
 
 const items = [
@@ -60,6 +61,7 @@ export function Sidebar() {
   const [loading, setLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const centerRef = useRef<HTMLDivElement | null>(null);
+  const suppressRemoteUntilRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const fallbackFiltered = useMemo(() => {
@@ -80,17 +82,27 @@ export function Sidebar() {
       return;
     }
 
+    if (q.length < 2 || Date.now() < suppressRemoteUntilRef.current) {
+      setLoading(false);
+      setSearchError(null);
+      setResults(fallbackFiltered);
+      return;
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       setLoading(true);
       setSearchError(null);
       try {
-        const data = await endpoints.searchSuggest(q, 20);
+        const data = await endpoints.searchSuggest(q, 20, controller.signal);
         if (controller.signal.aborted) return;
         const rows = Array.isArray(data.results) ? data.results.map(mapSearchResultToItem) : [];
         setResults(rows);
-      } catch {
+      } catch (err) {
         if (controller.signal.aborted) return;
+        if (err instanceof ApiError && err.status >= 500) {
+          suppressRemoteUntilRef.current = Date.now() + 30000;
+        }
         setSearchError("Search backend unavailable, showing local results");
         setResults(fallbackFiltered);
       } finally {
@@ -206,5 +218,10 @@ export function Sidebar() {
     </header>
   );
 }
+
+
+
+
+
 
 

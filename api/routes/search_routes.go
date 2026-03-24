@@ -159,7 +159,12 @@ func SearchSuggestHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	withSearchEngine(w, r, func(ctx context.Context, e *searchengine.SearchEngine) (any, error) {
-		return e.Suggest(ctx, q, limit)
+		payload, err := e.Suggest(ctx, q, limit)
+		if err == nil {
+			return payload, nil
+		}
+		// Keep suggest UX available even if the dedicated suggest path is degraded.
+		return e.Search(ctx, q, limit, 0)
 	})
 }
 

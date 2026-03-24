@@ -31,10 +31,12 @@ function buildUrl(path: string, params?: Record<string, string | number | undefi
 
 export async function apiGet<T>(
   path: string,
-  params?: Record<string, string | number | undefined>
+  params?: Record<string, string | number | undefined>,
+  init?: RequestInit
 ): Promise<T> {
   const res = await fetch(buildUrl(path, params), {
-    cache: "no-store"
+    cache: "no-store",
+    ...init
   });
 
   const text = await res.text();
