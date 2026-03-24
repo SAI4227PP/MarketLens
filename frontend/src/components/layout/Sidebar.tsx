@@ -50,6 +50,7 @@ function mapSearchResultToItem(row: SearchSymbolResult): SearchItem {
   };
 }
 
+
 export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
@@ -68,38 +69,6 @@ export function Sidebar() {
       return stock.name.toLowerCase().includes(text) || stock.symbol.toLowerCase().includes(text);
     });
   }, [query]);
-
-  useEffect(() => {
-    if (!searchOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSearchOpen(false);
-    };
-    const onMouseDown = (event: MouseEvent) => {
-      if (!centerRef.current) return;
-      if (!centerRef.current.contains(event.target as Node)) setSearchOpen(false);
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("mousedown", onMouseDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("mousedown", onMouseDown);
-    };
-  }, [searchOpen]);
-
-  useEffect(() => {
-    if (searchOpen) {
-      setTimeout(() => inputRef.current?.focus(), 0);
-    }
-  }, [searchOpen]);
-
-  useEffect(() => {
-    // Warm up top-level routes for faster tab/page transitions.
-    router.prefetch("/");
-    router.prefetch("/market");
-    router.prefetch("/research");
-  }, [router]);
-
   useEffect(() => {
     if (!searchOpen) return;
 
@@ -116,7 +85,7 @@ export function Sidebar() {
       setLoading(true);
       setSearchError(null);
       try {
-        const data = await endpoints.searchSymbols(q, 20);
+        const data = await endpoints.searchSuggest(q, 20);
         if (controller.signal.aborted) return;
         const rows = Array.isArray(data.results) ? data.results.map(mapSearchResultToItem) : [];
         setResults(rows);

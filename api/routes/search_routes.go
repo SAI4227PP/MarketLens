@@ -3,6 +3,7 @@ package routes
 import (
 	"context"
 	"errors"
+	"net"
 	searchengine "marketlens/data/engines/search"
 	"net/http"
 	"strconv"
@@ -27,8 +28,19 @@ func getSearchEngine() (*searchengine.SearchEngine, error) {
 			RedisPassword: envOrDefault("SEARCH_REDIS_PASSWORD", envOrDefault("REDIS_PASSWORD", "")),
 			RedisDB: intEnvOrDefault("SEARCH_REDIS_DB", 0),
 			SearchCacheTTL: durationSecondsEnvOrDefault("SEARCH_CACHE_TTL_SECONDS", 30),
+			SuggestionCacheTTL: durationSecondsEnvOrDefault("SEARCH_SUGGEST_CACHE_TTL_SECONDS", 20),
 			BloomExpectedItems: intEnvOrDefault("SEARCH_BLOOM_EXPECTED_ITEMS", 1000000),
 			BloomFalsePositive: 0.01,
+			BloomLoadLimit: intEnvOrDefault("SEARCH_BLOOM_LOAD_LIMIT", 200000),
+			TrendingKey: envOrDefault("SEARCH_TRENDING_KEY", "search:trending"),
+			TrendingTTL: durationSecondsEnvOrDefault("SEARCH_TRENDING_TTL_SECONDS", 2592000),
+			TrendingWeight: float64EnvOrDefault("SEARCH_TRENDING_WEIGHT", 1.0),
+			TrendingMaxScore: float64EnvOrDefault("SEARCH_TRENDING_MAX_SCORE", 1000000),
+			TrendingDecayFactor: float64EnvOrDefault("SEARCH_TRENDING_DECAY_FACTOR", 0.9),
+			TrendingDecayInterval: durationSecondsEnvOrDefault("SEARCH_TRENDING_DECAY_SECONDS", 3600),
+			TrendingPruneBelow: float64EnvOrDefault("SEARCH_TRENDING_PRUNE_BELOW", 0.25),
+			BloomReloadInterval: durationSecondsEnvOrDefault("SEARCH_BLOOM_RELOAD_SECONDS", 600),
+			TrendingRateLimitPerSecond: intEnvOrDefault("SEARCH_TRENDING_RATE_LIMIT_PER_SECOND", 5),
 		}
 		if strings.TrimSpace(cfg.ClickHouseEndpoint) == "" && strings.TrimSpace(cfg.PostgresDSN) == "" {
 			searchEngineErr = errors.New("search backend is not configured")
@@ -51,6 +63,7 @@ func withSearchEngine(
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), engine.RequestTimeout())
 	defer cancel()
+	ctx = searchengine.WithSearchActor(ctx, searchActorFromRequest(r))
 
 	payload, callErr := fn(ctx, engine)
 	if callErr != nil {
@@ -128,4 +141,49 @@ func InstrumentsIntradayHandler(w http.ResponseWriter, r *http.Request) {
 	withSearchEngine(w, r, func(ctx context.Context, e *searchengine.SearchEngine) (any, error) {
 		return e.InstrumentsIntraday(ctx, filter)
 	})
+}
+
+func SearchSuggestHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeError(w, http.StatusBadRequest, "q is required")
+		return
+	}
+	limit := 10
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 20 {
+			limit = n
+		}
+	}
+	withSearchEngine(w, r, func(ctx context.Context, e *searchengine.SearchEngine) (any, error) {
+		return e.Suggest(ctx, q, limit)
+	})
+}
+
+func searchActorFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		if len(parts) > 0 {
+			if ip := strings.TrimSpace(parts[0]); ip != "" {
+				return ip
+			}
+		}
+	}
+	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+		return xrip
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if host == "" {
+		return ""
+	}
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		return strings.TrimSpace(parsedHost)
+	}
+	return host
 }

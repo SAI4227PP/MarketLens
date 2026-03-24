@@ -30,8 +30,19 @@ type SearchEngineConfig struct {
 	RedisPassword      string
 	RedisDB            int
 	SearchCacheTTL     time.Duration
+	SuggestionCacheTTL time.Duration
 	BloomExpectedItems int
 	BloomFalsePositive float64
+	BloomLoadLimit     int
+	TrendingKey        string
+	TrendingTTL        time.Duration
+	TrendingWeight     float64
+	TrendingRateLimitPerSecond int
+	TrendingMaxScore   float64
+	TrendingDecayFactor float64
+	TrendingDecayInterval time.Duration
+	TrendingPruneBelow float64
+	BloomReloadInterval time.Duration
 }
 
 type InstrumentsIntradayFilter struct {
@@ -54,6 +65,26 @@ type SearchEngine struct {
 	cache     *redis.Client
 	bloom     atomic.Value // stores *simpleBloom
 	bloomOnce sync.Once
+	bloomRefreshOnce sync.Once
+	trendingDecayOnce sync.Once
+}
+
+type searchContextKey string
+
+const searchActorContextKey searchContextKey = "search_actor"
+
+func WithSearchActor(ctx context.Context, actor string) context.Context {
+	actor = normalizeActorKey(actor)
+	if actor == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, searchActorContextKey, actor)
+}
+
+func searchActorFromContext(ctx context.Context) string {
+	v := ctx.Value(searchActorContextKey)
+	actor, _ := v.(string)
+	return normalizeActorKey(actor)
 }
 
 func NewSearchEngineWithConfig(cfg SearchEngineConfig) *SearchEngine {
@@ -73,11 +104,44 @@ func NewSearchEngineWithConfig(cfg SearchEngineConfig) *SearchEngine {
 	if cfg.SearchCacheTTL <= 0 {
 		cfg.SearchCacheTTL = 30 * time.Second
 	}
+	if cfg.SuggestionCacheTTL <= 0 {
+		cfg.SuggestionCacheTTL = 20 * time.Second
+	}
 	if cfg.BloomExpectedItems <= 0 {
 		cfg.BloomExpectedItems = 1_000_000
 	}
 	if cfg.BloomFalsePositive <= 0 || cfg.BloomFalsePositive >= 1 {
 		cfg.BloomFalsePositive = 0.01
+	}
+	if cfg.BloomLoadLimit <= 0 {
+		cfg.BloomLoadLimit = minInt(200_000, cfg.BloomExpectedItems)
+	}
+	if strings.TrimSpace(cfg.TrendingKey) == "" {
+		cfg.TrendingKey = "search:trending"
+	}
+	if cfg.TrendingTTL <= 0 {
+		cfg.TrendingTTL = 30 * 24 * time.Hour
+	}
+	if cfg.TrendingWeight <= 0 {
+		cfg.TrendingWeight = 1.0
+	}
+	if cfg.TrendingRateLimitPerSecond <= 0 {
+		cfg.TrendingRateLimitPerSecond = 5
+	}
+	if cfg.TrendingMaxScore <= 0 {
+		cfg.TrendingMaxScore = 1_000_000
+	}
+	if cfg.TrendingDecayFactor <= 0 || cfg.TrendingDecayFactor >= 1 {
+		cfg.TrendingDecayFactor = 0.9
+	}
+	if cfg.TrendingDecayInterval <= 0 {
+		cfg.TrendingDecayInterval = time.Hour
+	}
+	if cfg.TrendingPruneBelow <= 0 {
+		cfg.TrendingPruneBelow = 0.25
+	}
+	if cfg.BloomReloadInterval <= 0 {
+		cfg.BloomReloadInterval = 10 * time.Minute
 	}
 
 	transport := &http.Transport{
@@ -125,7 +189,80 @@ func NewSearchEngineWithConfig(cfg SearchEngineConfig) *SearchEngine {
 		})
 	}
 
+	engine.startBloomReloadLoop()
+	engine.startTrendingDecayLoop()
+
 	return engine
+}
+
+func (s *SearchEngine) startBloomReloadLoop() {
+	interval := s.cfg.BloomReloadInterval
+	if interval <= 0 {
+		return
+	}
+	s.bloomRefreshOnce.Do(func() {
+		go func() {
+			s.refreshBloomOnce()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for range ticker.C {
+				s.refreshBloomOnce()
+			}
+		}()
+	})
+}
+
+func (s *SearchEngine) refreshBloomOnce() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s.loadBloom(ctx)
+}
+
+func (s *SearchEngine) startTrendingDecayLoop() {
+	if s.cache == nil {
+		return
+	}
+	key := strings.TrimSpace(s.cfg.TrendingKey)
+	if key == "" {
+		return
+	}
+	interval := s.cfg.TrendingDecayInterval
+	if interval <= 0 {
+		return
+	}
+	factor := s.cfg.TrendingDecayFactor
+	if factor <= 0 || factor >= 1 {
+		return
+	}
+	s.trendingDecayOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for range ticker.C {
+				s.applyTrendingDecay(key, factor)
+			}
+		}()
+	})
+}
+
+func (s *SearchEngine) applyTrendingDecay(key string, factor float64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	store := &redis.ZStore{
+		Keys:    []string{key},
+		Weights: []float64{factor},
+	}
+	if err := s.cache.ZInterStore(ctx, key, store).Err(); err != nil {
+		return
+	}
+	pruneBelow := s.cfg.TrendingPruneBelow
+	if pruneBelow > 0 {
+		_ = s.cache.ZRemRangeByScore(ctx, key, "-inf", fmt.Sprintf("%f", pruneBelow)).Err()
+	}
+	if s.cfg.TrendingTTL > 0 {
+		_ = s.cache.Expire(ctx, key, s.cfg.TrendingTTL).Err()
+	}
 }
 
 func (s *SearchEngine) RequestTimeout() time.Duration {
@@ -164,34 +301,37 @@ func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int, o
 
 	// Warm bloom asynchronously; never block the first request.
 	s.bloomOnce.Do(func() {
-        bloomCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-        go func() {
-            defer cancel()
-            s.loadBloom(bloomCtx)
-        }()
+		bloomCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		go func() {
+			defer cancel()
+			s.loadBloom(bloomCtx)
+		}()
 	})
 
 	bf := s.currentBloom()
-    if s.shouldUseBloom(qNorm) && bf != nil && !bf.Test(qNorm) {
-        // For short symbols (e.g. TCS/AAPL), avoid bloom-only skips.
-        if len(qNorm) > 3 {
-            return map[string]any{
-                "source":  "postgres",
-                "cache":   "bloom_skip",
-                "query":   qRaw,
-                "count":   0,
-                "hasMore": false,
-                "limit":   limit,
-                "offset":  offset,
-                "results": []map[string]any{},
-            }, nil
-        }
-    }
+	if s.shouldUseBloom(qNorm) && bf != nil && !bf.Test(qNorm) {
+		if len(qNorm) > 3 && !isLikelySymbolQuery(qRaw) {
+			return map[string]any{
+				"source":  "postgres",
+				"cache":   "bloom_skip",
+				"query":   qRaw,
+				"count":   0,
+				"hasMore": false,
+				"limit":   limit,
+				"offset":  offset,
+				"results": []map[string]any{},
+			}, nil
+		}
+	}
 
 	cacheKey := s.searchCacheKey(qNorm, limit, offset)
 	if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
-		cached["cache"] = "hit"
-		return cached, nil
+		cachedCopy := make(map[string]any, len(cached)+1)
+		for k, v := range cached {
+			cachedCopy[k] = v
+		}
+		cachedCopy["cache"] = "hit"
+		return cachedCopy, nil
 	}
 
 	rows, hasMore, err := s.searchSecurityMasterPostgres(ctx, qRaw, limit, offset)
@@ -199,7 +339,9 @@ func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int, o
 		return nil, fmt.Errorf("postgres search failed: %w", err)
 	}
 
-	rows = rankSearchResults(qNorm, rows)
+	trendingScores := s.fetchTrendingScores(ctx, rows)
+	rows = rankSearchResults(qNorm, rows, trendingScores, s.cfg.TrendingWeight)
+	s.bumpTrendingQuery(ctx, qRaw, rows)
 
 	response := map[string]any{
 		"source":  "postgres",
@@ -232,6 +374,21 @@ func isSafeIdentifier(identifier string) bool {
 	}
 	return true
 }
+
+func isLikelySymbolQuery(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t\n\r") {
+		return false
+	}
+
+	// Short queries are usually symbol lookups, even when entered in lowercase.
+	if len(raw) <= 6 {
+		return true
+	}
+
+	// All-uppercase remains a strong symbol signal for longer tokens.
+	return strings.ToUpper(raw) == raw
+}
 func normalizeQuery(q string) string {
 	q = strings.ToLower(strings.TrimSpace(q))
 	q = strings.ReplaceAll(q, " ", "")
@@ -239,7 +396,7 @@ func normalizeQuery(q string) string {
 }
 
 func (s *SearchEngine) searchCacheKey(normalizedQuery string, limit int, offset int) string {
-	return fmt.Sprintf("search:v4:rank2:%s:%d:%d", normalizedQuery, limit, offset)
+	return fmt.Sprintf("search:v5:rank3:%s:%d:%d", normalizedQuery, limit, offset)
 }
 
 func (s *SearchEngine) cacheTTLForSearch(normalizedQuery string, rows []map[string]any) time.Duration {
@@ -327,6 +484,7 @@ func (s *SearchEngine) loadBloom(ctx context.Context) {
 	}
 
 	b := newSimpleBloom(s.cfg.BloomExpectedItems, s.cfg.BloomFalsePositive)
+	loadLimit := s.bloomLoadLimit()
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	rows, err := pool.Query(initCtx, `
@@ -334,8 +492,8 @@ func (s *SearchEngine) loadBloom(ctx context.Context) {
 		FROM instruments
 		WHERE active = TRUE AND symbol IS NOT NULL
 		ORDER BY popularity_score DESC
-		LIMIT 500000
-	`)
+		LIMIT $1
+	`, loadLimit)
 	if err != nil {
 		return
 	}
@@ -382,7 +540,7 @@ func (s *SearchEngine) shouldUseBloom(normalizedQuery string) bool {
 	return true
 }
 
-func rankSearchResults(normalizedQuery string, rows []map[string]any) []map[string]any {
+func rankSearchResults(normalizedQuery string, rows []map[string]any, trendingScores map[string]float64, trendingWeight float64) []map[string]any {
 	if len(rows) <= 1 {
 		return rows
 	}
@@ -428,7 +586,18 @@ func rankSearchResults(normalizedQuery string, rows []map[string]any) []map[stri
 		}
 
 		if marketCap > 0 {
-			score += math.Log1p(marketCap)
+			score += math.Log1p(marketCap) * 0.5
+		}
+		if len(trendingScores) > 0 {
+			if trendingRaw, ok := trendingScores[symbol]; ok && trendingRaw > 0 {
+				if trendingWeight <= 0 {
+					trendingWeight = 1
+				}
+				trendBoost := math.Log1p(trendingRaw) * trendingWeight
+				score += trendBoost
+				row["trending_score"] = trendingRaw
+				row["trending_boost"] = trendBoost
+			}
 		}
 		row["score"] = score
 	}
@@ -517,6 +686,210 @@ func min3(a, b, c int) int {
 	return c
 }
 
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (s *SearchEngine) Suggest(ctx context.Context, rawQuery string, limit int) (map[string]any, error) {
+	qRaw := strings.TrimSpace(rawQuery)
+	if qRaw == "" {
+		return nil, errors.New("q is required")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 20 {
+		limit = 20
+	}
+
+	qNorm := normalizeQuery(qRaw)
+	cacheKey := s.suggestionCacheKey(qNorm, limit)
+	if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
+		cachedCopy := make(map[string]any, len(cached)+1)
+		for k, v := range cached {
+			cachedCopy[k] = v
+		}
+		cachedCopy["cache"] = "hit"
+		return cachedCopy, nil
+	}
+
+	rows, _, err := s.searchSecurityMasterPostgres(ctx, qRaw, limit, 0)
+	if err != nil {
+		return nil, fmt.Errorf("postgres suggest failed: %w", err)
+	}
+
+	results := rankSearchResults(qNorm, rows, nil, 0)
+	if results == nil {
+		results = []map[string]any{}
+	}
+
+	payload := map[string]any{
+		"source":  "postgres",
+		"cache":   "miss",
+		"query":   qRaw,
+		"count":   len(results),
+		"hasMore": false,
+		"limit":   limit,
+		"results": results,
+	}
+
+	s.setSearchCache(ctx, cacheKey, payload, s.cfg.SuggestionCacheTTL)
+	return payload, nil
+}
+
+func (s *SearchEngine) suggestionCacheKey(normalizedQuery string, limit int) string {
+	return fmt.Sprintf("search:suggest:v1:%s:%d", normalizedQuery, limit)
+}
+
+func (s *SearchEngine) bumpTrendingQuery(ctx context.Context, rawQuery string, rows []map[string]any) {
+	if s.cache == nil {
+		return
+	}
+	query := normalizeQuery(rawQuery)
+	if !s.shouldUseBloom(query) {
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	topSymbol := normalizeQuery(stringVal(rows[0]["symbol"]))
+	if topSymbol == "" || topSymbol != query {
+		return
+	}
+	actor := searchActorFromContext(ctx)
+	if !s.allowTrendingIncrement(ctx, actor) {
+		return
+	}
+	key := strings.TrimSpace(s.cfg.TrendingKey)
+	if key == "" {
+		return
+	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+
+	newScore, err := s.cache.ZIncrBy(cacheCtx, key, 1, query).Result()
+	if err != nil {
+		return
+	}
+	if s.cfg.TrendingTTL > 0 {
+		_ = s.cache.Expire(cacheCtx, key, s.cfg.TrendingTTL).Err()
+	}
+	maxScore := s.cfg.TrendingMaxScore
+	if maxScore > 0 && newScore > maxScore {
+		_ = s.cache.ZAdd(cacheCtx, key, redis.Z{Member: query, Score: maxScore}).Err()
+	}
+}
+
+func (s *SearchEngine) allowTrendingIncrement(ctx context.Context, actor string) bool {
+	if s.cache == nil {
+		return false
+	}
+	actor = normalizeActorKey(actor)
+	if actor == "" {
+		actor = "anon"
+	}
+	key := fmt.Sprintf("search:rate:%s", actor)
+	limit := s.cfg.TrendingRateLimitPerSecond
+	if limit <= 0 {
+		limit = 5
+	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	pipe := s.cache.Pipeline()
+	countCmd := pipe.Incr(cacheCtx, key)
+	pipe.Expire(cacheCtx, key, time.Second)
+	_, err := pipe.Exec(cacheCtx)
+	if err != nil {
+		return false
+	}
+	count, err := countCmd.Result()
+	if err != nil {
+		return false
+	}
+	return count <= int64(limit)
+}
+
+func normalizeActorKey(actor string) string {
+	actor = strings.TrimSpace(strings.ToLower(actor))
+	if actor == "" {
+		return ""
+	}
+	actor = strings.ReplaceAll(actor, " ", "_")
+	if len(actor) > 120 {
+		actor = actor[:120]
+	}
+	return actor
+}
+
+func (s *SearchEngine) fetchTrendingScores(ctx context.Context, rows []map[string]any) map[string]float64 {
+	if s.cache == nil || len(rows) == 0 {
+		return nil
+	}
+	key := strings.TrimSpace(s.cfg.TrendingKey)
+	if key == "" {
+		return nil
+	}
+
+	symbols := make([]string, 0, len(rows))
+	seen := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		symbol := normalizeQuery(stringVal(row["symbol"]))
+		if symbol == "" {
+			continue
+		}
+		if _, exists := seen[symbol]; exists {
+			continue
+		}
+		seen[symbol] = struct{}{}
+		symbols = append(symbols, symbol)
+	}
+	if len(symbols) == 0 {
+		return nil
+	}
+
+	cacheCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	pipe := s.cache.Pipeline()
+	cmdBySymbol := make(map[string]*redis.FloatCmd, len(symbols))
+	for _, sym := range symbols {
+		cmdBySymbol[sym] = pipe.ZScore(cacheCtx, key, sym)
+	}
+	_, _ = pipe.Exec(cacheCtx)
+
+	out := make(map[string]float64, len(symbols))
+	for sym, cmd := range cmdBySymbol {
+		val, err := cmd.Result()
+		if err != nil {
+			if !errors.Is(err, redis.Nil) {
+				continue
+			}
+			continue
+		}
+		if val <= 0 {
+			continue
+		}
+		out[sym] = val
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+
+func (s *SearchEngine) bloomLoadLimit() int {
+	limit := s.cfg.BloomLoadLimit
+	if limit <= 0 {
+		limit = minInt(200_000, s.cfg.BloomExpectedItems)
+	}
+	if limit <= 0 {
+		limit = 200_000
+	}
+	return limit
+}
 type simpleBloom struct {
 	bits  []uint64
 	m     uint64
@@ -969,7 +1342,7 @@ LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
 WHERE i.active = TRUE
 AND (
 	LOWER(i.symbol) = LOWER($1)
-	OR LOWER(i.symbol) LIKE LOWER($1) || '%'
+	OR i.symbol ILIKE $1 || '%'
 	OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
 	OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
 	OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
@@ -982,7 +1355,7 @@ AND (
 )
 ORDER BY
 	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
-	CASE WHEN LOWER(i.symbol) LIKE LOWER($1) || '%' THEN 50 ELSE 0 END DESC,
+	CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
 	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
 	COALESCE(f.market_cap, 0) DESC,
 	i.symbol ASC
@@ -1076,7 +1449,7 @@ WHERE i.active = TRUE
 	)
 	AND NOT (
 		LOWER(i.symbol) = LOWER($1)
-		OR LOWER(i.symbol) LIKE LOWER($1) || '%'
+		OR i.symbol ILIKE $1 || '%'
 		OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
 		OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
 		OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
@@ -1089,7 +1462,7 @@ WHERE i.active = TRUE
 	)
 	AND (cardinality($2::text[]) = 0 OR i.instrument_id <> ALL($2::text[]))
 ORDER BY
-	CASE WHEN LOWER(i.symbol) LIKE LOWER($1) || '%' THEN 10 ELSE 0 END DESC,
+	CASE WHEN i.symbol ILIKE $1 || '%' THEN 10 ELSE 0 END DESC,
 	COALESCE(f.market_cap, 0) DESC,
 	i.symbol ASC
 LIMIT $3`
@@ -1211,3 +1584,6 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
+
+
+

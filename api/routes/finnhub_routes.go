@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -301,4 +302,16 @@ func intEnvOrDefault(key string, fallback int) int {
 
 func durationSecondsEnvOrDefault(key string, fallbackSeconds int) time.Duration {
 	return time.Duration(intEnvOrDefault(key, fallbackSeconds)) * time.Second
+}
+
+func float64EnvOrDefault(key string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(raw, 64)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
 }

@@ -19,6 +19,8 @@ export const endpoints = {
     apiGet<unknown>("/v1/backtest/decay", { factor }),
   searchSymbols: (q: string, limit = 20) =>
     apiGet<SearchResponse>("/v1/search", { q, limit }),
+  searchSuggest: (q: string, limit = 20) =>
+    apiGet<SearchResponse>("/v1/search/suggest", { q, limit }),
   secCompanyProfile: (instrumentId: string) =>
     apiGet<unknown>("/v1/company-profile", { instrument_id: instrumentId }),
   secFinancials: (instrumentId: string, page = 1, limit = 100) =>
