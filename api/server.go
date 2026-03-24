@@ -23,7 +23,10 @@ func main() {
 
 	mux := routes.NewMux()
 	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
-	handler := withCORS(mux)
+	handler := http.Handler(mux)
+	if !boolEnvOrDefault("API_DISABLE_CORS", false) {
+		handler = withCORS(mux)
+	}
 
 	addr := envOrDefault("API_ADDR", ":8080")
 	readHeaderTimeout := durationMsEnvOrDefault("API_READ_HEADER_TIMEOUT_MS", 2000)
@@ -87,6 +90,20 @@ func durationMsEnvOrDefault(key string, fallbackMs int) time.Duration {
 	return time.Duration(parsed) * time.Millisecond
 }
 
+func boolEnvOrDefault(key string, fallback bool) bool {
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if raw == "" {
+		return fallback
+	}
+	switch raw {
+	case "1", "true", "yes", "y", "on":
+		return true
+	case "0", "false", "no", "n", "off":
+		return false
+	default:
+		return fallback
+	}
+}
 
 func withCORS(next http.Handler) http.Handler {
 	allowedOriginsRaw := strings.TrimSpace(envOrDefault("API_CORS_ALLOWED_ORIGINS", "*"))
