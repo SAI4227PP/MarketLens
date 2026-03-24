@@ -1,4 +1,4 @@
-import { apiGet } from "@/lib/api/client";
+import { ApiError, apiGet } from "@/lib/api/client";
 import type { SearchResponse } from "@/lib/types/api";
 
 export const endpoints = {
@@ -17,8 +17,16 @@ export const endpoints = {
     apiGet<unknown>("/v1/portfolio/risk", { symbols }),
   backtestDecay: (factor = "quality") =>
     apiGet<unknown>("/v1/backtest/decay", { factor }),
-  searchSymbols: (q: string, limit = 20) =>
-    apiGet<SearchResponse>("/v1/search", { q, limit }),
+  searchSymbols: async (q: string, limit = 20) => {
+    try {
+      return await apiGet<SearchResponse>("/v1/search", { q, limit });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 502) {
+        return apiGet<SearchResponse>("/v1/search/suggest", { q, limit });
+      }
+      throw error;
+    }
+  },
   searchSuggest: (q: string, limit = 20, signal?: AbortSignal) =>
     apiGet<SearchResponse>("/v1/search/suggest", { q, limit }, { signal }),
   secCompanyProfile: (instrumentId: string) =>

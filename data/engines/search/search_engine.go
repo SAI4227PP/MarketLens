@@ -1547,8 +1547,8 @@ LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
 WHERE i.active = TRUE
 	AND (
-		i.symbol % $1
-		OR COALESCE(f.name, i.name) % $1
+		i.symbol ILIKE '%' || $1 || '%'
+		OR COALESCE(f.name, i.name) ILIKE '%' || $1 || '%'
 	)
 	AND NOT (
 		LOWER(i.symbol) = LOWER($1)
@@ -1687,7 +1687,4 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
-
-
-
 

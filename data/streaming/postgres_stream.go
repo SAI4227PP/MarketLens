@@ -232,24 +232,31 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	if symbol == "" || source == "" || eventType == "" {
 		return nil
 	}
-	if evt.IsSynthetic {
+	// Keep synthetic snapshot events (used by NSE price-only stream); drop other synthetic events.
+	if evt.IsSynthetic && eventType != "snapshot" {
 		return nil
 	}
 
-	// Quant-grade path: persist only computed price bars.
+	// Quote updates are used only to maintain bid/ask cache.
 	if eventType == "q" {
 		p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
 		return nil
 	}
 
-	// NSE path: build OHLC from price updates (derived trade-like stream; size can be zero).
-	// Other sources (e.g. Alpaca) keep strict trade-only OHLC progression.
+	// NSE can emit price-only updates (size unavailable) on snapshot/trade paths.
+	// Treat those as trade-like price updates for OHLC progression.
 	if source == "nse" {
-		if evt.Price <= 0 {
+		if eventType == "snapshot" {
+			p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
+		}
+		if (eventType != "t" && eventType != "snapshot") || evt.Price <= 0 {
 			return nil
 		}
-	} else if eventType != "t" || evt.Price <= 0 {
-		return nil
+	} else {
+		// Non-NSE sources stay strict trade+size for quant-grade OHLC.
+		if eventType != "t" || evt.Price <= 0 || evt.Size <= 0 {
+			return nil
+		}
 	}
 
 	_, _ = p.aggregateBars(instrumentID, symbol, exchange, currency, evt)
@@ -651,9 +658,9 @@ func applyTradeToBar(b *barState, price float64, volume int64) {
 		b.low = price
 	}
 	b.close = price
+	b.tradesCount++
 	if volume > 0 {
 		b.volume += volume
-		b.tradesCount++
 		b.notional += price * float64(volume)
 	}
 	b.dirty = true

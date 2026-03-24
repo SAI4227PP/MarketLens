@@ -188,14 +188,17 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 				shard.mu.Unlock()
 			}
 		}
-		// NSE emits derived price updates where quote fields can be absent.
-		// Build candles from price updates for NSE even on snapshot events.
-		if source == "nse" && evt.Price > 0 {
+		// NSE can publish price-only snapshot updates; treat them as trade-like for candles.
+		if source == "nse" && eventType == "snapshot" && evt.Price > 0 {
 			return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
 		}
 		return nil
 	case "t":
+		// NSE can emit trade-price without reliable size; other sources require positive size.
 		if evt.Price <= 0 {
+			return nil
+		}
+		if source != "nse" && evt.Size <= 0 {
 			return nil
 		}
 		return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
