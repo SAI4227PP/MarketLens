@@ -716,7 +716,7 @@ func (s *SearchEngine) Suggest(ctx context.Context, rawQuery string, limit int) 
 		return cachedCopy, nil
 	}
 
-	rows, _, err := s.searchSecurityMasterPostgres(ctx, qRaw, limit, 0)
+	rows, err := s.searchSecurityMasterPostgresSuggest(ctx, qRaw, limit)
 	if err != nil {
 		return nil, fmt.Errorf("postgres suggest failed: %w", err)
 	}
@@ -740,6 +740,109 @@ func (s *SearchEngine) Suggest(ctx context.Context, rawQuery string, limit int) 
 	return payload, nil
 }
 
+
+func (s *SearchEngine) searchSecurityMasterPostgresSuggest(ctx context.Context, q string, limit int) ([]map[string]any, error) {
+	pool, err := s.postgresPool()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 20 {
+		limit = 20
+	}
+
+	sql := `SELECT
+	i.instrument_id,
+	i.symbol,
+	COALESCE(f.name, i.name) AS name,
+	COALESCE(i.asset_class, '') AS type,
+	COALESCE(i.exchange, '') AS exchange,
+	COALESCE(f.currency, '') AS currency,
+	COALESCE(i.country, f.country, '') AS country,
+	COALESCE(f.sector, '') AS sector,
+	'' AS industry,
+	COALESCE(f.market_cap, 0) AS market_cap
+FROM instruments i
+LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
+LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+WHERE i.active = TRUE
+AND (
+	LOWER(i.symbol) = LOWER($1)
+	OR i.symbol ILIKE $1 || '%'
+	OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
+	OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.figi, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.reuters_ticker, '')) = UPPER($1)
+	OR UPPER(COALESCE(ii.sedol, '')) = UPPER($1)
+	OR UPPER(i.instrument_id) = UPPER($1)
+)
+ORDER BY
+	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
+	CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
+	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
+	COALESCE(f.market_cap, 0) DESC,
+	i.symbol ASC
+LIMIT $2`
+
+	rows, err := pool.Query(ctx, sql, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("postgres suggest query failed: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			instrumentID string
+			symbol       string
+			name         string
+			typeName     string
+			exchange     string
+			currency     string
+			country      string
+			sector       string
+			industry     string
+			marketCap    float64
+		)
+		if err := rows.Scan(
+			&instrumentID,
+			&symbol,
+			&name,
+			&typeName,
+			&exchange,
+			&currency,
+			&country,
+			&sector,
+			&industry,
+			&marketCap,
+		); err != nil {
+			return nil, fmt.Errorf("postgres suggest scan failed: %w", err)
+		}
+
+		out = append(out, map[string]any{
+			"instrument_id": instrumentID,
+			"symbol":        symbol,
+			"name":          name,
+			"type":          typeName,
+			"exchange":      exchange,
+			"currency":      currency,
+			"country":       country,
+			"sector":        sector,
+			"industry":      industry,
+			"market_cap":    marketCap,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres suggest rows error: %w", err)
+	}
+
+	return out, nil
+}
 func (s *SearchEngine) suggestionCacheKey(normalizedQuery string, limit int) string {
 	return fmt.Sprintf("search:suggest:v1:%s:%d", normalizedQuery, limit)
 }
@@ -1584,6 +1687,7 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
+
 
 
 
