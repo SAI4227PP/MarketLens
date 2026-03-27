@@ -1,0 +1,349 @@
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, timezone
+import asyncio
+import aiohttp
+
+# ==============================
+# CONFIG
+# ==============================
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "production"
+
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+
+financials_col = db["financials"]
+ratios_col = db["ratios"]
+instruments_col = db["instruments"]
+identifier_col = db["instrument_identifiers"]
+meta_col = db["fundamentals_meta"]
+market_col = db["market_data"]
+
+NOW = datetime.now(timezone.utc)
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json",
+    "Referer": "https://www.nseindia.com/"
+}
+
+# ==============================
+# HELPERS
+# ==============================
+
+def safe_div(a, b):
+    try:
+        return round(a / b, 4) if b and b != 0 else None
+    except:
+        return None
+
+
+# ==============================
+# NSE FETCH
+# ==============================
+
+async def fetch_nse_quote_async(session, symbol, retries=5):
+    url = f"https://www.nseindia.com/api/quote-equity?symbol={symbol}"
+
+    for i in range(retries):
+        try:
+            async with session.get(url, headers=HEADERS) as res:
+                if res.status == 200:
+                    return symbol, await res.json()
+
+                elif res.status in [401, 403, 429]:
+                    await asyncio.sleep(3 * (i + 1))
+
+                    try:
+                        async with session.get("https://www.nseindia.com", headers=HEADERS):
+                            pass
+                    except:
+                        pass
+
+        except:
+            await asyncio.sleep(2)
+
+    return symbol, None
+
+
+# ==============================
+# FINANCIALS
+# ==============================
+
+def get_latest_financials():
+    count = financials_col.count_documents({})
+    print(f"📊 Financial docs: {count}")
+
+    if count == 0:
+        return {}
+
+    pipeline = [
+        {"$sort": {"instrument_id": 1, "period": -1}},
+        {"$group": {
+            "_id": {"instrument_id": "$instrument_id", "statement": "$statement"},
+            "doc": {"$first": "$$ROOT"}
+        }}
+    ]
+
+    data = list(financials_col.aggregate(pipeline))
+
+    result = {}
+    for item in data:
+        inst = item["_id"]["instrument_id"]
+        stmt = item["_id"]["statement"]
+        result.setdefault(inst, {})[stmt] = item["doc"]
+
+    return result
+
+
+# ==============================
+# MAIN PROCESS
+# ==============================
+
+async def process():
+
+    financials_map = get_latest_financials()
+
+    nse_ids = identifier_col.find({
+        "listings": {"$elemMatch": {"exchange": "XNSE", "active": True}}
+    }).distinct("instrument_id")
+
+    nse_instruments = list(instruments_col.find({
+        "_id": {"$in": nse_ids},
+        "asset_class": "Equity",
+        "active": True
+    }))
+
+    connector = aiohttp.TCPConnector(limit=50)
+
+    async with aiohttp.ClientSession(connector=connector) as session:
+
+        try:
+            async with session.get("https://www.nseindia.com", headers=HEADERS):
+                print("🍪 Cookies ready")
+        except:
+            pass
+
+        BATCH_SIZE = 10
+        DELAY = 2
+
+        for i in range(0, len(nse_instruments), BATCH_SIZE):
+
+            batch = nse_instruments[i:i+BATCH_SIZE]
+            print(f"🚀 Batch {i//BATCH_SIZE + 1}")
+
+            tasks = [fetch_nse_quote_async(session, inst["symbol"]) for inst in batch]
+            results = await asyncio.gather(*tasks)
+
+            batch_map = dict(results)
+
+            market_ops = []
+            meta_ops = []
+            ratio_ops = []
+
+            for inst in batch:
+
+                instrument_id = inst["_id"]
+                symbol = inst["symbol"]
+                name = inst.get("name")
+
+                data = batch_map.get(symbol)
+                if not data:
+                    continue
+
+                info = data.get("info", {})
+                price = data.get("priceInfo", {})
+                industry = data.get("industryInfo", {})
+                security = data.get("securityInfo", {})
+                metadata = data.get("metadata", {})
+
+                pre = data.get("preOpenMarket") or {}
+
+                # =========================
+                # MARKET
+                # =========================
+                market_doc = {
+                    "instrument_id": instrument_id,
+                    "exchange": "XNSE",
+
+                    "last_price": price.get("lastPrice"),
+                    "change": price.get("change"),
+                    "p_change": price.get("pChange"),
+
+                    "open": price.get("open"),
+                    "close": price.get("close"),
+                    "previous_close": price.get("previousClose"),
+                    "vwap": price.get("vwap"),
+
+                    "day_range": {
+                        "high": price.get("intraDayHighLow", {}).get("max"),
+                        "low": price.get("intraDayHighLow", {}).get("min")
+                    },
+
+                    "week_52_range": {
+                        "high": price.get("weekHighLow", {}).get("max"),
+                        "low": price.get("weekHighLow", {}).get("min")
+                    },
+
+                    "circuit_limits": {
+                        "upper": float(price.get("upperCP")) if price.get("upperCP") else None,
+                        "lower": float(price.get("lowerCP")) if price.get("lowerCP") else None
+                    },
+
+                    "market_depth": {
+                        "total_buy_qty": pre.get("totalBuyQuantity"),
+                        "total_sell_qty": pre.get("totalSellQuantity")
+                    },
+
+                    "pre_open": {
+                        "iep": pre.get("IEP"),
+                        "final_price": pre.get("finalPrice"),
+                        "total_volume": pre.get("totalTradedVolume"),
+                        "change": pre.get("Change"),
+                        "p_change": pre.get("perChange")
+                    },
+
+                    "trading_status": security.get("tradingStatus"),
+                    "segment": info.get("segment"),
+
+                    "last_update_time": metadata.get("lastUpdateTime"),
+                    "updated_at": NOW
+                }
+
+                market_ops.append(UpdateOne(
+                    {"instrument_id": instrument_id, "exchange": "XNSE"},
+                    {"$set": market_doc},
+                    upsert=True
+                ))
+
+                # =========================
+                # META (FULL SCHEMA)
+                # =========================
+                meta_doc = {
+                    "_id": instrument_id,
+                    "instrument_id": instrument_id,
+                    "company_profile": {
+                        "name": info.get("companyName") or name,
+                        "symbol": info.get("symbol") or symbol,
+                        "ceo": None,
+                        "website": None,
+                        "headquarters": None,
+                        "founded": None,
+                        "ipo_date": None,
+                        "listing_date": info.get("listingDate"),
+                        "status": metadata.get("status"),
+                        "face_value": security.get("faceValue"),
+                        "shares_outstanding": security.get("issuedSize"),
+                        "isin": info.get("isin"),
+                        "series": metadata.get("series")
+                    },
+                    "business_summary": None,
+                    "classification": {
+                        "macro": industry.get("macro"),
+                        "sector": industry.get("sector"),
+                        "industry": industry.get("industry"),
+                        "basic_industry": industry.get("basicIndustry")
+                    },
+                    "key_stats": {
+                        "market_cap": inst.get("market_cap"),
+                        "pe_ttm": metadata.get("pdSymbolPe"),
+                        "sector_pe": metadata.get("pdSectorPe"),
+                        "eps_ttm": None,
+                        "52w_high": price.get("weekHighLow", {}).get("max"),
+                        "52w_low": price.get("weekHighLow", {}).get("min"),
+                    },
+                    "trading_info": {
+                        "trading_status": security.get("tradingStatus"),
+                        "derivatives": security.get("derivatives") == "Yes",
+                        "slb": security.get("slb") == "Yes",
+                        "is_fno": info.get("isFNOSec"),
+                        "tick_size": price.get("tickSize"),
+                        "price_band": price.get("pPriceBand"),
+                    },
+                    "index_membership": metadata.get("pdSectorIndAll", []),
+                    "last_update_time": metadata.get("lastUpdateTime"),
+                    "updated_at": NOW
+                }
+
+                meta_ops.append(UpdateOne(
+                    {"_id": instrument_id},
+                    {"$set": meta_doc},
+                    upsert=True
+                ))
+
+                # =========================
+                # RATIOS (UNCHANGED)
+                # =========================
+                stmts = financials_map.get(instrument_id, {})
+                income = stmts.get("income_statement")
+                balance = stmts.get("balance_sheet")
+
+                if income and balance:
+                    inc = income.get("data", {})
+                    bal = balance.get("data", {})
+                    period = income.get("period")
+
+                    if period:
+                        revenue = inc.get("revenue")
+                        net_income = inc.get("net_income")
+                        total_equity = bal.get("total_equity")
+                        total_assets = bal.get("total_assets")
+
+                        ratio_doc = {
+                            "instrument_id": instrument_id,
+                            "period": period,
+                            "valuation": {
+                                "pe": safe_div(inst.get("market_cap"), net_income)
+                            },
+                            "profitability": {
+                                "roe": safe_div(net_income, total_equity),
+                                "roa": safe_div(net_income, total_assets),
+                                "net_margin": safe_div(net_income, revenue)
+                            },
+                            "updated_at": NOW
+                        }
+
+                        ratio_ops.append(UpdateOne(
+                            {"instrument_id": instrument_id, "period": period},
+                            {"$set": ratio_doc},
+                            upsert=True
+                        ))
+
+            # ==========================
+            # WRITE
+            # ==========================
+            if market_ops:
+                print("📦 Writing market...")
+                print(market_col.bulk_write(market_ops, ordered=False).bulk_api_result)
+
+            if meta_ops:
+                print("📦 Writing meta...")
+                print(meta_col.bulk_write(meta_ops, ordered=False).bulk_api_result)
+
+            if ratio_ops:
+                print("📦 Writing ratios...")
+                print(ratios_col.bulk_write(ratio_ops, ordered=False).bulk_api_result)
+
+            print(f"✅ Batch {i//BATCH_SIZE + 1} written")
+
+            await asyncio.sleep(DELAY)
+
+
+# ==============================
+# RUN
+# ==============================
+
+if __name__ == "__main__":
+    print("🚀 Running FINAL FIXED PIPELINE...")
+
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            import nest_asyncio
+            nest_asyncio.apply()
+            loop.run_until_complete(process())
+        else:
+            asyncio.run(process())
+    except RuntimeError:
+        asyncio.run(process())

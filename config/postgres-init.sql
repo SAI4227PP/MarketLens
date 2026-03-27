@@ -25,81 +25,78 @@ CREATE TABLE IF NOT EXISTS market_data (
 
 -- Security master + fundamentals (Mongo schema mirror).
 CREATE TABLE IF NOT EXISTS exchanges (
-    id BIGSERIAL PRIMARY KEY,
+    _id TEXT PRIMARY KEY,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    country TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    currency TEXT NOT NULL,
     exchange_id TEXT NOT NULL UNIQUE,
-    name TEXT,
-    country TEXT,
-    mic TEXT,
-    timezone TEXT,
+    full_name TEXT NOT NULL,
+    mic TEXT NOT NULL,
+    name TEXT NOT NULL,
+    segments JSONB NOT NULL DEFAULT '[]'::jsonb,
+    session_format TEXT NOT NULL,
+    sessions JSONB NOT NULL,
+    timezone TEXT NOT NULL,
+    weekmask TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS segments (
+    _id TEXT PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    exchange TEXT NOT NULL,
+    segment_id TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS instruments (
-    id BIGSERIAL PRIMARY KEY,
-    instrument_id VARCHAR(64) NOT NULL UNIQUE,
-    symbol VARCHAR(32) NOT NULL,
-    name TEXT,
-    exchange_id VARCHAR(32),
-    -- Denormalized cache/display field; source of truth is exchange_id -> exchanges.exchange_id.
-    exchange VARCHAR(16),
-    market TEXT,
-    country TEXT,
-    asset_class TEXT,
-    security_type TEXT,
-    popularity_score INTEGER NOT NULL DEFAULT 0,
-    last_price DOUBLE PRECISION,
-    last_updated TIMESTAMPTZ,
+    _id TEXT PRIMARY KEY,
     active BOOLEAN NOT NULL DEFAULT TRUE,
+    asset_class TEXT NOT NULL,
+    country TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    instrument_id VARCHAR(64) NOT NULL UNIQUE,
+    market TEXT NOT NULL,
+    name TEXT NOT NULL,
+    security_type TEXT NOT NULL,
+    symbol VARCHAR(32) NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS instrument_identifiers (
-    id BIGSERIAL PRIMARY KEY,
+    _id TEXT PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL UNIQUE,
-    exchange_ticker VARCHAR(32),
-    bse_code VARCHAR(16),
-    bloomberg_ticker TEXT,
-    cusip TEXT,
-    figi TEXT,
+    listings JSONB NOT NULL DEFAULT '[]'::jsonb,
+    name TEXT NOT NULL,
     isin TEXT,
-    reuters_ticker TEXT,
-    sedol TEXT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS fundamentals (
+-- New strict fundamentals metadata schema (EQUITY/ETF).
+CREATE TABLE IF NOT EXISTS fundamentals_meta (
     id BIGSERIAL PRIMARY KEY,
+    _id TEXT,
     instrument_id VARCHAR(64) NOT NULL UNIQUE,
-    name TEXT,
-    ticker VARCHAR(32),
-    country TEXT,
-    currency VARCHAR(8),
-    exchange VARCHAR(16),
-    sector TEXT,
-    ipo_date DATE,
-    logo TEXT,
-    phone TEXT,
-    website TEXT,
-    shares_outstanding DOUBLE PRECISION,
-    market_cap DOUBLE PRECISION,
-    profile JSONB NOT NULL,
-    advance_decline JSONB,
-    bond_liquidity JSONB,
-    bond_market JSONB,
-    bond_specification JSONB,
-    etf_classification JSONB,
-    etf_liquidity JSONB,
-    etf_market JSONB,
-    etf_range JSONB,
-    etf_tracking JSONB,
-    index_constituents JSONB,
-    index_liquidity JSONB,
-    index_market JSONB,
-    index_market_cap JSONB,
-    index_performance JSONB,
-    index_proximity JSONB,
-    index_range JSONB,
+    asset_class TEXT NOT NULL CHECK (asset_class IN ('EQUITY', 'ETF')),
+    business_summary TEXT,
+    classification JSONB,
+    company_profile JSONB,
+    index_membership JSONB,
+    key_stats JSONB,
+    last_update_time TEXT,
+    trading_info JSONB,
+    charts JSONB,
+    description TEXT,
+    fund_info JSONB,
+    fund_profile JSONB,
+    identifiers JSONB,
+    liquidity JSONB,
+    performance JSONB,
+    portfolio_analysis JSONB,
+    price_info JSONB,
+    technical JSONB,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -152,6 +149,22 @@ END $$;
 DO $$
 BEGIN
     IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'fk_fundamentals_meta_instrument'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT fk_fundamentals_meta_instrument
+            FOREIGN KEY (instrument_id)
+            REFERENCES instruments(instrument_id)
+            ON UPDATE CASCADE
+            ON DELETE CASCADE;
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'chk_financial_statements_balance_sheet_array'
     ) THEN
@@ -195,30 +208,27 @@ CREATE TABLE IF NOT EXISTS ratios (
 );
 
 CREATE INDEX IF NOT EXISTS idx_exchanges_exchange_id ON exchanges(exchange_id);
+CREATE INDEX IF NOT EXISTS idx_exchanges_active ON exchanges(active);
 CREATE INDEX IF NOT EXISTS idx_exchanges_mic ON exchanges(mic);
 CREATE INDEX IF NOT EXISTS idx_exchanges_name ON exchanges(name);
 CREATE INDEX IF NOT EXISTS idx_exchanges_exchange_id_norm ON exchanges ((upper(trim(exchange_id))));
 CREATE INDEX IF NOT EXISTS idx_exchanges_mic_norm ON exchanges ((upper(trim(mic))));
 CREATE INDEX IF NOT EXISTS idx_exchanges_name_norm ON exchanges ((upper(trim(name))));
+CREATE INDEX IF NOT EXISTS idx_exchanges_segments_gin ON exchanges USING gin (segments);
+CREATE INDEX IF NOT EXISTS idx_exchanges_sessions_gin ON exchanges USING gin (sessions);
+CREATE INDEX IF NOT EXISTS idx_exchanges_updated_at ON exchanges(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_segments_segment_id ON segments(segment_id);
+CREATE INDEX IF NOT EXISTS idx_segments_exchange ON segments(exchange);
+CREATE INDEX IF NOT EXISTS idx_segments_type ON segments(type);
+CREATE INDEX IF NOT EXISTS idx_segments_updated_at ON segments(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_instruments_symbol ON instruments(symbol);
 CREATE INDEX IF NOT EXISTS idx_instruments_symbol_active ON instruments(symbol, active);
-CREATE INDEX IF NOT EXISTS idx_instruments_exchange ON instruments(exchange);
-CREATE INDEX IF NOT EXISTS idx_instruments_symbol_exchange ON instruments(symbol, exchange);
 CREATE INDEX IF NOT EXISTS idx_active_symbol ON instruments(symbol) WHERE active = TRUE;
-CREATE INDEX IF NOT EXISTS idx_instruments_active_search
-    ON instruments (symbol, popularity_score DESC)
-    WHERE active = TRUE;
-CREATE INDEX IF NOT EXISTS idx_instruments_exchange_id ON instruments(exchange_id);
-CREATE INDEX IF NOT EXISTS idx_instruments_active_exchange_symbol ON instruments(active, exchange, symbol);
-CREATE INDEX IF NOT EXISTS idx_instruments_exchange_norm ON instruments ((upper(trim(exchange)))) WHERE active = TRUE;
+CREATE INDEX IF NOT EXISTS idx_instruments_asset_class ON instruments(asset_class);
+CREATE INDEX IF NOT EXISTS idx_instruments_market ON instruments(market);
+CREATE INDEX IF NOT EXISTS idx_instruments_country ON instruments(country);
 CREATE INDEX IF NOT EXISTS idx_instruments_updated_at ON instruments(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_instruments_sync ON instruments(instrument_id, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_instruments_last_price ON instruments(last_price);
-CREATE INDEX IF NOT EXISTS idx_instruments_active_popularity ON instruments(popularity_score DESC, symbol) WHERE active = TRUE;
-CREATE INDEX IF NOT EXISTS idx_instruments_search_rank
-    ON instruments (popularity_score DESC, last_price DESC);
-CREATE INDEX IF NOT EXISTS idx_instruments_search_cover
-    ON instruments (popularity_score DESC, last_price DESC, symbol, name);
 CREATE INDEX IF NOT EXISTS idx_instruments_search
     ON instruments USING gin (to_tsvector('english', coalesce(name, '') || ' ' || coalesce(symbol, '')));
 CREATE INDEX IF NOT EXISTS idx_instruments_symbol_prefix
@@ -228,35 +238,24 @@ CREATE INDEX IF NOT EXISTS idx_name_lower ON instruments (LOWER(name));
 CREATE INDEX IF NOT EXISTS idx_symbol_trgm ON instruments USING gin (symbol gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_name_trgm ON instruments USING gin (name gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_instrument_id ON instrument_identifiers(instrument_id);
-CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_exchange_ticker ON instrument_identifiers(exchange_ticker);
-CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_exchange_ticker_norm ON instrument_identifiers ((upper(trim(exchange_ticker))));
-CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_bse_code ON instrument_identifiers(bse_code);
-CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_figi ON instrument_identifiers(figi);
 CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_isin ON instrument_identifiers(isin);
-CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_cusip ON instrument_identifiers(cusip);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_bse_code
-    ON instrument_identifiers(bse_code)
-    WHERE bse_code IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_figi ON instrument_identifiers(figi);
+CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_name ON instrument_identifiers(name);
+CREATE INDEX IF NOT EXISTS idx_instrument_identifiers_listings_gin ON instrument_identifiers USING gin (listings);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_isin ON instrument_identifiers(isin);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_cusip ON instrument_identifiers(cusip);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_bloomberg ON instrument_identifiers(bloomberg_ticker);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_reuters ON instrument_identifiers(reuters_ticker);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_instrument_identifiers_sedol ON instrument_identifiers(sedol);
 
 DO $$
 BEGIN
     IF NOT EXISTS (
         SELECT 1
         FROM pg_constraint
-        WHERE conname = 'fk_instruments_exchange'
+        WHERE conname = 'fk_segments_exchange'
     ) THEN
-        ALTER TABLE instruments
-            ADD CONSTRAINT fk_instruments_exchange
-            FOREIGN KEY (exchange_id)
+        ALTER TABLE segments
+            ADD CONSTRAINT fk_segments_exchange
+            FOREIGN KEY (exchange)
             REFERENCES exchanges(exchange_id)
             ON UPDATE CASCADE
-            ON DELETE SET NULL;
+            ON DELETE CASCADE;
     END IF;
 END $$;
 
@@ -269,22 +268,6 @@ BEGIN
     ) THEN
         ALTER TABLE instrument_identifiers
             ADD CONSTRAINT fk_instrument_identifiers_instrument
-            FOREIGN KEY (instrument_id)
-            REFERENCES instruments(instrument_id)
-            ON UPDATE CASCADE
-            ON DELETE CASCADE;
-    END IF;
-END $$;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-        FROM pg_constraint
-        WHERE conname = 'fk_fundamentals_instrument'
-    ) THEN
-        ALTER TABLE fundamentals
-            ADD CONSTRAINT fk_fundamentals_instrument
             FOREIGN KEY (instrument_id)
             REFERENCES instruments(instrument_id)
             ON UPDATE CASCADE
@@ -339,13 +322,13 @@ BEGIN
             ON DELETE CASCADE;
     END IF;
 END $$;
-CREATE INDEX IF NOT EXISTS idx_fundamentals_instrument_id ON fundamentals(instrument_id);
-CREATE INDEX IF NOT EXISTS idx_fundamentals_symbol_suffix ON fundamentals ((upper(split_part(instrument_id, ':', 2))));
-CREATE INDEX IF NOT EXISTS idx_fundamentals_ticker ON fundamentals(ticker);
-CREATE INDEX IF NOT EXISTS idx_fundamentals_exchange ON fundamentals(exchange);
-CREATE INDEX IF NOT EXISTS idx_fundamentals_country ON fundamentals(country);
-CREATE INDEX IF NOT EXISTS idx_fundamentals_market_cap ON fundamentals(market_cap DESC);
-CREATE INDEX IF NOT EXISTS idx_fundamentals_updated_at ON fundamentals(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_instrument_id ON fundamentals_meta(instrument_id);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_asset_class ON fundamentals_meta(asset_class);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_updated_at ON fundamentals_meta(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_classification_gin ON fundamentals_meta USING gin (classification);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_key_stats_gin ON fundamentals_meta USING gin (key_stats);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_fund_info_gin ON fundamentals_meta USING gin (fund_info);
+CREATE INDEX IF NOT EXISTS idx_fundamentals_meta_fund_profile_gin ON fundamentals_meta USING gin (fund_profile);
 CREATE INDEX IF NOT EXISTS idx_financial_statements_instrument_id ON financial_statements(instrument_id);
 CREATE INDEX IF NOT EXISTS idx_financial_statements_symbol_suffix ON financial_statements ((upper(split_part(instrument_id, ':', 2))));
 CREATE INDEX IF NOT EXISTS idx_earnings_instrument_id ON earnings(instrument_id);
@@ -444,11 +427,116 @@ BEGIN
             CHECK (jsonb_typeof(payload) IN ('object', 'array'));
     END IF;
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_profile_object'
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_segments_array'
     ) THEN
-        ALTER TABLE fundamentals
-            ADD CONSTRAINT chk_fundamentals_profile_object
-            CHECK (jsonb_typeof(profile) = 'object');
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_segments_array
+            CHECK (jsonb_typeof(segments) = 'array');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_object'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_sessions_object
+            CHECK (jsonb_typeof(sessions) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_listings_array'
+    ) THEN
+        ALTER TABLE instrument_identifiers
+            ADD CONSTRAINT chk_instrument_identifiers_listings_array
+            CHECK (jsonb_typeof(listings) = 'array');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_classification_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_classification_object
+            CHECK (classification IS NULL OR jsonb_typeof(classification) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_company_profile_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_company_profile_object
+            CHECK (company_profile IS NULL OR jsonb_typeof(company_profile) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_key_stats_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_key_stats_object
+            CHECK (key_stats IS NULL OR jsonb_typeof(key_stats) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_trading_info_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_trading_info_object
+            CHECK (trading_info IS NULL OR jsonb_typeof(trading_info) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_charts_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_charts_object
+            CHECK (charts IS NULL OR jsonb_typeof(charts) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_fund_info_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_fund_info_object
+            CHECK (fund_info IS NULL OR jsonb_typeof(fund_info) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_fund_profile_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_fund_profile_object
+            CHECK (fund_profile IS NULL OR jsonb_typeof(fund_profile) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_identifiers_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_identifiers_object
+            CHECK (identifiers IS NULL OR jsonb_typeof(identifiers) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_liquidity_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_liquidity_object
+            CHECK (liquidity IS NULL OR jsonb_typeof(liquidity) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_performance_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_performance_object
+            CHECK (performance IS NULL OR jsonb_typeof(performance) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_portfolio_analysis_object_or_null'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_portfolio_analysis_object_or_null
+            CHECK (portfolio_analysis IS NULL OR jsonb_typeof(portfolio_analysis) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_price_info_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_price_info_object
+            CHECK (price_info IS NULL OR jsonb_typeof(price_info) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_technical_object'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_technical_object
+            CHECK (technical IS NULL OR jsonb_typeof(technical) = 'object');
     END IF;
 END $$;
 
@@ -457,7 +545,6 @@ CREATE INDEX IF NOT EXISTS idx_prices_intraday_interval ON prices_intraday(inter
 CREATE INDEX IF NOT EXISTS idx_prices_daily_instrument_date ON prices_daily(instrument_id, trade_date DESC);
 CREATE INDEX IF NOT EXISTS idx_prices_intraday_brin ON prices_intraday USING brin (bar_time);
 CREATE INDEX IF NOT EXISTS idx_prices_daily_brin ON prices_daily USING brin (trade_date);
-CREATE INDEX IF NOT EXISTS idx_fundamentals_profile_gin ON fundamentals USING gin (profile);
 -- Keep only the table unique constraint on (instrument_id, interval).
 DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
 
@@ -532,6 +619,12 @@ BEFORE UPDATE ON exchanges
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at();
 
+DROP TRIGGER IF EXISTS trg_update_segments ON segments;
+CREATE TRIGGER trg_update_segments
+BEFORE UPDATE ON segments
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at();
+
 DROP TRIGGER IF EXISTS trg_update_instruments ON instruments;
 CREATE TRIGGER trg_update_instruments
 BEFORE UPDATE ON instruments
@@ -544,9 +637,9 @@ BEFORE UPDATE ON instrument_identifiers
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at();
 
-DROP TRIGGER IF EXISTS trg_update_fundamentals ON fundamentals;
-CREATE TRIGGER trg_update_fundamentals
-BEFORE UPDATE ON fundamentals
+DROP TRIGGER IF EXISTS trg_update_fundamentals_meta ON fundamentals_meta;
+CREATE TRIGGER trg_update_fundamentals_meta
+BEFORE UPDATE ON fundamentals_meta
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at();
 
@@ -584,6 +677,9 @@ EXECUTE FUNCTION update_updated_at();
 \else
 \set enable_pg_analytics_mirror 1
 \endif
+
+-- Legacy cleanup: keep only fundamentals_meta in Postgres schema.
+DROP TABLE IF EXISTS fundamentals CASCADE;
 \if :enable_pg_analytics_mirror
 CREATE TABLE IF NOT EXISTS fundamentals_timeseries (
     id BIGSERIAL PRIMARY KEY,
@@ -937,95 +1033,5 @@ ALTER TABLE asset_factors_daily ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL 
 ALTER TABLE daily_returns ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'USD';
 ALTER TABLE daily_returns ADD COLUMN IF NOT EXISTS exchange TEXT NOT NULL DEFAULT 'NASDAQ';
 
--- Legacy cleanup: table removed from Postgres path (market cap is sourced from fundamentals).
-DROP TABLE IF EXISTS latest_market_cap CASCADE;
 \endif
 
--- Columns for fundamentals and instrument_identifiers are defined in CREATE TABLE above.
-ALTER TABLE instrument_identifiers ADD COLUMN IF NOT EXISTS bse_code VARCHAR(16);
-
--- India/ETF/Index fundamentals payload compatibility (kept optional).
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS advance_decline JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS bond_liquidity JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS bond_market JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS bond_specification JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS etf_classification JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS etf_liquidity JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS etf_market JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS etf_range JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS etf_tracking JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_constituents JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_liquidity JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_market JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_market_cap JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_performance JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_proximity JSONB;
-ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS index_range JSONB;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_advance_decline_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_advance_decline_object
-            CHECK (advance_decline IS NULL OR jsonb_typeof(advance_decline) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_bond_liquidity_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_bond_liquidity_object
-            CHECK (bond_liquidity IS NULL OR jsonb_typeof(bond_liquidity) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_bond_market_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_bond_market_object
-            CHECK (bond_market IS NULL OR jsonb_typeof(bond_market) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_bond_specification_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_bond_specification_object
-            CHECK (bond_specification IS NULL OR jsonb_typeof(bond_specification) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_etf_classification_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_etf_classification_object
-            CHECK (etf_classification IS NULL OR jsonb_typeof(etf_classification) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_etf_liquidity_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_etf_liquidity_object
-            CHECK (etf_liquidity IS NULL OR jsonb_typeof(etf_liquidity) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_etf_market_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_etf_market_object
-            CHECK (etf_market IS NULL OR jsonb_typeof(etf_market) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_etf_range_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_etf_range_object
-            CHECK (etf_range IS NULL OR jsonb_typeof(etf_range) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_etf_tracking_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_etf_tracking_object
-            CHECK (etf_tracking IS NULL OR jsonb_typeof(etf_tracking) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_constituents_array') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_constituents_array
-            CHECK (index_constituents IS NULL OR jsonb_typeof(index_constituents) = 'array');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_liquidity_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_liquidity_object
-            CHECK (index_liquidity IS NULL OR jsonb_typeof(index_liquidity) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_market_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_market_object
-            CHECK (index_market IS NULL OR jsonb_typeof(index_market) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_market_cap_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_market_cap_object
-            CHECK (index_market_cap IS NULL OR jsonb_typeof(index_market_cap) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_performance_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_performance_object
-            CHECK (index_performance IS NULL OR jsonb_typeof(index_performance) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_proximity_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_proximity_object
-            CHECK (index_proximity IS NULL OR jsonb_typeof(index_proximity) = 'object');
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_index_range_object') THEN
-        ALTER TABLE fundamentals ADD CONSTRAINT chk_fundamentals_index_range_object
-            CHECK (index_range IS NULL OR jsonb_typeof(index_range) = 'object');
-    END IF;
-END $$;

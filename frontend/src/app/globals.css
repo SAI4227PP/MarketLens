@@ -142,11 +142,11 @@ a {
   100% { transform: scale(0.96); opacity: 0.72; }
 }
 
-.grid {
+/* .grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 14px;
-}
+} */
 
 .col-3 { grid-column: span 3; }
 .col-4 { grid-column: span 4; }

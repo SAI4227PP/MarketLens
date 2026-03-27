@@ -1,0 +1,15 @@
+node_modules/
+.env
+.DS_Store
+npm-debug.log
+dist/
+build/
+*.local
+*.log
+coverage/
+.env.*
+# OS generated files
+Thumbs.db
+.next
+out
+.env.local
