@@ -9,6 +9,10 @@ export const endpoints = {
     apiGet<unknown>("/v1/screener", { exchange, limit }),
   instrumentsIntraday: (params: Record<string, string | number | undefined> = { limit: 20 }) =>
     apiGet<unknown>("/v1/instruments/intraday", params),
+  instrumentsPrice: (
+    instrumentId: string,
+    params: Record<string, string | number | undefined> = {}
+  ) => apiGet<unknown>("/v1/instruments/price", { instrument_id: instrumentId, ...params }),
   correlation: (a = "AAPL", b = "MSFT", exchange = "NASDAQ") =>
     apiGet<unknown>("/v1/correlation", { symbol_a: a, symbol_b: b, exchange }),
   alphaSignals: (symbol = "AAPL", exchange = "NASDAQ") =>
@@ -47,3 +51,4 @@ export const endpoints = {
     params: Record<string, string | number | undefined> = { limit: 50, offset: 0 }
   ) => apiGet<unknown>("/v1/calendar-events/all", params)
 };
+

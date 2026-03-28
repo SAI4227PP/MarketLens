@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { endpoints } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/client";
@@ -34,6 +34,15 @@ interface NewsCard {
 interface StoryPeer {
   symbol: string;
   name: string;
+}
+
+interface ExchangeProduct {
+  instrumentId: string;
+  symbol: string;
+  isin: string;
+  exchange: string;
+  source: string;
+  currency: string;
 }
 
 const energyPeers: StoryPeer[] = [
@@ -86,6 +95,10 @@ function readNextPage(payload: unknown): number | null {
 
 function normalizeUpper(value: string | undefined): string {
   return typeof value === "string" ? value.trim().toUpperCase() : "";
+}
+
+function looksLikeCountryCode(value: string): boolean {
+  return /^[A-Z]{2}$/.test(value);
 }
 
 function toNum(value: unknown): number | null {
@@ -168,6 +181,55 @@ function resolveInstrumentCandidates(results: SearchSymbolResult[], symbol: stri
   return unique;
 }
 
+function buildExchangeProducts(results: SearchSymbolResult[], symbol: string): ExchangeProduct[] {
+  const normalized = symbol.trim().toUpperCase();
+  const mapped = results
+    .map((item) => {
+      const instrumentId = (item.instrument_id ?? item.instrument?.instrument_id ?? item.instrument_identifiers?.instrument_id ?? "").trim();
+      const itemSymbol = (item.symbol ?? item.instrument?.symbol ?? "").trim().toUpperCase();
+      const directExchange = (item.exchange ?? "").trim().toUpperCase();
+      const nestedExchange = (item.instrument?.exchange ?? "").trim().toUpperCase();
+      const sourceExchange = (toStr(item.source) || "").trim().toUpperCase();
+      let itemExchange = directExchange || nestedExchange || sourceExchange;
+      if (looksLikeCountryCode(itemExchange)) {
+        itemExchange = nestedExchange || sourceExchange || itemExchange;
+      }
+      const itemCurrency = (item.currency ?? "").trim().toUpperCase();
+      const nestedIdentifiers = asRecord(item.instrument_identifiers);
+      const itemIsin = toStr(item.isin ?? nestedIdentifiers?.isin).trim();
+      return {
+        instrumentId,
+        symbol: itemSymbol,
+        isin: itemIsin,
+        exchange: itemExchange,
+        source: itemExchange,
+        currency: itemCurrency
+      };
+    })
+    .filter((item) => item.instrumentId && item.exchange);
+
+  const exact = mapped.filter((item) => item.symbol === normalized);
+  const base = exact.length > 0 ? exact : mapped;
+
+  const deduped: ExchangeProduct[] = [];
+  const seen = new Set<string>();
+  for (const item of base) {
+    const key = `${item.instrumentId}::${item.exchange}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(item);
+    }
+  }
+
+  deduped.sort((a, b) => {
+    if (a.exchange === "NSE" && b.exchange !== "NSE") return -1;
+    if (b.exchange === "NSE" && a.exchange !== "NSE") return 1;
+    if (a.symbol !== b.symbol) return a.symbol.localeCompare(b.symbol);
+    return a.exchange.localeCompare(b.exchange);
+  });
+
+  return deduped.slice(0, 30);
+}
 async function fetchAllPages(
   fetchPage: (page: number) => Promise<unknown>,
   selectRows: (payload: unknown) => Record<string, unknown>[]
@@ -246,15 +308,38 @@ function SymbolLogo({ symbol, theme, size = 48 }: { symbol: string; theme: "ligh
 
 export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFundamentalsPageProps) {
   const { theme } = useTheme();
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
   const [profile, setProfile] = useState<unknown>(null);
   const [financials, setFinancials] = useState<Record<string, unknown>[]>([]);
   const [ratios, setRatios] = useState<Record<string, unknown>[]>([]);
   const [earnings, setEarnings] = useState<Record<string, unknown>[]>([]);
   const [newsItems, setNewsItems] = useState<NewsCard[]>([]);
+  const [exchangeProducts, setExchangeProducts] = useState<ExchangeProduct[]>([]);
   const [resolvedInstrumentId, setResolvedInstrumentId] = useState("");
+  const [instrumentPrice, setInstrumentPrice] = useState<unknown>(null);
+  const [showProductsDropdown, setShowProductsDropdown] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [range, setRange] = useState<ChartRange>("1D");
+
+  useEffect(() => {
+    setShowProductsDropdown(false);
+  }, [symbol]);
+
+  useEffect(() => {
+    if (!showProductsDropdown) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!dropdownRef.current) return;
+      if (!dropdownRef.current.contains(event.target as Node)) {
+        setShowProductsDropdown(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [showProductsDropdown]);
+
 
   useEffect(() => {
     const normalized = symbol.trim().toUpperCase();
@@ -264,6 +349,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     const load = async () => {
       setLoading(true);
       setError("");
+      setInstrumentPrice(null);
       try {
         let instrumentId = initialInstrumentId?.trim() ?? "";
         let profileData: unknown = null;
@@ -359,7 +445,14 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
         } catch {
           announcementCards = [];
         }
-
+        let priceData: unknown = null;
+        try {
+          priceData = await endpoints.instrumentsPrice(instrumentId, {
+            active_only: "true"
+          });
+        } catch {
+          priceData = null;
+        }
         if (cancelled) return;
         setResolvedInstrumentId(instrumentId);
         setProfile(profileData);
@@ -367,6 +460,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
         setRatios(ratioData);
         setEarnings(earningsData);
         setNewsItems(announcementCards);
+        setInstrumentPrice(priceData);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 404) {
@@ -385,6 +479,30 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     };
   }, [symbol, initialInstrumentId]);
 
+  useEffect(() => {
+    const normalized = symbol.trim().toUpperCase();
+    if (!normalized) {
+      setExchangeProducts([]);
+      return;
+    }
+
+    let cancelled = false;
+    const loadProducts = async () => {
+      try {
+        const searchData = await endpoints.searchSymbols(normalized, 50);
+        if (cancelled) return;
+        setExchangeProducts(buildExchangeProducts(searchData.results ?? [], normalized));
+      } catch {
+        if (!cancelled) setExchangeProducts([]);
+      }
+    };
+
+    void loadProducts();
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol]);
+
   const profileRec = asRecord(profile) ?? {};
   const profileInfo = asRecord(profileRec.profile) ?? {};
   const profileRow = asRecord(profileRec.record) ?? profileRec;
@@ -392,14 +510,29 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const name = pickString(profileRow, ["name"]) || pickString(profileInfo, ["name"]) || symbol.toUpperCase();
   const ticker = pickString(profileRow, ["ticker", "symbol"]) || pickString(profileInfo, ["ticker", "symbol"]) || symbol.toUpperCase();
   const exchange = pickString(profileRow, ["exchange"]) || pickString(profileInfo, ["exchange"]) || "NSE";
+  const selectedProduct = exchangeProducts.find((item) => item.instrumentId === resolvedInstrumentId) ?? null;
+  const displayExchange = selectedProduct?.exchange || exchange;
+  const stocksCount = exchangeProducts.length;
+  const futuresCount = exchangeProducts.filter((item) => /(fut|future)/i.test(item.symbol) || /(fut|future)/i.test(item.exchange)).length;
 
-  const lastPrice = pickNumber(profileRow, ["current_price", "last_price", "last_value", "price", "c", "close"]) ??
+  const pricePayload = asRecord(instrumentPrice) ?? {};
+  const livePrice = asRecord(pricePayload.price) ?? {};
+
+  const profileLastPrice = pickNumber(profileRow, ["current_price", "last_price", "last_value", "price", "c", "close"]) ??
     pickNumber(profileInfo, ["current_price", "last_price", "price"]) ?? 0;
-  const prevClose = pickNumber(profileRow, ["previous_close", "prev_close", "pc", "open"]) ??
-    pickNumber(profileInfo, ["previous_close", "prev_close"]) ?? lastPrice;
+  const profilePrevClose = pickNumber(profileRow, ["previous_close", "prev_close", "pc", "open"]) ??
+    pickNumber(profileInfo, ["previous_close", "prev_close"]);
 
-  const absChange = lastPrice - prevClose;
-  const pctChange = prevClose !== 0 ? (absChange / prevClose) * 100 : 0;
+  const priceValue = pickNumber(livePrice, ["value", "last_price", "price", "close"]);
+  const priceChange = pickNumber(livePrice, ["change", "change_abs", "delta"]);
+  const priceChangePct = pickNumber(livePrice, ["change_pct", "pct", "percent_change"]);
+  const pricePrev = pickNumber(livePrice, ["prev", "previous_close", "prev_close"]);
+
+  const lastPrice = priceValue ?? profileLastPrice;
+  const prevClose = pricePrev ?? (priceChange !== null ? lastPrice - priceChange : (profilePrevClose ?? lastPrice));
+  const absChange = priceChange ?? (lastPrice - prevClose);
+  const pctChange = priceChangePct ?? (prevClose !== 0 ? (absChange / prevClose) * 100 : 0);
+  const currencyCode = pickString(profileRow, ["currency"]) || pickString(profileInfo, ["currency"]) || "INR";
 
   const marketCap = pickNumber(profileRow, ["market_cap", "marketCapitalization"]) ?? pickNumber(profileInfo, ["market_cap"]);
   const epsTtm = (() => {
@@ -577,7 +710,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
           Markets / India / Stocks / {industry || "Industry"} / {name}
         </div>
 
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="relative flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between" ref={dropdownRef}>
           <div className="flex items-start gap-4">
             {pickString(profileInfo, ["logo"]) ? (
               <img src={pickString(profileInfo, ["logo"])} alt={`${ticker} logo`} className="h-20 w-20 rounded-full object-cover ring-1 ring-(--border)" />
@@ -586,20 +719,88 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
             )}
             <div>
               <h1 className="font-['Space_Grotesk',sans-serif] text-[1.95rem] leading-[1.15] text-(--text)">{name}</h1>
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-[0.76rem]">
-                <span className="rounded-md border border-(--border) bg-(--panel-soft) px-2 py-1 font-semibold text-(--text)">{ticker}</span>
-                <span className="rounded-md border border-(--border) bg-(--panel-soft) px-2 py-1 text-(--text)">{exchange}</span>
-                <span className="rounded-md border border-(--border) bg-(--panel-soft) px-2 py-1 text-(--text-muted)">{loading ? "Refreshing" : "Live"}</span>
+              <div className="relative mt-2 flex flex-wrap items-center gap-2 text-[0.76rem]">
+                <button
+                  type="button"
+                  onClick={() => setShowProductsDropdown((prev) => !prev)}
+                  className="inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#f3f3f3] px-3 py-1.5 text-(--text) hover:bg-[#ebebeb]"
+                  aria-expanded={showProductsDropdown}
+                  aria-label="Toggle products dropdown"
+                >
+                  <span className="font-semibold">{ticker}</span>
+                  <span className="text-(--text-muted)">&middot;</span>
+                  <span>{displayExchange}</span>
+                  <svg className={`h-3 w-3 transition-transform ${showProductsDropdown ? "rotate-180" : ""}`} viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path fillRule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.51a.75.75 0 01-1.08 0l-4.25-4.51a.75.75 0 01.02-1.06z" clipRule="evenodd" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className="rounded-md border border-(--border) bg-[#ededed] px-3 py-1.5 text-[0.9rem] font-semibold leading-none text-(--text-muted)"
+                  aria-label="Actions"
+                >
+                  -
+                </button>
+                <button
+                  type="button"
+                  className="rounded-md border border-[#b6e3e1] bg-[#cceeee] px-3 py-1.5 text-[0.9rem] leading-none text-[#0f6f71]"
+                  aria-label="Live updates"
+                >
+                  &#9819;
+                </button>
+                {showProductsDropdown ? (
+                  <div className="absolute left-0 top-full z-30 mt-2 w-[min(460px,calc(100vw-2.5rem))] rounded-xl border border-(--border) bg-[#f5f5f5] p-3 shadow-[0_10px_30px_rgba(0,0,0,0.12)] sm:p-4">
+                    <div className="text-[1.1rem] font-semibold text-(--text)">Products</div>
+                    <div className="mt-2 flex items-center gap-6 border-b border-(--border) text-[0.95rem]">
+                      <button type="button" className="border-b-2 border-(--text) pb-1.5 font-medium text-(--text)">
+                        Stocks <span className="ml-1 rounded-full bg-(--border) px-1.5 text-[0.72rem]">{stocksCount}</span>
+                      </button>
+                      <button type="button" className="pb-1.5 text-(--text-muted)">
+                        Futures <span className="ml-1 rounded-full bg-(--border) px-1.5 text-[0.72rem]">{futuresCount}</span>
+                      </button>
+                    </div>
+                    <div className="mt-2 max-h-[500px] overflow-y-auto pr-1">
+                      <table className="min-w-full text-left">
+                        <thead className="sticky top-0 bg-[#f5f5f5]">
+                          <tr className="text-[0.76rem] text-(--text-muted)">
+                            <th className="px-2 py-2 font-medium">Symbol</th>
+                            <th className="px-2 py-2 font-medium">ISIN</th>
+                            <th className="px-2 py-2 font-medium">Source</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(exchangeProducts.length > 0 ? exchangeProducts : [{ instrumentId: "", symbol: ticker, isin, exchange: displayExchange, source: displayExchange, currency: currencyCode }]).map((row) => {
+                            const isSelected = Boolean(row.instrumentId) && row.instrumentId === resolvedInstrumentId;
+                            return (
+                              <tr key={`${row.instrumentId || row.symbol}-${row.exchange}`} className={isSelected ? "bg-[#27282b] text-white" : "text-(--text)"}>
+                                <td className="px-2 py-2 text-[0.9rem]">
+                                  <span className={isSelected ? "font-semibold text-white" : "font-semibold"}>{row.symbol || ticker}</span>
+                                  <span className={isSelected ? "ml-1 text-[0.72rem] text-white/70" : "ml-1 text-[0.72rem] text-(--text-muted)"}>{row.currency || currencyCode}</span>
+                                </td>
+                                <td className={isSelected ? "px-2 py-2 text-[0.9rem] text-white" : "px-2 py-2 text-[0.9rem]"}>{row.isin || "--"}</td>
+                                <td className="px-2 py-2 text-[0.9rem]">
+                                  <span className="inline-flex items-center gap-2">
+                                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#d8d8d8] text-[0.55rem] font-semibold text-[#3d3d3d]">
+                                      {(row.source || row.exchange || "--").slice(0, 2)}
+                                    </span>
+                                    <span className={isSelected ? "text-white" : ""}>{row.source || row.exchange || "--"}</span>
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : null}
               </div>
               <div className="mt-2 flex items-end gap-2">
                 <div className="text-[2.75rem] leading-none tracking-tight text-(--text)">{lastPrice > 0 ? lastPrice.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "--"}</div>
-                <div className="pb-1 text-[0.9rem] text-(--text-muted)">INR</div>
+                <div className="pb-1 text-[0.9rem] text-(--text-muted)">{currencyCode}</div>
                 <div className={`pb-1 text-[1.4rem] font-semibold ${badgeClasses}`}>
                   {absChange >= 0 ? "+" : ""}{absChange.toFixed(2)} {absChange >= 0 ? "+" : ""}{pctChange.toFixed(2)}%
                 </div>
-              </div>
-              <div className="mt-1 text-[0.78rem] text-(--text-muted)">
-                Instrument: {resolvedInstrumentId || "--"}
               </div>
             </div>
           </div>
@@ -919,4 +1120,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     </div>
   );
 }
+
+
+
 

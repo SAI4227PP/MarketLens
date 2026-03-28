@@ -134,6 +134,7 @@ export function MarketOverviewWorkspace() {
     try {
       const payload = (await endpoints.instrumentsIntraday({
         country: "IN",
+        exchange: "NSE",
         active_only: "true",
         limit: QUOTES_PAGE_SIZE,
         offset: quotesOffset

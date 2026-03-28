@@ -758,16 +758,28 @@ func (s *SearchEngine) searchSecurityMasterPostgresSuggest(ctx context.Context, 
 	i.symbol,
 	COALESCE(i.name, '') AS name,
 	COALESCE(i.asset_class, '') AS type,
-	COALESCE(i.market, '') AS exchange,
+	COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
 	COALESCE(ex.currency, '') AS currency,
 	COALESCE(i.country, ex.country, '') AS country,
 	COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
 	'' AS industry,
+	COALESCE(ii.isin, '') AS isin,
 	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
 FROM instruments i
 LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
 LEFT JOIN exchanges ex ON upper(trim(ex.exchange_id)) = upper(trim(i.market)) OR upper(trim(ex.mic)) = upper(trim(i.market))
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
+	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
+	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
+	ORDER BY
+		CASE
+			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
+			ELSE 1
+		END
+	LIMIT 1
+) il ON TRUE
 WHERE i.active = TRUE
 AND (
 	LOWER(i.symbol) = LOWER($1)
@@ -802,6 +814,7 @@ LIMIT $2`
 			country      string
 			sector       string
 			industry     string
+			isin         string
 			marketCap    float64
 		)
 		if err := rows.Scan(
@@ -814,6 +827,7 @@ LIMIT $2`
 			&country,
 			&sector,
 			&industry,
+			&isin,
 			&marketCap,
 		); err != nil {
 			return nil, fmt.Errorf("postgres suggest scan failed: %w", err)
@@ -829,6 +843,7 @@ LIMIT $2`
 			"country":       country,
 			"sector":        sector,
 			"industry":      industry,
+			"isin":          isin,
 			"market_cap":    marketCap,
 		})
 	}
@@ -1143,7 +1158,7 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
 	i.instrument_id,
 	i.symbol,
 	COALESCE(i.name, '') AS name,
-	COALESCE(i.market, '') AS exchange,
+	COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
 	COALESCE(i.market, '') AS market,
 	COALESCE(i.country, '') AS country,
 	COALESCE(i.asset_class, '') AS asset_class,
@@ -1181,6 +1196,19 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
 	COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
 	COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
 FROM instruments i
+LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
+	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
+	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
+	ORDER BY
+		CASE
+			WHEN upper(trim(COALESCE(li->>'exchange', ''))) = upper($4) THEN 0
+			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 1
+			ELSE 2
+		END
+	LIMIT 1
+) il ON TRUE
 LEFT JOIN LATERAL (
 	SELECT p.*
 	FROM intraday_candles p
@@ -1201,8 +1229,29 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 	AND ($3 = '' OR upper(i.symbol) = upper($3))
 	AND (
 		$4 = ''
-		OR (position(',' in $4) > 0 AND upper(i.market) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*')))
-		OR (position(',' in $4) = 0 AND i.market ILIKE '%' || $4 || '%')
+		OR (
+			position(',' in $4) > 0
+			AND (
+				upper(trim(COALESCE(i.market, ''))) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*'))
+				OR EXISTS (
+					SELECT 1
+					FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+					WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*'))
+				)
+			)
+		)
+		OR (
+			position(',' in $4) = 0
+			AND (
+				upper(trim(COALESCE(i.market, ''))) = upper($4)
+				OR COALESCE(il.listing_exchange, '') = upper($4)
+				OR EXISTS (
+					SELECT 1
+					FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+					WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = upper($4)
+				)
+			)
+		)
 	)
 	AND (
 		$5 = ''
@@ -1214,6 +1263,7 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 		OR i.symbol ILIKE '%' || $6 || '%'
 		OR COALESCE(i.name, '') ILIKE '%' || $6 || '%'
 		OR i.instrument_id ILIKE '%' || $6 || '%'
+		OR COALESCE(il.listing_exchange, '') ILIKE '%' || $6 || '%'
 		OR COALESCE(i.market, '') ILIKE '%' || $6 || '%'
 		OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
 	)
@@ -1314,12 +1364,46 @@ func (s *SearchEngine) countInstrumentsIntradayPostgres(ctx context.Context, fil
 
 	sql := `SELECT COUNT(*)
 FROM instruments i
+LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
+	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
+	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
+	ORDER BY
+		CASE
+			WHEN upper(trim(COALESCE(li->>'exchange', ''))) = upper($3) THEN 0
+			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 1
+			ELSE 2
+		END
+	LIMIT 1
+) il ON TRUE
 WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
 	AND ($2 = '' OR upper(i.symbol) = upper($2))
 	AND (
 		$3 = ''
-		OR (position(',' in $3) > 0 AND upper(i.market) = ANY(regexp_split_to_array(upper($3), '\\s*,\\s*')))
-		OR (position(',' in $3) = 0 AND i.market ILIKE '%' || $3 || '%')
+		OR (
+			position(',' in $3) > 0
+			AND (
+				upper(trim(COALESCE(i.market, ''))) = ANY(regexp_split_to_array(upper($3), '\\s*,\\s*'))
+				OR EXISTS (
+					SELECT 1
+					FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+					WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = ANY(regexp_split_to_array(upper($3), '\\s*,\\s*'))
+				)
+			)
+		)
+		OR (
+			position(',' in $3) = 0
+			AND (
+				upper(trim(COALESCE(i.market, ''))) = upper($3)
+				OR COALESCE(il.listing_exchange, '') = upper($3)
+				OR EXISTS (
+					SELECT 1
+					FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+					WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = upper($3)
+				)
+			)
+		)
 	)
 	AND (
 		$4 = ''
@@ -1331,6 +1415,7 @@ WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
 		OR i.symbol ILIKE '%' || $5 || '%'
 		OR COALESCE(i.name, '') ILIKE '%' || $5 || '%'
 		OR i.instrument_id ILIKE '%' || $5 || '%'
+		OR COALESCE(il.listing_exchange, '') ILIKE '%' || $5 || '%'
 		OR COALESCE(i.market, '') ILIKE '%' || $5 || '%'
 		OR COALESCE(i.country, '') ILIKE '%' || $5 || '%'
 	)
@@ -1430,16 +1515,28 @@ func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q strin
 	i.symbol,
 	COALESCE(i.name, '') AS name,
 	COALESCE(i.asset_class, '') AS type,
-	COALESCE(i.market, '') AS exchange,
+	COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
 	COALESCE(ex.currency, '') AS currency,
 	COALESCE(i.country, ex.country, '') AS country,
 	COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
 	'' AS industry,
+	COALESCE(ii.isin, '') AS isin,
 	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
 FROM instruments i
 LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
 LEFT JOIN exchanges ex ON upper(trim(ex.exchange_id)) = upper(trim(i.market)) OR upper(trim(ex.mic)) = upper(trim(i.market))
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
+	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
+	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
+	ORDER BY
+		CASE
+			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
+			ELSE 1
+		END
+	LIMIT 1
+) il ON TRUE
 WHERE i.active = TRUE
 AND (
 	LOWER(i.symbol) = LOWER($1)
@@ -1477,6 +1574,7 @@ LIMIT $2 OFFSET $3`
 			country      string
 			sector       string
 			industry     string
+			isin         string
 			marketCap    float64
 		)
 		if err := rows.Scan(
@@ -1489,6 +1587,7 @@ LIMIT $2 OFFSET $3`
 			&country,
 			&sector,
 			&industry,
+			&isin,
 			&marketCap,
 		); err != nil {
 			return nil, false, fmt.Errorf("postgres search scan failed: %w", err)
@@ -1504,6 +1603,7 @@ LIMIT $2 OFFSET $3`
 			"country":       country,
 			"sector":        sector,
 			"industry":      industry,
+			"isin":          isin,
 			"market_cap":    marketCap,
 		})
 	}
@@ -1563,3 +1663,4 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
+
