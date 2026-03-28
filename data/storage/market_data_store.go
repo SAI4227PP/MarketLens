@@ -196,16 +196,16 @@ func (p *PostgresRecordStore) FetchFundamentalsProfile(ctx context.Context, symb
 		return nil, false, errors.New("symbol is required")
 	}
 
-	const query = `
+	const baseSelect = `
 SELECT
     fm.instrument_id,
     upper(trim(coalesce(i.symbol, ''))) AS ticker,
-    upper(trim(coalesce(il.listing_exchange, ex.exchange_id, ex.mic, ex.name, i.market, ''))) AS exchange,
-    upper(trim(coalesce(ex.currency, ''))) AS currency,
     upper(trim(coalesce(i.country, ''))) AS country,
     coalesce(i.name, '') AS instrument_name,
     upper(trim(coalesce(i.market, ''))) AS market,
     upper(trim(coalesce(fm.asset_class, ''))) AS asset_class,
+    coalesce(ii.isin, '') AS isin,
+    coalesce(ii.listings, '[]'::jsonb) AS listings,
     fm.business_summary,
     fm.classification,
     fm.company_profile,
@@ -228,35 +228,27 @@ JOIN instruments i
     ON i.instrument_id = fm.instrument_id
 LEFT JOIN instrument_identifiers ii
     ON ii.instrument_id = fm.instrument_id
-LEFT JOIN LATERAL (
-    SELECT upper(trim(coalesce(li->>'exchange', ''))) AS listing_exchange
-    FROM jsonb_array_elements(coalesce(ii.listings, '[]'::jsonb)) AS li
-    ORDER BY
-        CASE
-            WHEN lower(trim(coalesce(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
-            ELSE 1
-        END
-    LIMIT 1
-) il ON TRUE
-LEFT JOIN exchanges ex
-    ON upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
-    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.mic, '')))
-    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.name, '')))
-WHERE upper(trim(coalesce(i.symbol, ''))) = upper($1)
-   OR upper(trim(coalesce(fm.instrument_id, ''))) = upper($1)
-   OR upper(split_part(trim(coalesce(fm.instrument_id, '')), ':', 2)) = upper($1)
+`
+	const queryByInstrumentID = baseSelect + `
+WHERE fm.instrument_id = $1
 ORDER BY fm.updated_at DESC
 LIMIT 1;
 `
+	const queryBySymbol = baseSelect + `
+WHERE i.symbol = $1
+ORDER BY fm.updated_at DESC
+LIMIT 1;
+`
+
 	var (
 		instrumentID      string
 		ticker            string
-		exchange          string
-		currency          string
 		country           string
 		instrumentName    string
 		market            string
 		assetClass        string
+		isin              string
+		listingsRaw       []byte
 		businessSummary   *string
 		classificationRaw []byte
 		companyProfileRaw []byte
@@ -275,39 +267,75 @@ LIMIT 1;
 		technicalRaw      []byte
 		updatedAt         time.Time
 	)
-	err := p.pool.QueryRow(ctx, query, symbol).Scan(
-		&instrumentID,
-		&ticker,
-		&exchange,
-		&currency,
-		&country,
-		&instrumentName,
-		&market,
-		&assetClass,
-		&businessSummary,
-		&classificationRaw,
-		&companyProfileRaw,
-		&indexMemberRaw,
-		&keyStatsRaw,
-		&tradingInfoRaw,
-		&chartsRaw,
-		&description,
-		&fundInfoRaw,
-		&fundProfileRaw,
-		&identifiersRaw,
-		&liquidityRaw,
-		&performanceRaw,
-		&portfolioRaw,
-		&priceInfoRaw,
-		&technicalRaw,
-		&updatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, nil
-		}
-		return nil, false, err
+
+	runLookup := func(query, key string) error {
+		return p.pool.QueryRow(ctx, query, key).Scan(
+			&instrumentID,
+			&ticker,
+			&country,
+			&instrumentName,
+			&market,
+			&assetClass,
+			&isin,
+			&listingsRaw,
+			&businessSummary,
+			&classificationRaw,
+			&companyProfileRaw,
+			&indexMemberRaw,
+			&keyStatsRaw,
+			&tradingInfoRaw,
+			&chartsRaw,
+			&description,
+			&fundInfoRaw,
+			&fundProfileRaw,
+			&identifiersRaw,
+			&liquidityRaw,
+			&performanceRaw,
+			&portfolioRaw,
+			&priceInfoRaw,
+			&technicalRaw,
+			&updatedAt,
+		)
 	}
+
+	lookup := strings.ToUpper(symbol)
+	lookupSuffix := lookup
+	if parts := strings.SplitN(lookup, ":", 2); len(parts) == 2 {
+		lookupSuffix = strings.TrimSpace(parts[1])
+	}
+	lookupKeys := make([]string, 0, 2)
+	lookupKeys = append(lookupKeys, lookup)
+	if lookupSuffix != "" && lookupSuffix != lookup {
+		lookupKeys = append(lookupKeys, lookupSuffix)
+	}
+
+	found := false
+	for _, key := range lookupKeys {
+		if key == "" {
+			continue
+		}
+		err := runLookup(queryByInstrumentID, key)
+		if err == nil {
+			found = true
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, err
+		}
+
+		err = runLookup(queryBySymbol, key)
+		if err == nil {
+			found = true
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, err
+		}
+	}
+	if !found {
+		return nil, false, nil
+	}
+
 	decodeJSON := func(raw []byte) any {
 		if len(raw) == 0 {
 			return nil
@@ -359,6 +387,52 @@ LIMIT 1;
 			return 0
 		}
 	}
+	normalizeExchange := func(v string) string {
+		up := strings.ToUpper(strings.TrimSpace(v))
+		switch up {
+		case "XNSE", "NSE_EQ":
+			return "NSE"
+		case "XBOM", "BSE_EQ":
+			return "BSE"
+		default:
+			return up
+		}
+	}
+	pickPrimaryExchange := func(listings any) string {
+		arr, ok := listings.([]any)
+		if !ok {
+			return ""
+		}
+		for pass := 0; pass < 2; pass++ {
+			for _, item := range arr {
+				row, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				active := true
+				if v, ok := row["active"].(bool); ok {
+					active = v
+				}
+				if pass == 0 && !active {
+					continue
+				}
+				ex := normalizeExchange(asString(row["exchange"]))
+				if ex == "" {
+					ex = normalizeExchange(asString(row["segment"]))
+				}
+				if ex == "" {
+					tsym := asString(row["trading_symbol"])
+					if parts := strings.SplitN(tsym, ":", 2); len(parts) == 2 {
+						ex = normalizeExchange(parts[0])
+					}
+				}
+				if ex != "" {
+					return ex
+				}
+			}
+		}
+		return ""
+	}
 
 	classification := asMap(decodeJSON(classificationRaw))
 	companyProfile := asMap(decodeJSON(companyProfileRaw))
@@ -374,6 +448,7 @@ LIMIT 1;
 	portfolio := decodeJSON(portfolioRaw)
 	priceInfo := decodeJSON(priceInfoRaw)
 	technical := decodeJSON(technicalRaw)
+	listings := decodeJSON(listingsRaw)
 
 	name := asString(companyProfile["name"])
 	if strings.EqualFold(assetClass, "ETF") {
@@ -415,33 +490,39 @@ LIMIT 1;
 		marketCap = asFloat(keyStats["aum"])
 	}
 
+	exchange := pickPrimaryExchange(listings)
 	if strings.TrimSpace(exchange) == "" {
-		exchange = strings.TrimSpace(market)
+		exchange = normalizeExchange(market)
+	}
+
+	currency := asString(companyProfile["currency"])
+	if currency == "" {
+		currency = asString(fundInfo["currency"])
 	}
 	if strings.TrimSpace(currency) == "" {
-		if strings.EqualFold(strings.TrimSpace(exchange), "NSE") || strings.EqualFold(strings.TrimSpace(exchange), "XNSE") ||
-			strings.EqualFold(strings.TrimSpace(exchange), "BSE") || strings.EqualFold(strings.TrimSpace(exchange), "XBOM") {
+		if strings.EqualFold(strings.TrimSpace(exchange), "NSE") || strings.EqualFold(strings.TrimSpace(exchange), "BSE") || strings.EqualFold(strings.TrimSpace(country), "IN") {
 			currency = "INR"
 		}
 	}
 
 	profile := map[string]any{
-		"asset_class":      strings.TrimSpace(assetClass),
-		"classification":   classification,
-		"company_profile":  companyProfile,
-		"index_membership": indexMembership,
-		"key_stats":        keyStats,
-		"trading_info":     tradingInfo,
-		"fund_info":        fundInfo,
-		"fund_profile":     fundProfile,
-		"identifiers":      identifiers,
-		"charts":           charts,
-		"liquidity":        liquidity,
-		"performance":      performance,
+		"asset_class":        strings.TrimSpace(assetClass),
+		"classification":     classification,
+		"company_profile":    companyProfile,
+		"index_membership":   indexMembership,
+		"key_stats":          keyStats,
+		"trading_info":       tradingInfo,
+		"fund_info":          fundInfo,
+		"fund_profile":       fundProfile,
+		"identifiers":        identifiers,
+		"charts":             charts,
+		"liquidity":          liquidity,
+		"performance":        performance,
 		"portfolio_analysis": portfolio,
-		"price_info":       priceInfo,
-		"technical":        technical,
-		"description":      strings.TrimSpace(func() string {
+		"price_info":         priceInfo,
+		"technical":          technical,
+		"listings":           listings,
+		"description": strings.TrimSpace(func() string {
 			if description == nil {
 				return ""
 			}
@@ -457,6 +538,7 @@ LIMIT 1;
 
 	out := map[string]any{
 		"instrument_id":      instrumentID,
+		"isin":               strings.TrimSpace(isin),
 		"asset_class":        strings.TrimSpace(assetClass),
 		"name":               name,
 		"ticker":             rowTicker,
@@ -474,6 +556,7 @@ LIMIT 1;
 		"updated_at":         updatedAt.UTC().Format(time.RFC3339Nano),
 		"classification":     classification,
 		"company_profile":    companyProfile,
+		"listings":           listings,
 		"key_stats":          keyStats,
 		"fund_info":          fundInfo,
 		"fund_profile":       fundProfile,
@@ -484,7 +567,6 @@ LIMIT 1;
 	}
 	return out, true, nil
 }
-
 func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symbol, from, to string, limit int) ([]map[string]any, bool, error) {
 	return p.FetchFinancialStatementsPage(ctx, symbol, from, to, limit, 0)
 }

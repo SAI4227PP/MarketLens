@@ -181,6 +181,20 @@ function resolveInstrumentCandidates(results: SearchSymbolResult[], symbol: stri
   return unique;
 }
 
+function exchangeRank(exchange: string): number {
+  if (exchange === "NSE") return 0;
+  if (exchange === "BSE") return 1;
+  return 2;
+}
+
+function normalizeListingExchange(value: string): string {
+  const upper = value.trim().toUpperCase();
+  if (!upper) return "";
+  if (upper === "XNSE" || upper === "NSE_EQ") return "NSE";
+  if (upper === "XBOM" || upper === "BSE_EQ") return "BSE";
+  return upper;
+}
+
 function buildExchangeProducts(results: SearchSymbolResult[], symbol: string): ExchangeProduct[] {
   const normalized = symbol.trim().toUpperCase();
   const mapped = results
@@ -190,9 +204,9 @@ function buildExchangeProducts(results: SearchSymbolResult[], symbol: string): E
       const directExchange = (item.exchange ?? "").trim().toUpperCase();
       const nestedExchange = (item.instrument?.exchange ?? "").trim().toUpperCase();
       const sourceExchange = (toStr(item.source) || "").trim().toUpperCase();
-      let itemExchange = directExchange || nestedExchange || sourceExchange;
+      let itemExchange = normalizeListingExchange(directExchange || nestedExchange || sourceExchange);
       if (looksLikeCountryCode(itemExchange)) {
-        itemExchange = nestedExchange || sourceExchange || itemExchange;
+        itemExchange = normalizeListingExchange(nestedExchange || sourceExchange || itemExchange);
       }
       const itemCurrency = (item.currency ?? "").trim().toUpperCase();
       const nestedIdentifiers = asRecord(item.instrument_identifiers);
@@ -222,13 +236,75 @@ function buildExchangeProducts(results: SearchSymbolResult[], symbol: string): E
   }
 
   deduped.sort((a, b) => {
-    if (a.exchange === "NSE" && b.exchange !== "NSE") return -1;
-    if (b.exchange === "NSE" && a.exchange !== "NSE") return 1;
+    const rankDiff = exchangeRank(a.exchange) - exchangeRank(b.exchange);
+    if (rankDiff !== 0) return rankDiff;
     if (a.symbol !== b.symbol) return a.symbol.localeCompare(b.symbol);
     return a.exchange.localeCompare(b.exchange);
   });
 
   return deduped.slice(0, 30);
+}
+
+function buildExchangeProductsFromListings(profileData: unknown, instrumentId: string, symbol: string): ExchangeProduct[] {
+  const rec = asRecord(profileData) ?? {};
+  const companyProfile = asRecord(rec.company_profile) ?? {};
+  const listings = asRows(rec.listings ?? companyProfile.listings);
+  const defaultInstrumentId = instrumentId || pickString(rec, ["instrument_id", "_id"]) || pickString(companyProfile, ["isin"]);
+  const defaultIsin = pickString(rec, ["isin", "instrument_id", "_id"]) || pickString(companyProfile, ["isin"]);
+  const defaultCurrency = pickString(rec, ["currency"]) || pickString(companyProfile, ["currency"]) || "INR";
+  const fallbackSymbol = symbol.trim().toUpperCase();
+
+  const mapped = listings
+    .filter((row) => {
+      const active = row.active;
+      return typeof active === "boolean" ? active : true;
+    })
+    .map((row) => {
+      const tradingSymbol = pickString(row, ["trading_symbol"]);
+      const tradingPrefix = tradingSymbol.includes(":") ? tradingSymbol.split(":")[0] ?? "" : "";
+      const exchange = normalizeListingExchange(
+        pickString(row, ["exchange", "segment", "source"]) || tradingPrefix
+      );
+      const itemSymbol = pickString(row, ["symbol"]).toUpperCase() || fallbackSymbol;
+      return {
+        instrumentId: defaultInstrumentId,
+        symbol: itemSymbol,
+        isin: defaultIsin,
+        exchange,
+        source: exchange,
+        currency: defaultCurrency.toUpperCase()
+      };
+    })
+    .filter((item) => item.instrumentId && item.exchange);
+
+  mapped.sort((a, b) => {
+    const rankDiff = exchangeRank(a.exchange) - exchangeRank(b.exchange);
+    if (rankDiff !== 0) return rankDiff;
+    return a.exchange.localeCompare(b.exchange);
+  });
+
+  return mapped;
+}
+
+function mergeExchangeProducts(primary: ExchangeProduct[], secondary: ExchangeProduct[]): ExchangeProduct[] {
+  const merged: ExchangeProduct[] = [];
+  const seen = new Set<string>();
+
+  for (const item of [...primary, ...secondary]) {
+    const key = `${item.instrumentId}::${item.exchange}`;
+    if (!item.instrumentId || !item.exchange || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+
+  merged.sort((a, b) => {
+    const rankDiff = exchangeRank(a.exchange) - exchangeRank(b.exchange);
+    if (rankDiff !== 0) return rankDiff;
+    if (a.symbol !== b.symbol) return a.symbol.localeCompare(b.symbol);
+    return a.exchange.localeCompare(b.exchange);
+  });
+
+  return merged.slice(0, 30);
 }
 async function fetchAllPages(
   fetchPage: (page: number) => Promise<unknown>,
@@ -340,10 +416,12 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     };
   }, [showProductsDropdown]);
 
-
   useEffect(() => {
     const normalized = symbol.trim().toUpperCase();
-    if (!normalized) return;
+    if (!normalized) {
+      setExchangeProducts([]);
+      return;
+    }
 
     let cancelled = false;
     const load = async () => {
@@ -445,6 +523,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
         } catch {
           announcementCards = [];
         }
+
         let priceData: unknown = null;
         try {
           priceData = await endpoints.instrumentsPrice(instrumentId, {
@@ -453,9 +532,13 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
         } catch {
           priceData = null;
         }
+
+        const listingProducts = buildExchangeProductsFromListings(profileData, instrumentId, normalized);
+
         if (cancelled) return;
         setResolvedInstrumentId(instrumentId);
         setProfile(profileData);
+        setExchangeProducts(listingProducts);
         setFinancials(financialData);
         setRatios(ratioData);
         setEarnings(earningsData);
@@ -463,6 +546,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
         setInstrumentPrice(priceData);
       } catch (err) {
         if (cancelled) return;
+        setExchangeProducts([]);
         if (err instanceof ApiError && err.status === 404) {
           setError(`No fundamentals data found for ${normalized}. Try a different exchange listing or symbol.`);
         } else {
@@ -479,36 +563,15 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     };
   }, [symbol, initialInstrumentId]);
 
-  useEffect(() => {
-    const normalized = symbol.trim().toUpperCase();
-    if (!normalized) {
-      setExchangeProducts([]);
-      return;
-    }
-
-    let cancelled = false;
-    const loadProducts = async () => {
-      try {
-        const searchData = await endpoints.searchSymbols(normalized, 50);
-        if (cancelled) return;
-        setExchangeProducts(buildExchangeProducts(searchData.results ?? [], normalized));
-      } catch {
-        if (!cancelled) setExchangeProducts([]);
-      }
-    };
-
-    void loadProducts();
-    return () => {
-      cancelled = true;
-    };
-  }, [symbol]);
-
   const profileRec = asRecord(profile) ?? {};
   const profileInfo = asRecord(profileRec.profile) ?? {};
   const profileRow = asRecord(profileRec.record) ?? profileRec;
+  const companyProfile = asRecord(profileRec.company_profile) ?? {};
+  const classification = asRecord(profileRec.classification) ?? {};
+  const keyStats = asRecord(profileRec.key_stats) ?? {};
 
-  const name = pickString(profileRow, ["name"]) || pickString(profileInfo, ["name"]) || symbol.toUpperCase();
-  const ticker = pickString(profileRow, ["ticker", "symbol"]) || pickString(profileInfo, ["ticker", "symbol"]) || symbol.toUpperCase();
+  const name = pickString(profileRow, ["name"]) || pickString(profileInfo, ["name"]) || pickString(companyProfile, ["name"]) || symbol.toUpperCase();
+  const ticker = pickString(profileRow, ["ticker", "symbol"]) || pickString(profileInfo, ["ticker", "symbol"]) || pickString(companyProfile, ["symbol"]) || symbol.toUpperCase();
   const exchange = pickString(profileRow, ["exchange"]) || pickString(profileInfo, ["exchange"]) || "NSE";
   const selectedProduct = exchangeProducts.find((item) => item.instrumentId === resolvedInstrumentId) ?? null;
   const displayExchange = selectedProduct?.exchange || exchange;
@@ -534,29 +597,46 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const pctChange = priceChangePct ?? (prevClose !== 0 ? (absChange / prevClose) * 100 : 0);
   const currencyCode = pickString(profileRow, ["currency"]) || pickString(profileInfo, ["currency"]) || "INR";
 
-  const marketCap = pickNumber(profileRow, ["market_cap", "marketCapitalization"]) ?? pickNumber(profileInfo, ["market_cap"]);
+  const marketCap = pickNumber(profileRow, ["market_cap", "marketCapitalization"]) ??
+    pickNumber(profileInfo, ["market_cap"]) ??
+    pickNumber(keyStats, ["market_cap", "marketCapitalization"]);
   const epsTtm = (() => {
     const metric = asRecord(ratios[0]?.metric ?? ratios[0]?.metrics) ?? {};
-    return pickNumber(metric, ["epsTTM", "eps_ttm", "eps"]);
+    return pickNumber(metric, ["epsTTM", "eps_ttm", "eps"]) ??
+      pickNumber(keyStats, ["eps_ttm", "epsTTM"]);
   })();
   const peTtm = (() => {
     const metric = asRecord(ratios[0]?.metric ?? ratios[0]?.metrics) ?? {};
-    return pickNumber(metric, ["peTTM", "pe_ttm", "peRatio", "pe"]);
+    return pickNumber(metric, ["peTTM", "pe_ttm", "peRatio", "pe"]) ??
+      pickNumber(keyStats, ["pe_ttm", "peTTM"]);
   })();
   const dividendYield = (() => {
     const metric = asRecord(ratios[0]?.metric ?? ratios[0]?.metrics) ?? {};
     return pickNumber(metric, ["currentDividendYieldTTM", "dividendYieldIndicatedAnnual", "dividend_yield"]);
   })();
 
-  const sector = pickString(profileInfo, ["sector"]) || pickString(profileRow, ["gsector", "sector"]);
-  const industry = pickString(profileInfo, ["industry"]) || pickString(profileRow, ["finnhubIndustry", "industry"]);
-  const ceo = pickString(profileRow, ["ceo"]) || pickString(profileInfo, ["ceo"]);
-  const headquarters = pickString(profileRow, ["headquarters", "city"]) || pickString(profileInfo, ["city"]);
-  const founded = pickString(profileRow, ["founded"]) || pickString(profileInfo, ["founded"]);
-  const ipoDate = pickString(profileRow, ["ipoDate"]) || pickString(profileInfo, ["ipo_date"]);
-  const website = pickString(profileRow, ["weburl"]) || pickString(profileInfo, ["website"]);
-  const isin = pickString(profileRow, ["isin"]) || pickString(profileInfo, ["isin"]);
-  const description = pickString(profileRow, ["description", "business_summary"]) || pickString(profileInfo, ["description"]);
+  const sector = pickString(profileInfo, ["sector"]) ||
+    pickString(profileRow, ["gsector", "sector"]) ||
+    pickString(classification, ["sector", "macro"]);
+  const industry = pickString(profileInfo, ["industry"]) ||
+    pickString(profileRow, ["finnhubIndustry", "industry"]) ||
+    pickString(classification, ["industry", "basic_industry"]);
+  const ceo = pickString(profileRow, ["ceo"]) || pickString(profileInfo, ["ceo"]) || pickString(companyProfile, ["ceo"]);
+  const headquarters = pickString(profileRow, ["headquarters", "city"]) ||
+    pickString(profileInfo, ["city"]) ||
+    pickString(companyProfile, ["headquarters"]);
+  const founded = pickString(profileRow, ["founded"]) || pickString(profileInfo, ["founded"]) || pickString(companyProfile, ["founded"]);
+  const ipoDate = pickString(profileRow, ["ipoDate"]) ||
+    pickString(profileInfo, ["ipo_date"]) ||
+    pickString(companyProfile, ["ipo_date", "listing_date"]);
+  const website = pickString(profileRow, ["weburl"]) || pickString(profileInfo, ["website"]) || pickString(companyProfile, ["website"]);
+  const isin = pickString(profileRow, ["isin"]) ||
+    pickString(profileInfo, ["isin"]) ||
+    pickString(companyProfile, ["isin"]) ||
+    pickString(profileRec, ["instrument_id", "_id"]);
+  const description = pickString(profileRow, ["description", "business_summary"]) ||
+    pickString(profileInfo, ["description"]) ||
+    pickString(profileRec, ["business_summary"]);
 
   const latestEarnings = earnings[0] ?? {};
   const nextReportDate = pickString(latestEarnings, ["reportDate", "report_date", "date", "fiscalDateEnding"]);
@@ -568,7 +648,8 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const revenueFy = pickNumber(latestEarnings, ["revenue", "totalRevenue", "revenueFY"]) ??
     pickNumber(financials[0] ?? {}, ["revenue", "total_revenue", "sales"]);
   const sharesFloat = pickNumber(profileRow, ["free_float", "shares_float", "sharesFloat"]) ??
-    pickNumber(profileInfo, ["free_float", "shares_float"]);
+    pickNumber(profileInfo, ["free_float", "shares_float"]) ??
+    pickNumber(companyProfile, ["shares_outstanding"]);
   const beta1y = (() => {
     const metric = asRecord(ratios[0]?.metric ?? ratios[0]?.metrics) ?? {};
     return pickNumber(metric, ["beta", "beta1Y", "beta_1y"]);
@@ -702,6 +783,24 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   }).join(" ");
   const badgeClasses = absChange >= 0 ? "text-[#009f8f]" : "text-[#d14d60]";
   const chartStroke = absChange >= 0 ? "#009f8f" : "#d14d60";
+  const isDark = theme === "dark";
+  const productToggleClass = isDark
+    ? "inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#141f32] px-3 py-1.5 text-(--text) hover:bg-[#1a2940]"
+    : "inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#f3f3f3] px-3 py-1.5 text-(--text) hover:bg-[#ebebeb]";
+  const actionButtonClass = isDark
+    ? "rounded-md border border-(--border) bg-[#1b2940] px-3 py-1.5 text-[0.9rem] font-semibold leading-none text-(--text-muted)"
+    : "rounded-md border border-(--border) bg-[#ededed] px-3 py-1.5 text-[0.9rem] font-semibold leading-none text-(--text-muted)";
+  const liveButtonClass = isDark
+    ? "rounded-md border border-[#2c6f73] bg-[#153a3d] px-3 py-1.5 text-[0.9rem] leading-none text-[#7cd9d0]"
+    : "rounded-md border border-[#b6e3e1] bg-[#cceeee] px-3 py-1.5 text-[0.9rem] leading-none text-[#0f6f71]";
+  const productsPopupClass = isDark
+    ? "absolute left-0 top-full z-30 mt-2 w-[min(460px,calc(100vw-2.5rem))] rounded-xl border border-(--border) bg-[#101927] p-3 shadow-[0_10px_30px_rgba(0,0,0,0.45)] sm:p-4"
+    : "absolute left-0 top-full z-30 mt-2 w-[min(460px,calc(100vw-2.5rem))] rounded-xl border border-(--border) bg-[#f5f5f5] p-3 shadow-[0_10px_30px_rgba(0,0,0,0.12)] sm:p-4";
+  const productsHeadClass = isDark ? "sticky top-0 bg-[#101927]" : "sticky top-0 bg-[#f5f5f5]";
+  const selectedRowClass = isDark ? "bg-[#203656] text-white" : "bg-[#27282b] text-white";
+  const sourceBadgeClass = isDark
+    ? "inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#233653] text-[0.55rem] font-semibold text-[#a9c7ff]"
+    : "inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#d8d8d8] text-[0.55rem] font-semibold text-[#3d3d3d]";
 
   return (
     <div className="page-stack px-0 pb-6">
@@ -723,7 +822,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                 <button
                   type="button"
                   onClick={() => setShowProductsDropdown((prev) => !prev)}
-                  className="inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#f3f3f3] px-3 py-1.5 text-(--text) hover:bg-[#ebebeb]"
+                  className={productToggleClass}
                   aria-expanded={showProductsDropdown}
                   aria-label="Toggle products dropdown"
                 >
@@ -736,20 +835,20 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                 </button>
                 <button
                   type="button"
-                  className="rounded-md border border-(--border) bg-[#ededed] px-3 py-1.5 text-[0.9rem] font-semibold leading-none text-(--text-muted)"
+                  className={actionButtonClass}
                   aria-label="Actions"
                 >
                   -
                 </button>
                 <button
                   type="button"
-                  className="rounded-md border border-[#b6e3e1] bg-[#cceeee] px-3 py-1.5 text-[0.9rem] leading-none text-[#0f6f71]"
+                  className={liveButtonClass}
                   aria-label="Live updates"
                 >
                   &#9819;
                 </button>
                 {showProductsDropdown ? (
-                  <div className="absolute left-0 top-full z-30 mt-2 w-[min(460px,calc(100vw-2.5rem))] rounded-xl border border-(--border) bg-[#f5f5f5] p-3 shadow-[0_10px_30px_rgba(0,0,0,0.12)] sm:p-4">
+                  <div className={productsPopupClass}>
                     <div className="text-[1.1rem] font-semibold text-(--text)">Products</div>
                     <div className="mt-2 flex items-center gap-6 border-b border-(--border) text-[0.95rem]">
                       <button type="button" className="border-b-2 border-(--text) pb-1.5 font-medium text-(--text)">
@@ -761,7 +860,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                     </div>
                     <div className="mt-2 max-h-[500px] overflow-y-auto pr-1">
                       <table className="min-w-full text-left">
-                        <thead className="sticky top-0 bg-[#f5f5f5]">
+                        <thead className={productsHeadClass}>
                           <tr className="text-[0.76rem] text-(--text-muted)">
                             <th className="px-2 py-2 font-medium">Symbol</th>
                             <th className="px-2 py-2 font-medium">ISIN</th>
@@ -772,7 +871,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                           {(exchangeProducts.length > 0 ? exchangeProducts : [{ instrumentId: "", symbol: ticker, isin, exchange: displayExchange, source: displayExchange, currency: currencyCode }]).map((row) => {
                             const isSelected = Boolean(row.instrumentId) && row.instrumentId === resolvedInstrumentId;
                             return (
-                              <tr key={`${row.instrumentId || row.symbol}-${row.exchange}`} className={isSelected ? "bg-[#27282b] text-white" : "text-(--text)"}>
+                              <tr key={`${row.instrumentId || row.symbol}-${row.exchange}`} className={isSelected ? selectedRowClass : "text-(--text)"}>
                                 <td className="px-2 py-2 text-[0.9rem]">
                                   <span className={isSelected ? "font-semibold text-white" : "font-semibold"}>{row.symbol || ticker}</span>
                                   <span className={isSelected ? "ml-1 text-[0.72rem] text-white/70" : "ml-1 text-[0.72rem] text-(--text-muted)"}>{row.currency || currencyCode}</span>
@@ -780,7 +879,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                                 <td className={isSelected ? "px-2 py-2 text-[0.9rem] text-white" : "px-2 py-2 text-[0.9rem]"}>{row.isin || "--"}</td>
                                 <td className="px-2 py-2 text-[0.9rem]">
                                   <span className="inline-flex items-center gap-2">
-                                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#d8d8d8] text-[0.55rem] font-semibold text-[#3d3d3d]">
+                                    <span className={sourceBadgeClass}>
                                       {(row.source || row.exchange || "--").slice(0, 2)}
                                     </span>
                                     <span className={isSelected ? "text-white" : ""}>{row.source || row.exchange || "--"}</span>
@@ -1120,7 +1219,3 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     </div>
   );
 }
-
-
-
-

@@ -283,81 +283,82 @@ func (s *SearchEngine) postgresPool() (*pgxpool.Pool, error) {
 }
 
 func (s *SearchEngine) Search(ctx context.Context, rawQuery string, limit int, offset int) (map[string]any, error) {
-	qRaw := strings.TrimSpace(rawQuery)
-	if qRaw == "" {
-		return nil, errors.New("q is required")
-	}
-	qNorm := normalizeQuery(qRaw)
+    qRaw := strings.TrimSpace(rawQuery)
+    if qRaw == "" {
+        return nil, errors.New("q is required")
+    }
+    qNorm := normalizeQuery(qRaw)
 
-	if limit <= 0 {
-		limit = 20
-	}
-	if limit > 100 {
-		limit = 100
-	}
-	if offset < 0 {
-		offset = 0
-	}
+    if limit <= 0 {
+        limit = 20
+    }
+    if limit > 100 {
+        limit = 100
+    }
+    if offset < 0 {
+        offset = 0
+    }
 
-	// Warm bloom asynchronously; never block the first request.
-	s.bloomOnce.Do(func() {
-		bloomCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		go func() {
-			defer cancel()
-			s.loadBloom(bloomCtx)
-		}()
-	})
+    // Warm bloom asynchronously; never block the first request.
+    s.bloomOnce.Do(func() {
+        bloomCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+        go func() {
+            defer cancel()
+            s.loadBloom(bloomCtx)
+        }()
+    })
 
-	bf := s.currentBloom()
-	if s.shouldUseBloom(qNorm) && bf != nil && !bf.Test(qNorm) {
-		if len(qNorm) > 3 && !isLikelySymbolQuery(qRaw) {
-			return map[string]any{
-				"source":  "postgres",
-				"cache":   "bloom_skip",
-				"query":   qRaw,
-				"count":   0,
-				"hasMore": false,
-				"limit":   limit,
-				"offset":  offset,
-				"results": []map[string]any{},
-			}, nil
-		}
-	}
+    bf := s.currentBloom()
+    if s.shouldUseBloom(qNorm) && bf != nil && !bf.Test(qNorm) {
+        if len(qNorm) > 3 && !isLikelySymbolQuery(qRaw) {
+            return map[string]any{
+                "source":  "postgres",
+                "cache":   "bloom_skip",
+                "query":   qRaw,
+                "count":   0,
+                "hasMore": false,
+                "limit":   limit,
+                "offset":  offset,
+                "results": []map[string]any{},
+            }, nil
+        }
+    }
 
-	cacheKey := s.searchCacheKey(qNorm, limit, offset)
-	if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
-		cachedCopy := make(map[string]any, len(cached)+1)
-		for k, v := range cached {
-			cachedCopy[k] = v
-		}
-		cachedCopy["cache"] = "hit"
-		return cachedCopy, nil
-	}
+    cacheKey := s.searchCacheKey(qNorm, limit, offset)
+    if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
+        cachedCopy := make(map[string]any, len(cached)+1)
+        for k, v := range cached {
+            cachedCopy[k] = v
+        }
+        cachedCopy["cache"] = "hit"
+        return cachedCopy, nil
+    }
 
-	rows, hasMore, err := s.searchSecurityMasterPostgres(ctx, qRaw, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("postgres search failed: %w", err)
-	}
+    rows, hasMore, err := s.searchSecurityMasterPostgres(ctx, qRaw, limit, offset)
+    if err != nil {
+        return nil, fmt.Errorf("postgres search failed: %w", err)
+    }
 
-	trendingScores := s.fetchTrendingScores(ctx, rows)
-	rows = rankSearchResults(qNorm, rows, trendingScores, s.cfg.TrendingWeight)
-	s.bumpTrendingQuery(ctx, qRaw, rows)
+    if len(rows) > 1 {
+        trendingScores := s.fetchTrendingScores(ctx, rows)
+        rows = rankSearchResults(qNorm, rows, trendingScores, s.cfg.TrendingWeight)
+    }
+    s.bumpTrendingQuery(ctx, qRaw, rows)
 
-	response := map[string]any{
-		"source":  "postgres",
-		"cache":   "miss",
-		"query":   qRaw,
-		"count":   len(rows),
-		"hasMore": hasMore,
-		"limit":   limit,
-		"offset":  offset,
-		"results": rows,
-	}
+    response := map[string]any{
+        "source":  "postgres",
+        "cache":   "miss",
+        "query":   qRaw,
+        "count":   len(rows),
+        "hasMore": hasMore,
+        "limit":   limit,
+        "offset":  offset,
+        "results": rows,
+    }
 
-	s.setSearchCache(ctx, cacheKey, response, s.cacheTTLForSearch(qNorm, rows))
-	return response, nil
+    s.setSearchCache(ctx, cacheKey, response, s.cacheTTLForSearch(qNorm, rows))
+    return response, nil
 }
-
 func isSafeIdentifier(identifier string) bool {
 	identifier = strings.TrimSpace(identifier)
 	if identifier == "" {
@@ -694,164 +695,150 @@ func minInt(a, b int) int {
 }
 
 func (s *SearchEngine) Suggest(ctx context.Context, rawQuery string, limit int) (map[string]any, error) {
-	qRaw := strings.TrimSpace(rawQuery)
-	if qRaw == "" {
-		return nil, errors.New("q is required")
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	if limit > 20 {
-		limit = 20
-	}
+    qRaw := strings.TrimSpace(rawQuery)
+    if qRaw == "" {
+        return nil, errors.New("q is required")
+    }
+    if limit <= 0 {
+        limit = 10
+    }
+    if limit > 20 {
+        limit = 20
+    }
 
-	qNorm := normalizeQuery(qRaw)
-	cacheKey := s.suggestionCacheKey(qNorm, limit)
-	if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
-		cachedCopy := make(map[string]any, len(cached)+1)
-		for k, v := range cached {
-			cachedCopy[k] = v
-		}
-		cachedCopy["cache"] = "hit"
-		return cachedCopy, nil
-	}
+    qNorm := normalizeQuery(qRaw)
+    cacheKey := s.suggestionCacheKey(qNorm, limit)
+    if cached, ok := s.getSearchCache(ctx, cacheKey); ok {
+        cachedCopy := make(map[string]any, len(cached)+1)
+        for k, v := range cached {
+            cachedCopy[k] = v
+        }
+        cachedCopy["cache"] = "hit"
+        return cachedCopy, nil
+    }
 
-	rows, err := s.searchSecurityMasterPostgresSuggest(ctx, qRaw, limit)
-	if err != nil {
-		return nil, fmt.Errorf("postgres suggest failed: %w", err)
-	}
+    rows, err := s.searchSecurityMasterPostgresSuggest(ctx, qRaw, limit)
+    if err != nil {
+        return nil, fmt.Errorf("postgres suggest failed: %w", err)
+    }
 
-	results := rankSearchResults(qNorm, rows, nil, 0)
-	if results == nil {
-		results = []map[string]any{}
-	}
+    results := rows
+    if results == nil {
+        results = []map[string]any{}
+    }
 
-	payload := map[string]any{
-		"source":  "postgres",
-		"cache":   "miss",
-		"query":   qRaw,
-		"count":   len(results),
-		"hasMore": false,
-		"limit":   limit,
-		"results": results,
-	}
+    payload := map[string]any{
+        "source":  "postgres",
+        "cache":   "miss",
+        "query":   qRaw,
+        "count":   len(results),
+        "hasMore": false,
+        "limit":   limit,
+        "results": results,
+    }
 
-	s.setSearchCache(ctx, cacheKey, payload, s.cfg.SuggestionCacheTTL)
-	return payload, nil
+    s.setSearchCache(ctx, cacheKey, payload, s.cfg.SuggestionCacheTTL)
+    return payload, nil
 }
-
-
 func (s *SearchEngine) searchSecurityMasterPostgresSuggest(ctx context.Context, q string, limit int) ([]map[string]any, error) {
-	pool, err := s.postgresPool()
-	if err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	if limit > 20 {
-		limit = 20
-	}
+    pool, err := s.postgresPool()
+    if err != nil {
+        return nil, err
+    }
+    if limit <= 0 {
+        limit = 10
+    }
+    if limit > 20 {
+        limit = 20
+    }
 
-	sql := `SELECT
-	i.instrument_id,
-	i.symbol,
-	COALESCE(i.name, '') AS name,
-	COALESCE(i.asset_class, '') AS type,
-	COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
-	COALESCE(ex.currency, '') AS currency,
-	COALESCE(i.country, ex.country, '') AS country,
-	COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
-	'' AS industry,
-	COALESCE(ii.isin, '') AS isin,
-	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
+    sql := `SELECT
+    i.instrument_id,
+    i.symbol,
+    COALESCE(i.name, '') AS name,
+    COALESCE(i.asset_class, '') AS type,
+    upper(trim(COALESCE(i.market, ''))) AS exchange,
+    '' AS currency,
+    COALESCE(i.country, '') AS country,
+    COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
+    '' AS industry,
+    COALESCE(ii.isin, '') AS isin,
+    COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
 FROM instruments i
 LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
-LEFT JOIN exchanges ex ON upper(trim(ex.exchange_id)) = upper(trim(i.market)) OR upper(trim(ex.mic)) = upper(trim(i.market))
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
-LEFT JOIN LATERAL (
-	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
-	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
-	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
-	ORDER BY
-		CASE
-			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
-			ELSE 1
-		END
-	LIMIT 1
-) il ON TRUE
 WHERE i.active = TRUE
 AND (
-	LOWER(i.symbol) = LOWER($1)
-	OR i.symbol ILIKE $1 || '%'
-	OR LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%'
-	OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
-	OR UPPER(i.instrument_id) = UPPER($1)
+    LOWER(i.symbol) = LOWER($1)
+    OR i.symbol ILIKE $1 || '%'
+    OR LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%'
+    OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
+    OR UPPER(i.instrument_id) = UPPER($1)
 )
 ORDER BY
-	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
-	CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
-	CASE WHEN LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
-	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) DESC,
-	i.symbol ASC
+    CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
+    CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
+    CASE WHEN LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
+    COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) DESC,
+    i.symbol ASC
 LIMIT $2`
 
-	rows, err := pool.Query(ctx, sql, q, limit)
-	if err != nil {
-		return nil, fmt.Errorf("postgres suggest query failed: %w", err)
-	}
-	defer rows.Close()
+    rows, err := pool.Query(ctx, sql, q, limit)
+    if err != nil {
+        return nil, fmt.Errorf("postgres suggest query failed: %w", err)
+    }
+    defer rows.Close()
 
-	out := make([]map[string]any, 0, limit)
-	for rows.Next() {
-		var (
-			instrumentID string
-			symbol       string
-			name         string
-			typeName     string
-			exchange     string
-			currency     string
-			country      string
-			sector       string
-			industry     string
-			isin         string
-			marketCap    float64
-		)
-		if err := rows.Scan(
-			&instrumentID,
-			&symbol,
-			&name,
-			&typeName,
-			&exchange,
-			&currency,
-			&country,
-			&sector,
-			&industry,
-			&isin,
-			&marketCap,
-		); err != nil {
-			return nil, fmt.Errorf("postgres suggest scan failed: %w", err)
-		}
+    out := make([]map[string]any, 0, limit)
+    for rows.Next() {
+        var (
+            instrumentID string
+            symbol       string
+            name         string
+            typeName     string
+            exchange     string
+            currency     string
+            country      string
+            sector       string
+            industry     string
+            isin         string
+            marketCap    float64
+        )
+        if err := rows.Scan(
+            &instrumentID,
+            &symbol,
+            &name,
+            &typeName,
+            &exchange,
+            &currency,
+            &country,
+            &sector,
+            &industry,
+            &isin,
+            &marketCap,
+        ); err != nil {
+            return nil, fmt.Errorf("postgres suggest scan failed: %w", err)
+        }
 
-		out = append(out, map[string]any{
-			"instrument_id": instrumentID,
-			"symbol":        symbol,
-			"name":          name,
-			"type":          typeName,
-			"exchange":      exchange,
-			"currency":      currency,
-			"country":       country,
-			"sector":        sector,
-			"industry":      industry,
-			"isin":          isin,
-			"market_cap":    marketCap,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("postgres suggest rows error: %w", err)
-	}
+        out = append(out, map[string]any{
+            "instrument_id": instrumentID,
+            "symbol":        symbol,
+            "name":          name,
+            "type":          typeName,
+            "exchange":      exchange,
+            "currency":      currency,
+            "country":       country,
+            "sector":        sector,
+            "industry":      industry,
+            "isin":          isin,
+            "market_cap":    marketCap,
+        })
+    }
+    if err := rows.Err(); err != nil {
+        return nil, fmt.Errorf("postgres suggest rows error: %w", err)
+    }
 
-	return out, nil
+    return out, nil
 }
 func (s *SearchEngine) suggestionCacheKey(normalizedQuery string, limit int) string {
 	return fmt.Sprintf("search:suggest:v1:%s:%d", normalizedQuery, limit)
@@ -1096,9 +1083,21 @@ func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter Instrumen
 	if err != nil {
 		return nil, err
 	}
-	total, err := s.countInstrumentsIntradayPostgres(ctx, normalizedFilter)
-	if err != nil {
-		return nil, err
+
+	exactInstrumentFastPath := strings.TrimSpace(normalizedFilter.InstrumentID) != "" &&
+		strings.TrimSpace(normalizedFilter.Symbol) == "" &&
+		strings.TrimSpace(normalizedFilter.Query) == "" &&
+		normalizedFilter.Offset == 0 &&
+		normalizedFilter.Limit <= 1
+
+	total := 0
+	if exactInstrumentFastPath {
+		total = len(rows)
+	} else {
+		total, err = s.countInstrumentsIntradayPostgres(ctx, normalizedFilter)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	interval := strings.TrimSpace(filter.Interval)
@@ -1130,226 +1129,353 @@ func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter Instrumen
 }
 
 func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, filter InstrumentsIntradayFilter) ([]map[string]any, error) {
-	pool, err := s.postgresPool()
-	if err != nil {
-		return nil, err
-	}
+    pool, err := s.postgresPool()
+    if err != nil {
+        return nil, err
+    }
 
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	if limit > 100 {
-		limit = 100
-	}
-	offset := filter.Offset
-	if offset < 0 {
-		offset = 0
-	}
+    limit := filter.Limit
+    if limit <= 0 {
+        limit = 20
+    }
+    if limit > 100 {
+        limit = 100
+    }
+    offset := filter.Offset
+    if offset < 0 {
+        offset = 0
+    }
 
-	instrumentID := strings.TrimSpace(filter.InstrumentID)
-	symbol := strings.TrimSpace(filter.Symbol)
-	exchange := strings.TrimSpace(filter.Exchange)
-	country := strings.TrimSpace(filter.Country)
-	query := strings.TrimSpace(filter.Query)
-	interval := strings.TrimSpace(filter.Interval)
+    instrumentID := strings.TrimSpace(filter.InstrumentID)
+    symbol := strings.TrimSpace(filter.Symbol)
+    exchange := strings.TrimSpace(filter.Exchange)
+    country := strings.TrimSpace(filter.Country)
+    query := strings.TrimSpace(filter.Query)
+    interval := strings.TrimSpace(filter.Interval)
 
-	sql := `SELECT
-	i.instrument_id,
-	i.symbol,
-	COALESCE(i.name, '') AS name,
-	COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
-	COALESCE(i.market, '') AS market,
-	COALESCE(i.country, '') AS country,
-	COALESCE(i.asset_class, '') AS asset_class,
-	COALESCE(i.security_type, '') AS security_type,
-	i.active,
-	i.updated_at,
-	COALESCE(
-		NULLIF(ls.prices->>'lastPrice', '')::double precision,
-		p.close::double precision,
-		d.close::double precision
-	) AS value,
-	COALESCE(
-		NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
-		d.change_abs::double precision,
-		COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-			- COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
-	) AS change_abs,
-	COALESCE(
-		NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
-		d.change_pct::double precision,
-		CASE
-			WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
-			THEN (
-				(
-					COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-					- COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
-				)
-				/ COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
-			) * 100
-			ELSE NULL
-		END
-	) AS change_pct,
-	COALESCE(NULLIF(ls.prices->>'open', '')::double precision, p.open::double precision, d.open::double precision) AS open,
-	COALESCE(NULLIF(ls.prices->>'high', '')::double precision, p.high::double precision, d.high::double precision) AS high,
-	COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
-	COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
+    exactInstrumentFastPath := instrumentID != "" && symbol == "" && query == "" && offset == 0 && limit <= 1
+    if exactInstrumentFastPath {
+        fastSQL := `SELECT
+    i.instrument_id,
+    i.symbol,
+    COALESCE(i.name, '') AS name,
+    upper(trim(COALESCE(i.market, ''))) AS exchange,
+    COALESCE(i.market, '') AS market,
+    COALESCE(i.country, '') AS country,
+    COALESCE(i.asset_class, '') AS asset_class,
+    COALESCE(i.security_type, '') AS security_type,
+    i.active,
+    i.updated_at,
+    COALESCE(
+        NULLIF(ls.prices->>'lastPrice', '')::double precision,
+        p.close::double precision,
+        d.close::double precision
+    ) AS value,
+    COALESCE(
+        NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+        d.change_abs::double precision,
+        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+            - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+    ) AS change_abs,
+    COALESCE(
+        NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+        d.change_pct::double precision,
+        CASE
+            WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+            THEN (
+                (
+                    COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+                    - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                )
+                / COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+            ) * 100
+            ELSE NULL
+        END
+    ) AS change_pct,
+    COALESCE(NULLIF(ls.prices->>'open', '')::double precision, p.open::double precision, d.open::double precision) AS open,
+    COALESCE(NULLIF(ls.prices->>'high', '')::double precision, p.high::double precision, d.high::double precision) AS high,
+    COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
+    COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
+FROM instruments i
+LEFT JOIN LATERAL (
+    SELECT p.*
+    FROM intraday_candles p
+    WHERE p.instrument_id = i.instrument_id
+      AND ($5 = '' OR p.interval = $5)
+    ORDER BY p.candle_start DESC
+    LIMIT 1
+) p ON TRUE
+LEFT JOIN LATERAL (
+    SELECT d.*
+    FROM daily_candles d
+    WHERE d.instrument_id = i.instrument_id
+    ORDER BY d.trade_date DESC
+    LIMIT 1
+) d ON TRUE
+LEFT JOIN live_snapshot ls ON ls.instrument_id = i.instrument_id
+WHERE upper(i.instrument_id) = upper($1)
+  AND (NOT $2 OR i.active = TRUE)
+  AND ($3 = '' OR upper(trim(COALESCE(i.market, ''))) = upper($3))
+  AND ($4 = '' OR upper(i.country) = upper($4) OR i.country ILIKE '%' || $4 || '%')
+ORDER BY COALESCE(p.candle_start, i.updated_at) DESC, i.updated_at DESC
+LIMIT 1`
+
+        rows, err := pool.Query(ctx, fastSQL, instrumentID, filter.ActiveOnly, exchange, country, interval)
+        if err != nil {
+            return nil, fmt.Errorf("postgres query failed: %w", err)
+        }
+        defer rows.Close()
+
+        out := make([]map[string]any, 0, 1)
+        for rows.Next() {
+            var (
+                rowInstrumentID string
+                rowSymbol       string
+                rowName         string
+                rowExchange     string
+                rowMarket       string
+                rowCountry      string
+                rowAssetClass   string
+                rowSecurityType string
+                rowActive       bool
+                rowUpdatedAt    time.Time
+                value           *float64
+                changeAbs       *float64
+                changePct       *float64
+                open            *float64
+                high            *float64
+                low             *float64
+                prev            *float64
+            )
+            if err := rows.Scan(
+                &rowInstrumentID, &rowSymbol, &rowName, &rowExchange, &rowMarket, &rowCountry, &rowAssetClass, &rowSecurityType,
+                &rowActive, &rowUpdatedAt, &value, &changeAbs, &changePct, &open, &high, &low, &prev,
+            ); err != nil {
+                return nil, fmt.Errorf("postgres scan failed: %w", err)
+            }
+            out = append(out, map[string]any{
+                "instrument_id": rowInstrumentID,
+                "symbol":        rowSymbol,
+                "name":          rowName,
+                "exchange":      rowExchange,
+                "market":        rowMarket,
+                "country":       rowCountry,
+                "asset_class":   rowAssetClass,
+                "security_type": rowSecurityType,
+                "active":        rowActive,
+                "updated_at":    rowUpdatedAt.UTC().Format(time.RFC3339),
+                "price": map[string]any{
+                    "value":      value,
+                    "change":     changeAbs,
+                    "change_pct": changePct,
+                    "open":       open,
+                    "high":       high,
+                    "low":        low,
+                    "prev":       prev,
+                },
+            })
+        }
+        if err := rows.Err(); err != nil {
+            return nil, fmt.Errorf("postgres rows error: %w", err)
+        }
+        return out, nil
+    }
+
+    sql := `SELECT
+    i.instrument_id,
+    i.symbol,
+    COALESCE(i.name, '') AS name,
+    COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
+    COALESCE(i.market, '') AS market,
+    COALESCE(i.country, '') AS country,
+    COALESCE(i.asset_class, '') AS asset_class,
+    COALESCE(i.security_type, '') AS security_type,
+    i.active,
+    i.updated_at,
+    COALESCE(
+        NULLIF(ls.prices->>'lastPrice', '')::double precision,
+        p.close::double precision,
+        d.close::double precision
+    ) AS value,
+    COALESCE(
+        NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+        d.change_abs::double precision,
+        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+            - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+    ) AS change_abs,
+    COALESCE(
+        NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+        d.change_pct::double precision,
+        CASE
+            WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+            THEN (
+                (
+                    COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+                    - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                )
+                / COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+            ) * 100
+            ELSE NULL
+        END
+    ) AS change_pct,
+    COALESCE(NULLIF(ls.prices->>'open', '')::double precision, p.open::double precision, d.open::double precision) AS open,
+    COALESCE(NULLIF(ls.prices->>'high', '')::double precision, p.high::double precision, d.high::double precision) AS high,
+    COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
+    COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
 FROM instruments i
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
 LEFT JOIN LATERAL (
-	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
-	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
-	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
-	ORDER BY
-		CASE
-			WHEN upper(trim(COALESCE(li->>'exchange', ''))) = upper($4) THEN 0
-			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 1
-			ELSE 2
-		END
-	LIMIT 1
+    SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
+    FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
+    WHERE trim(COALESCE(li->>'exchange', '')) <> ''
+    ORDER BY
+        CASE
+            WHEN upper(trim(COALESCE(li->>'exchange', ''))) = upper($4) THEN 0
+            WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 1
+            ELSE 2
+        END
+    LIMIT 1
 ) il ON TRUE
 LEFT JOIN LATERAL (
-	SELECT p.*
-	FROM intraday_candles p
-	WHERE p.instrument_id = i.instrument_id
-	  AND ($1 = '' OR p.interval = $1)
-	ORDER BY p.candle_start DESC
-	LIMIT 1
+    SELECT p.*
+    FROM intraday_candles p
+    WHERE p.instrument_id = i.instrument_id
+      AND ($1 = '' OR p.interval = $1)
+    ORDER BY p.candle_start DESC
+    LIMIT 1
 ) p ON TRUE
 LEFT JOIN LATERAL (
-	SELECT d.*
-	FROM daily_candles d
-	WHERE d.instrument_id = i.instrument_id
-	ORDER BY d.trade_date DESC
-	LIMIT 1
+    SELECT d.*
+    FROM daily_candles d
+    WHERE d.instrument_id = i.instrument_id
+    ORDER BY d.trade_date DESC
+    LIMIT 1
 ) d ON TRUE
 LEFT JOIN live_snapshot ls ON ls.instrument_id = i.instrument_id
 WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
-	AND ($3 = '' OR upper(i.symbol) = upper($3))
-	AND (
-		$4 = ''
-		OR (
-			position(',' in $4) > 0
-			AND (
-				upper(trim(COALESCE(i.market, ''))) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*'))
-				OR EXISTS (
-					SELECT 1
-					FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
-					WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*'))
-				)
-			)
-		)
-		OR (
-			position(',' in $4) = 0
-			AND (
-				upper(trim(COALESCE(i.market, ''))) = upper($4)
-				OR COALESCE(il.listing_exchange, '') = upper($4)
-				OR EXISTS (
-					SELECT 1
-					FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
-					WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = upper($4)
-				)
-			)
-		)
-	)
-	AND (
-		$5 = ''
-		OR (position(',' in $5) > 0 AND upper(i.country) = ANY(regexp_split_to_array(upper($5), '\\s*,\\s*')))
-		OR (position(',' in $5) = 0 AND i.country ILIKE '%' || $5 || '%')
-	)
-	AND (
-		$6 = ''
-		OR i.symbol ILIKE '%' || $6 || '%'
-		OR COALESCE(i.name, '') ILIKE '%' || $6 || '%'
-		OR i.instrument_id ILIKE '%' || $6 || '%'
-		OR COALESCE(il.listing_exchange, '') ILIKE '%' || $6 || '%'
-		OR COALESCE(i.market, '') ILIKE '%' || $6 || '%'
-		OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
-	)
-	AND (NOT $7 OR i.active = TRUE)
+    AND ($3 = '' OR upper(i.symbol) = upper($3))
+    AND (
+        $4 = ''
+        OR (
+            position(',' in $4) > 0
+            AND (
+                upper(trim(COALESCE(i.market, ''))) = ANY(regexp_split_to_array(upper($4), '\s*,\s*'))
+                OR EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+                    WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = ANY(regexp_split_to_array(upper($4), '\s*,\s*'))
+                )
+            )
+        )
+        OR (
+            position(',' in $4) = 0
+            AND (
+                upper(trim(COALESCE(i.market, ''))) = upper($4)
+                OR COALESCE(il.listing_exchange, '') = upper($4)
+                OR EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+                    WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = upper($4)
+                )
+            )
+        )
+    )
+    AND (
+        $5 = ''
+        OR (position(',' in $5) > 0 AND upper(i.country) = ANY(regexp_split_to_array(upper($5), '\s*,\s*')))
+        OR (position(',' in $5) = 0 AND i.country ILIKE '%' || $5 || '%')
+    )
+    AND (
+        $6 = ''
+        OR i.symbol ILIKE '%' || $6 || '%'
+        OR COALESCE(i.name, '') ILIKE '%' || $6 || '%'
+        OR i.instrument_id ILIKE '%' || $6 || '%'
+        OR COALESCE(il.listing_exchange, '') ILIKE '%' || $6 || '%'
+        OR COALESCE(i.market, '') ILIKE '%' || $6 || '%'
+        OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
+    )
+    AND (NOT $7 OR i.active = TRUE)
 ORDER BY COALESCE(p.candle_start, i.updated_at) DESC, i.updated_at DESC, i.symbol ASC
 LIMIT $8 OFFSET $9`
 
-	rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("postgres query failed: %w", err)
-	}
-	defer rows.Close()
+    rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit, offset)
+    if err != nil {
+        return nil, fmt.Errorf("postgres query failed: %w", err)
+    }
+    defer rows.Close()
 
-	out := make([]map[string]any, 0, limit)
-	for rows.Next() {
-		var (
-			rowInstrumentID string
-			rowSymbol       string
-			rowName         string
-			rowExchange     string
-			rowMarket       string
-			rowCountry      string
-			rowAssetClass   string
-			rowSecurityType string
-			rowActive       bool
-			rowUpdatedAt    time.Time
-			value           *float64
-			changeAbs       *float64
-			changePct       *float64
-			open            *float64
-			high            *float64
-			low             *float64
-			prev            *float64
-		)
+    out := make([]map[string]any, 0, limit)
+    for rows.Next() {
+        var (
+            rowInstrumentID string
+            rowSymbol       string
+            rowName         string
+            rowExchange     string
+            rowMarket       string
+            rowCountry      string
+            rowAssetClass   string
+            rowSecurityType string
+            rowActive       bool
+            rowUpdatedAt    time.Time
+            value           *float64
+            changeAbs       *float64
+            changePct       *float64
+            open            *float64
+            high            *float64
+            low             *float64
+            prev            *float64
+        )
 
-		if err := rows.Scan(
-			&rowInstrumentID,
-			&rowSymbol,
-			&rowName,
-			&rowExchange,
-			&rowMarket,
-			&rowCountry,
-			&rowAssetClass,
-			&rowSecurityType,
-			&rowActive,
-			&rowUpdatedAt,
-			&value,
-			&changeAbs,
-			&changePct,
-			&open,
-			&high,
-			&low,
-			&prev,
-		); err != nil {
-			return nil, fmt.Errorf("postgres scan failed: %w", err)
-		}
+        if err := rows.Scan(
+            &rowInstrumentID,
+            &rowSymbol,
+            &rowName,
+            &rowExchange,
+            &rowMarket,
+            &rowCountry,
+            &rowAssetClass,
+            &rowSecurityType,
+            &rowActive,
+            &rowUpdatedAt,
+            &value,
+            &changeAbs,
+            &changePct,
+            &open,
+            &high,
+            &low,
+            &prev,
+        ); err != nil {
+            return nil, fmt.Errorf("postgres scan failed: %w", err)
+        }
 
-		out = append(out, map[string]any{
-			"instrument_id": rowInstrumentID,
-			"symbol":        rowSymbol,
-			"name":          rowName,
-			"exchange":      rowExchange,
-			"market":        rowMarket,
-			"country":       rowCountry,
-			"asset_class":   rowAssetClass,
-			"security_type": rowSecurityType,
-			"active":        rowActive,
-			"updated_at":    rowUpdatedAt.UTC().Format(time.RFC3339),
-			"price": map[string]any{
-				"value":      value,
-				"change":     changeAbs,
-				"change_pct": changePct,
-				"open":       open,
-				"high":       high,
-				"low":        low,
-				"prev":       prev,
-			},
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("postgres rows error: %w", err)
-	}
+        out = append(out, map[string]any{
+            "instrument_id": rowInstrumentID,
+            "symbol":        rowSymbol,
+            "name":          rowName,
+            "exchange":      rowExchange,
+            "market":        rowMarket,
+            "country":       rowCountry,
+            "asset_class":   rowAssetClass,
+            "security_type": rowSecurityType,
+            "active":        rowActive,
+            "updated_at":    rowUpdatedAt.UTC().Format(time.RFC3339),
+            "price": map[string]any{
+                "value":      value,
+                "change":     changeAbs,
+                "change_pct": changePct,
+                "open":       open,
+                "high":       high,
+                "low":        low,
+                "prev":       prev,
+            },
+        })
+    }
+    if err := rows.Err(); err != nil {
+        return nil, fmt.Errorf("postgres rows error: %w", err)
+    }
 
-	return out, nil
+    return out, nil
 }
-
 func (s *SearchEngine) countInstrumentsIntradayPostgres(ctx context.Context, filter InstrumentsIntradayFilter) (int, error) {
 	pool, err := s.postgresPool()
 	if err != nil {
@@ -1500,125 +1626,113 @@ FORMAT JSONEachRow`, s.cfg.ClickHouseDatabase, s.cfg.ClickHouseDatabase, s.cfg.C
 }
 
 func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q string, limit int, offset int) ([]map[string]any, bool, error) {
-	pool, err := s.postgresPool()
-	if err != nil {
-		return nil, false, err
-	}
+    pool, err := s.postgresPool()
+    if err != nil {
+        return nil, false, err
+    }
 
-	target := limit + 1
-	if target < 1 {
-		target = 1
-	}
+    target := limit + 1
+    if target < 1 {
+        target = 1
+    }
 
-	sql := `SELECT
-	i.instrument_id,
-	i.symbol,
-	COALESCE(i.name, '') AS name,
-	COALESCE(i.asset_class, '') AS type,
-	COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
-	COALESCE(ex.currency, '') AS currency,
-	COALESCE(i.country, ex.country, '') AS country,
-	COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
-	'' AS industry,
-	COALESCE(ii.isin, '') AS isin,
-	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
+    sql := `SELECT
+    i.instrument_id,
+    i.symbol,
+    COALESCE(i.name, '') AS name,
+    COALESCE(i.asset_class, '') AS type,
+    upper(trim(COALESCE(i.market, ''))) AS exchange,
+    '' AS currency,
+    COALESCE(i.country, '') AS country,
+    COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
+    '' AS industry,
+    COALESCE(ii.isin, '') AS isin,
+    COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
 FROM instruments i
 LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
-LEFT JOIN exchanges ex ON upper(trim(ex.exchange_id)) = upper(trim(i.market)) OR upper(trim(ex.mic)) = upper(trim(i.market))
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
-LEFT JOIN LATERAL (
-	SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
-	FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
-	WHERE trim(COALESCE(li->>'exchange', '')) <> ''
-	ORDER BY
-		CASE
-			WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
-			ELSE 1
-		END
-	LIMIT 1
-) il ON TRUE
 WHERE i.active = TRUE
 AND (
-	LOWER(i.symbol) = LOWER($1)
-	OR i.symbol ILIKE $1 || '%'
-	OR LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%'
-	OR i.symbol ILIKE '%' || $1 || '%'
-	OR COALESCE(i.name, '') ILIKE '%' || $1 || '%'
-	OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
-	OR UPPER(i.instrument_id) = UPPER($1)
+    LOWER(i.symbol) = LOWER($1)
+    OR i.symbol ILIKE $1 || '%'
+    OR LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%'
+    OR i.symbol ILIKE '%' || $1 || '%'
+    OR COALESCE(i.name, '') ILIKE '%' || $1 || '%'
+    OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
+    OR UPPER(i.instrument_id) = UPPER($1)
 )
 ORDER BY
-	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
-	CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
-	CASE WHEN LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
-	CASE WHEN i.symbol ILIKE '%' || $1 || '%' THEN 10 ELSE 0 END DESC,
-	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) DESC,
-	i.symbol ASC
+    CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
+    CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
+    CASE WHEN LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
+    CASE WHEN i.symbol ILIKE '%' || $1 || '%' THEN 10 ELSE 0 END DESC,
+    COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) DESC,
+    i.symbol ASC
 LIMIT $2 OFFSET $3`
 
-	rows, err := pool.Query(ctx, sql, q, target, offset)
-	if err != nil {
-		return nil, false, fmt.Errorf("postgres search query failed: %w", err)
-	}
-	defer rows.Close()
+    rows, err := pool.Query(ctx, sql, q, target, offset)
+    if err != nil {
+        return nil, false, fmt.Errorf("postgres search query failed: %w", err)
+    }
+    defer rows.Close()
 
-	out := make([]map[string]any, 0, target)
-	for rows.Next() {
-		var (
-			instrumentID string
-			symbol       string
-			name         string
-			typeName     string
-			exchange     string
-			currency     string
-			country      string
-			sector       string
-			industry     string
-			isin         string
-			marketCap    float64
-		)
-		if err := rows.Scan(
-			&instrumentID,
-			&symbol,
-			&name,
-			&typeName,
-			&exchange,
-			&currency,
-			&country,
-			&sector,
-			&industry,
-			&isin,
-			&marketCap,
-		); err != nil {
-			return nil, false, fmt.Errorf("postgres search scan failed: %w", err)
-		}
+    out := make([]map[string]any, 0, target)
+    for rows.Next() {
+        var (
+            instrumentID string
+            symbol       string
+            name         string
+            typeName     string
+            exchange     string
+            currency     string
+            country      string
+            sector       string
+            industry     string
+            isin         string
+            marketCap    float64
+        )
+        if err := rows.Scan(
+            &instrumentID,
+            &symbol,
+            &name,
+            &typeName,
+            &exchange,
+            &currency,
+            &country,
+            &sector,
+            &industry,
+            &isin,
+            &marketCap,
+        ); err != nil {
+            return nil, false, fmt.Errorf("postgres search scan failed: %w", err)
+        }
 
-		out = append(out, map[string]any{
-			"instrument_id": instrumentID,
-			"symbol":        symbol,
-			"name":          name,
-			"type":          typeName,
-			"exchange":      exchange,
-			"currency":      currency,
-			"country":       country,
-			"sector":        sector,
-			"industry":      industry,
-			"isin":          isin,
-			"market_cap":    marketCap,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("postgres search rows error: %w", err)
-	}
+        out = append(out, map[string]any{
+            "instrument_id": instrumentID,
+            "symbol":        symbol,
+            "name":          name,
+            "type":          typeName,
+            "exchange":      exchange,
+            "currency":      currency,
+            "country":       country,
+            "sector":        sector,
+            "industry":      industry,
+            "isin":          isin,
+            "market_cap":    marketCap,
+        })
+    }
+    if err := rows.Err(); err != nil {
+        return nil, false, fmt.Errorf("postgres search rows error: %w", err)
+    }
 
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	if out == nil {
-		out = []map[string]any{}
-	}
-	return out, hasMore, nil
+    hasMore := len(out) > limit
+    if hasMore {
+        out = out[:limit]
+    }
+    if out == nil {
+        out = []map[string]any{}
+    }
+    return out, hasMore, nil
 }
 func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(s.cfg.ClickHouseEndpoint, "/")

@@ -708,21 +708,23 @@ func normalizeETFFundamentalsRow(row map[string]any) map[string]any {
 	return out
 }
 func normalizeEquityFundamentalsRow(row map[string]any) map[string]any {
-	if row == nil {
-		return map[string]any{}
-	}
-	instrumentID := strings.TrimSpace(asString(row["instrument_id"]))
-	updatedAt := strings.TrimSpace(asString(row["updated_at"]))
-	return map[string]any{
-		"_id":              instrumentID,
-		"instrument_id":    instrumentID,
-		"business_summary": row["business_summary"],
-		"classification":   row["classification"],
-		"company_profile":  row["company_profile"],
-		"index_membership": row["index_membership"],
-		"key_stats":        row["key_stats"],
-		"trading_info":     row["trading_info"],
-		"updated_at":       updatedAt,
-	}
+    if row == nil {
+        return map[string]any{}
+    }
+    instrumentID := strings.TrimSpace(asString(row["instrument_id"]))
+    updatedAt := strings.TrimSpace(asString(row["updated_at"]))
+    return map[string]any{
+        "_id":              instrumentID,
+        "instrument_id":    instrumentID,
+        "isin":             row["isin"],
+        "business_summary": row["business_summary"],
+        "classification":   row["classification"],
+        "company_profile":  row["company_profile"],
+        "listings":         row["listings"],
+        "index_membership": row["index_membership"],
+        "key_stats":        row["key_stats"],
+        "trading_info":     row["trading_info"],
+        "updated_at":       updatedAt,
+    }
 }
 
