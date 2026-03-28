@@ -1245,27 +1245,27 @@ func (s *SearchEngine) fetchRelatedStocksPostgres(ctx context.Context, filter Re
         END AS market_cap_bucket,
         COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
         COALESCE(
-            NULLIF(ls.prices->>'lastPrice', '')::double precision,
+            COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision),
             p.close::double precision,
             d.close::double precision
         ) AS value,
         COALESCE(
-            NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+            COALESCE(NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision, NULLIF(ls.change_metrics->>'interday_abs', '')::double precision, NULLIF(ls.change_metrics->>'change', '')::double precision, NULLIF(ls.change_metrics->>'change_abs', '')::double precision),
             d.change_abs::double precision,
-            COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-                - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+            COALESCE(COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision), p.close::double precision, d.close::double precision)
+                - COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
         ) AS change_abs,
         COALESCE(
-            NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+            COALESCE(NULLIF(ls.change_metrics->>'interdayPct', '')::double precision, NULLIF(ls.change_metrics->>'interday_pct', '')::double precision, NULLIF(ls.change_metrics->>'change_pct', '')::double precision, NULLIF(ls.change_metrics->>'changePct', '')::double precision, NULLIF(ls.change_metrics->>'percentChange', '')::double precision, NULLIF(ls.change_metrics->>'pChange', '')::double precision),
             d.change_pct::double precision,
             CASE
-                WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+                WHEN COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision) > 0
                 THEN (
                     (
-                        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-                        - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                        COALESCE(COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision), p.close::double precision, d.close::double precision)
+                        - COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
                     )
-                    / COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                    / COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
                 ) * 100
                 ELSE NULL
             END
@@ -1338,6 +1338,7 @@ func (s *SearchEngine) fetchRelatedStocksPostgres(ctx context.Context, filter Re
                 END
             ) = t.target_cap_bucket
         )
+        AND upper(trim(COALESCE(i.asset_class, ''))) = 'EQUITY'
         AND (NOT $4 OR i.active = TRUE)
 )
 SELECT
@@ -1487,35 +1488,35 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
     i.active,
     COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
     COALESCE(
-        NULLIF(ls.prices->>'lastPrice', '')::double precision,
+        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision),
         p.close::double precision,
         d.close::double precision
     ) AS value,
     COALESCE(
-        NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+        COALESCE(NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision, NULLIF(ls.change_metrics->>'interday_abs', '')::double precision, NULLIF(ls.change_metrics->>'change', '')::double precision, NULLIF(ls.change_metrics->>'change_abs', '')::double precision),
         d.change_abs::double precision,
-        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-            - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+        COALESCE(COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision), p.close::double precision, d.close::double precision)
+            - COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
     ) AS change_abs,
     COALESCE(
-        NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+        COALESCE(NULLIF(ls.change_metrics->>'interdayPct', '')::double precision, NULLIF(ls.change_metrics->>'interday_pct', '')::double precision, NULLIF(ls.change_metrics->>'change_pct', '')::double precision, NULLIF(ls.change_metrics->>'changePct', '')::double precision, NULLIF(ls.change_metrics->>'percentChange', '')::double precision, NULLIF(ls.change_metrics->>'pChange', '')::double precision),
         d.change_pct::double precision,
         CASE
-            WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+            WHEN COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision) > 0
             THEN (
                 (
-                    COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-                    - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                    COALESCE(COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision), p.close::double precision, d.close::double precision)
+                    - COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
                 )
-                / COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                / COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
             ) * 100
             ELSE NULL
         END
     ) AS change_pct,
-    COALESCE(NULLIF(ls.prices->>'open', '')::double precision, p.open::double precision, d.open::double precision) AS open,
-    COALESCE(NULLIF(ls.prices->>'high', '')::double precision, p.high::double precision, d.high::double precision) AS high,
-    COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
-    COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
+    COALESCE(NULLIF(ls.prices->>'open', '')::double precision, NULLIF(ls.prices->>'open_price', '')::double precision, p.open::double precision, d.open::double precision) AS open,
+    COALESCE(NULLIF(ls.prices->>'high', '')::double precision, NULLIF(ls.prices->>'high_price', '')::double precision, p.high::double precision, d.high::double precision) AS high,
+    COALESCE(NULLIF(ls.prices->>'low', '')::double precision, NULLIF(ls.prices->>'low_price', '')::double precision, p.low::double precision, d.low::double precision) AS low,
+    COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision) AS prev
 FROM instruments i
 LEFT JOIN LATERAL (
     SELECT p.*
@@ -1535,6 +1536,7 @@ LEFT JOIN LATERAL (
 LEFT JOIN live_snapshot ls ON ls.instrument_id = i.instrument_id
 WHERE upper(i.instrument_id) = upper($1)
   AND (NOT $2 OR i.active = TRUE)
+  AND upper(trim(COALESCE(i.asset_class, ''))) = 'EQUITY'
   AND ($3 = '' OR upper(trim(COALESCE(i.market, ''))) = upper($3))
   AND ($4 = '' OR upper(i.country) = upper($4) OR i.country ILIKE '%' || $4 || '%')
 ORDER BY COALESCE(p.candle_start, i.updated_at) DESC, i.updated_at DESC
@@ -1613,35 +1615,35 @@ LIMIT 1`
     i.active,
     COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
     COALESCE(
-        NULLIF(ls.prices->>'lastPrice', '')::double precision,
+        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision),
         p.close::double precision,
         d.close::double precision
     ) AS value,
     COALESCE(
-        NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+        COALESCE(NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision, NULLIF(ls.change_metrics->>'interday_abs', '')::double precision, NULLIF(ls.change_metrics->>'change', '')::double precision, NULLIF(ls.change_metrics->>'change_abs', '')::double precision),
         d.change_abs::double precision,
-        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-            - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+        COALESCE(COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision), p.close::double precision, d.close::double precision)
+            - COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
     ) AS change_abs,
     COALESCE(
-        NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+        COALESCE(NULLIF(ls.change_metrics->>'interdayPct', '')::double precision, NULLIF(ls.change_metrics->>'interday_pct', '')::double precision, NULLIF(ls.change_metrics->>'change_pct', '')::double precision, NULLIF(ls.change_metrics->>'changePct', '')::double precision, NULLIF(ls.change_metrics->>'percentChange', '')::double precision, NULLIF(ls.change_metrics->>'pChange', '')::double precision),
         d.change_pct::double precision,
         CASE
-            WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+            WHEN COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision) > 0
             THEN (
                 (
-                    COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
-                    - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                    COALESCE(COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, NULLIF(ls.prices->>'last_price', '')::double precision, NULLIF(ls.prices->>'ltp', '')::double precision, NULLIF(ls.prices->>'close', '')::double precision), p.close::double precision, d.close::double precision)
+                    - COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
                 )
-                / COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                / COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision)
             ) * 100
             ELSE NULL
         END
     ) AS change_pct,
-    COALESCE(NULLIF(ls.prices->>'open', '')::double precision, p.open::double precision, d.open::double precision) AS open,
-    COALESCE(NULLIF(ls.prices->>'high', '')::double precision, p.high::double precision, d.high::double precision) AS high,
-    COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
-    COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
+    COALESCE(NULLIF(ls.prices->>'open', '')::double precision, NULLIF(ls.prices->>'open_price', '')::double precision, p.open::double precision, d.open::double precision) AS open,
+    COALESCE(NULLIF(ls.prices->>'high', '')::double precision, NULLIF(ls.prices->>'high_price', '')::double precision, p.high::double precision, d.high::double precision) AS high,
+    COALESCE(NULLIF(ls.prices->>'low', '')::double precision, NULLIF(ls.prices->>'low_price', '')::double precision, p.low::double precision, d.low::double precision) AS low,
+    COALESCE(COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, NULLIF(ls.prices->>'previous_close', '')::double precision, NULLIF(ls.prices->>'prev_close', '')::double precision, NULLIF(ls.prices->>'prevClose', '')::double precision), d.previous_close::double precision) AS prev
 FROM instruments i
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
 LEFT JOIN LATERAL (
@@ -1714,6 +1716,7 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
         OR COALESCE(i.market, '') ILIKE '%' || $6 || '%'
         OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
     )
+    AND upper(trim(COALESCE(i.asset_class, ''))) = 'EQUITY'
     AND (NOT $7 OR i.active = TRUE)
 ORDER BY COALESCE(p.candle_start, i.updated_at) DESC, i.updated_at DESC, i.symbol ASC
 LIMIT $8 OFFSET $9`
@@ -1865,7 +1868,8 @@ WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
 		OR COALESCE(i.market, '') ILIKE '%' || $5 || '%'
 		OR COALESCE(i.country, '') ILIKE '%' || $5 || '%'
 	)
-	AND (NOT $6 OR i.active = TRUE)`
+    AND upper(trim(COALESCE(i.asset_class, ''))) = 'EQUITY'
+    AND (NOT $6 OR i.active = TRUE)`
 
 	var total int
 	if err := pool.QueryRow(ctx, sql, instrumentID, symbol, exchange, country, query, filter.ActiveOnly).Scan(&total); err != nil {
