@@ -13,6 +13,10 @@ export const endpoints = {
     instrumentId: string,
     params: Record<string, string | number | undefined> = {}
   ) => apiGet<unknown>("/v1/instruments/price", { instrument_id: instrumentId, ...params }),
+  instrumentsRelated: (
+    instrumentId: string,
+    params: Record<string, string | number | undefined> = {}
+  ) => apiGet<unknown>("/v1/instruments/related", { instrument_id: instrumentId, ...params }),
   correlation: (a = "AAPL", b = "MSFT", exchange = "NASDAQ") =>
     apiGet<unknown>("/v1/correlation", { symbol_a: a, symbol_b: b, exchange }),
   alphaSignals: (symbol = "AAPL", exchange = "NASDAQ") =>

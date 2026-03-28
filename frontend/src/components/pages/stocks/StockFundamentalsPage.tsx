@@ -36,6 +36,15 @@ interface StoryPeer {
   name: string;
 }
 
+interface RelatedStockCard {
+  instrumentId: string;
+  symbol: string;
+  name: string;
+  exchange: string;
+  value: number | null;
+  changePct: number | null;
+}
+
 interface ExchangeProduct {
   instrumentId: string;
   symbol: string;
@@ -153,6 +162,33 @@ function extractAnnouncements(payload: unknown, symbol: string): NewsCard[] {
   });
 
   return (preferred.length > 0 ? preferred : mapped).slice(0, 15);
+}
+function extractRelatedStocks(payload: unknown): { cards: RelatedStockCard[]; relatedBy: string; relatedValue: string } {
+  const rec = asRecord(payload) ?? {};
+  const rows = asRows(rec.results);
+
+  const cards = rows
+    .map((row): RelatedStockCard | null => {
+      const instrumentId = pickString(row, ["instrument_id"]);
+      const symbol = pickString(row, ["symbol"]).toUpperCase();
+      const name = pickString(row, ["name"]);
+      if (!symbol) return null;
+      return {
+        instrumentId,
+        symbol,
+        name: name || symbol,
+        exchange: pickString(row, ["exchange", "market"]),
+        value: pickNumber(asRecord(row.price) ?? {}, ["value", "last_price", "price"]),
+        changePct: pickNumber(asRecord(row.price) ?? {}, ["change_pct", "pct", "percent_change"])
+      };
+    })
+    .filter((item): item is RelatedStockCard => item !== null);
+
+  return {
+    cards,
+    relatedBy: pickString(rec, ["related_by"]),
+    relatedValue: pickString(rec, ["related_value"])
+  };
 }
 function resolveInstrumentCandidates(results: SearchSymbolResult[], symbol: string): string[] {
   const candidates = results
@@ -393,6 +429,9 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const [exchangeProducts, setExchangeProducts] = useState<ExchangeProduct[]>([]);
   const [resolvedInstrumentId, setResolvedInstrumentId] = useState("");
   const [instrumentPrice, setInstrumentPrice] = useState<unknown>(null);
+  const [relatedStocks, setRelatedStocks] = useState<RelatedStockCard[]>([]);
+  const [relatedBy, setRelatedBy] = useState("");
+  const [relatedValue, setRelatedValue] = useState("");
   const [showProductsDropdown, setShowProductsDropdown] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -428,6 +467,9 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
       setLoading(true);
       setError("");
       setInstrumentPrice(null);
+      setRelatedStocks([]);
+      setRelatedBy("");
+      setRelatedValue("");
       try {
         let instrumentId = initialInstrumentId?.trim() ?? "";
         let profileData: unknown = null;
@@ -533,7 +575,22 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
           priceData = null;
         }
 
+        let relatedData: unknown = null;
+        try {
+          relatedData = await endpoints.instrumentsRelated(instrumentId, {
+            limit: 8,
+            active_only: "true"
+          });
+        } catch {
+          relatedData = null;
+        }
+
         const listingProducts = buildExchangeProductsFromListings(profileData, instrumentId, normalized);
+
+        const related = extractRelatedStocks(relatedData);
+        const filteredRelated = related.cards
+          .filter((item) => item.symbol !== normalized)
+          .slice(0, 8);
 
         if (cancelled) return;
         setResolvedInstrumentId(instrumentId);
@@ -544,6 +601,9 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
         setEarnings(earningsData);
         setNewsItems(announcementCards);
         setInstrumentPrice(priceData);
+        setRelatedStocks(filteredRelated);
+        setRelatedBy(related.relatedBy);
+        setRelatedValue(related.relatedValue);
       } catch (err) {
         if (cancelled) return;
         setExchangeProducts([]);
@@ -689,10 +749,23 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   }, [chartPoints, range]);
 
   const peers = useMemo(() => {
+    if (relatedStocks.length > 0) {
+      return relatedStocks;
+    }
     const tag = `${sector} ${industry}`.toUpperCase();
     const source = tag.includes("ENERGY") || tag.includes("OIL") || tag.includes("REFIN") ? energyPeers : genericPeers;
-    return source.filter((p) => p.symbol !== ticker).slice(0, 8);
-  }, [sector, industry, ticker]);
+    return source
+      .filter((p) => p.symbol !== ticker)
+      .slice(0, 8)
+      .map((p) => ({
+        instrumentId: "",
+        symbol: p.symbol,
+        name: p.name,
+        exchange: "",
+        value: null,
+        changePct: null
+      }));
+  }, [relatedStocks, sector, industry, ticker]);
 
   const performanceRows = useMemo(() => {
     const rows = financials.slice(0, 5).reverse();
@@ -1046,12 +1119,15 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
 
         <div className="mt-8">
           <h2 className="font-['Space_Grotesk',sans-serif] text-[1.9rem] text-(--text)">Related stocks</h2>
-          <div className="mt-1 text-[0.82rem] text-(--text-muted)">Check out other names from the same industry as {ticker}.</div>
+          <div className="mt-1 text-[0.82rem] text-(--text-muted)">
+            Check out other names from the same {relatedBy ? relatedBy.replace("_", " ") : "industry"}
+            {relatedValue ? ` (${relatedValue})` : ""} as {ticker}.
+          </div>
           <div className="mt-3 flex gap-3 overflow-x-auto pb-1">
-            {peers.map((peer, idx) => {
-              const syntheticChange = ((idx % 2 === 0 ? 1 : -1) * (0.6 + idx * 0.25)).toFixed(2);
+            {peers.map((peer) => {
+              const pct = peer.changePct;
               return (
-                <div key={peer.symbol} className="min-w-[220px] rounded-xl border border-(--border) bg-(--panel-soft) p-3">
+                <div key={`${peer.symbol}-${peer.instrumentId || "fallback"}`} className="min-w-[220px] rounded-xl border border-(--border) bg-(--panel-soft) p-3">
                   <div className="flex items-start gap-2.5">
                     <SymbolLogo symbol={peer.symbol} theme={theme} size={30} />
                     <div>
@@ -1059,9 +1135,11 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                       <div className="line-clamp-1 text-[0.72rem] text-(--text-muted)">{peer.name}</div>
                     </div>
                   </div>
-                  <div className="mt-2 text-[0.92rem] text-(--text)">{(lastPrice * (0.11 + idx * 0.03)).toFixed(2)} INR</div>
-                  <div className={Number(syntheticChange) >= 0 ? "text-[0.82rem] text-[#009f8f]" : "text-[0.82rem] text-[#d14d60]"}>
-                    {Number(syntheticChange) >= 0 ? "+" : ""}{syntheticChange}%
+                  <div className="mt-2 text-[0.92rem] text-(--text)">
+                    {peer.value !== null ? `${peer.value.toFixed(2)} INR` : "-- INR"}
+                  </div>
+                  <div className={pct !== null && pct >= 0 ? "text-[0.82rem] text-[#009f8f]" : "text-[0.82rem] text-[#d14d60]"}>
+                    {pct !== null ? `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%` : "--"}
                   </div>
                 </div>
               );
@@ -1228,3 +1306,4 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     </div>
   );
 }
+

@@ -1468,7 +1468,7 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
 
     instrumentID := strings.TrimSpace(filter.InstrumentID)
     symbol := strings.TrimSpace(filter.Symbol)
-    exchange := strings.TrimSpace(filter.Exchange)
+    exchange := normalizeInstrumentExchangeFilter(strings.TrimSpace(filter.Exchange))
     country := strings.TrimSpace(filter.Country)
     query := strings.TrimSpace(filter.Query)
     interval := strings.TrimSpace(filter.Interval)
@@ -1804,7 +1804,7 @@ func (s *SearchEngine) countInstrumentsIntradayPostgres(ctx context.Context, fil
 
 	instrumentID := strings.TrimSpace(filter.InstrumentID)
 	symbol := strings.TrimSpace(filter.Symbol)
-	exchange := strings.TrimSpace(filter.Exchange)
+	exchange := normalizeInstrumentExchangeFilter(strings.TrimSpace(filter.Exchange))
 	country := strings.TrimSpace(filter.Country)
 	query := strings.TrimSpace(filter.Query)
 
@@ -1875,6 +1875,17 @@ WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
 	return total, nil
 }
 
+func normalizeInstrumentExchangeFilter(value string) string {
+	upper := strings.ToUpper(strings.TrimSpace(value))
+	switch upper {
+	case "NSE", "XNSE", "NSE_EQ":
+		return "XNSE"
+	case "BSE", "XBOM", "BSE_EQ":
+		return "XBOM"
+	default:
+		return strings.TrimSpace(value)
+	}
+}
 func (s *SearchEngine) searchSecurityMaster(ctx context.Context, q string, limit int) ([]map[string]any, error) {
 	if !isSafeIdentifier(s.cfg.ClickHouseDatabase) {
 		return nil, errors.New("invalid clickhouse database identifier")
