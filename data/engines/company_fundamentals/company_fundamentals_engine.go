@@ -696,7 +696,7 @@ func normalizeETFFundamentalsRow(row map[string]any) map[string]any {
 		"classification":     row["classification"],
 		"fund_info":          row["fund_info"],
 		"fund_profile":       row["fund_profile"],
-		"identifiers":        row["identifiers"],
+		"identifiers":        map[string]any{"instrument_id": instrumentID},
 		"key_stats":          row["key_stats"],
 		"liquidity":          row["liquidity"],
 		"performance":        row["performance"],

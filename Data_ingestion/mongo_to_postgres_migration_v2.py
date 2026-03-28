@@ -8,6 +8,9 @@ Collections migrated (only):
 - instruments -> instruments
 - instrument_identifiers -> instrument_identifiers
 - fundamentals_meta -> fundamentals_meta
+- live_snapshot -> live_snapshot
+- daily_candles -> daily_candles
+- intraday_candles -> intraday_candles
 
 Usage:
   python Data_ingestion/mongo_to_postgres_migration_v2.py \
@@ -160,11 +163,14 @@ def upsert_row(
     row: Dict[str, Any],
     conflict_cols: Sequence[str],
     update_exclude: Optional[Sequence[str]] = None,
+    include_nulls: bool = False,
 ) -> bool:
     table_cols = get_table_columns(cur, table_name)
     # Do not explicitly insert NULL values; this allows DB defaults/NOT NULL columns
     # with defaults to work as intended on strict schemas.
-    insert_cols = [c for c in row.keys() if c in table_cols and row.get(c) is not None]
+    insert_cols = [
+        c for c in row.keys() if c in table_cols and (include_nulls or row.get(c) is not None)
+    ]
     if not insert_cols:
         return False
 
@@ -364,6 +370,141 @@ def build_instrument_asset_class_map(mdb, batch_size: int) -> Dict[str, str]:
     return out
 
 
+def normalize_interval(value: Any) -> str:
+    s = to_text(value).lower()
+    if not s:
+        return "1m"
+    aliases = {
+        "1min": "1m",
+        "3min": "3m",
+        "5min": "5m",
+        "10min": "10m",
+        "15min": "15m",
+        "30min": "30m",
+        "60min": "60m",
+        "1hour": "60m",
+        "1h": "60m",
+    }
+    return aliases.get(s, s)
+
+
+def interval_duration(interval: str) -> dt.timedelta:
+    mapping = {
+        "1m": dt.timedelta(minutes=1),
+        "3m": dt.timedelta(minutes=3),
+        "5m": dt.timedelta(minutes=5),
+        "10m": dt.timedelta(minutes=10),
+        "15m": dt.timedelta(minutes=15),
+        "30m": dt.timedelta(minutes=30),
+        "60m": dt.timedelta(hours=1),
+    }
+    return mapping.get(interval, dt.timedelta(minutes=1))
+
+
+def pick_trade_date(d: Dict[str, Any]) -> Optional[dt.date]:
+    for key in ("trade_date", "date"):
+        parsed = to_dt(d.get(key))
+        if parsed is not None:
+            return parsed.date()
+    return None
+
+
+def live_snapshot_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+    updated_at = to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc)
+    feed_meta = d.get("feed_meta")
+    if not isinstance(feed_meta, dict):
+        feed_meta = {}
+    if not feed_meta.get("updatedAt"):
+        feed_meta["updatedAt"] = updated_at.isoformat()
+
+    return {
+        "instrument_id": instrument_id or None,
+        "symbol": to_text(d.get("symbol")) or None,
+        "segment": to_text(d.get("segment")) or "EQUITY",
+        "trading_status": to_text(d.get("trading_status")) or "Active",
+        "prices": to_jsonb(d.get("prices") or {}),
+        "change_metrics": to_jsonb(d.get("change_metrics") or d.get("change") or {}),
+        "range_52_week": to_jsonb(d.get("range_52_week") or d.get("week_52_range") or {}),
+        "day_range": to_jsonb(d.get("day_range") or {}),
+        "circuit_limits": to_jsonb(d.get("circuit_limits") or {}),
+        "market_depth": to_jsonb(d.get("market_depth") or {}),
+        "pre_open": to_jsonb(d.get("pre_open") or {}),
+        "feed_meta": to_jsonb(feed_meta),
+        "created_at": to_dt(d.get("created_at")) or updated_at,
+        "updated_at": updated_at,
+    }
+
+
+def daily_candle_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+
+    trade_date = pick_trade_date(d)
+    updated_at = to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc)
+
+    return {
+        "instrument_id": instrument_id or None,
+        "symbol": to_text(d.get("symbol")) or None,
+        "trade_date": trade_date,
+        "open": d.get("open"),
+        "high": d.get("high"),
+        "low": d.get("low"),
+        "close": d.get("close"),
+        "previous_close": d.get("previous_close"),
+        "volume": d.get("volume"),
+        "turnover": d.get("turnover"),
+        "vwap": d.get("vwap"),
+        "change_abs": d.get("change_abs"),
+        "change_pct": d.get("change_pct"),
+        "range_52_week_high": d.get("range_52_week_high"),
+        "range_52_week_low": d.get("range_52_week_low"),
+        "source": to_jsonb(d.get("source") or {}),
+        "created_at": to_dt(d.get("created_at")) or updated_at,
+        "updated_at": updated_at,
+    }
+
+
+def intraday_candle_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+
+    interval = normalize_interval(d.get("interval"))
+    candle_start = (
+        to_dt(d.get("candle_start"))
+        or to_dt(d.get("bar_time"))
+        or to_dt(d.get("time"))
+        or to_dt(d.get("timestamp"))
+    )
+    candle_end = to_dt(d.get("candle_end"))
+    if candle_start is not None and candle_end is None:
+        candle_end = candle_start + interval_duration(interval)
+    updated_at = to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc)
+
+    return {
+        "instrument_id": instrument_id or None,
+        "symbol": to_text(d.get("symbol")) or None,
+        "interval": interval,
+        "candle_start": candle_start,
+        "candle_end": candle_end,
+        "open": d.get("open"),
+        "high": d.get("high"),
+        "low": d.get("low"),
+        "close": d.get("close"),
+        "volume": d.get("volume"),
+        "turnover": d.get("turnover"),
+        "vwap": d.get("vwap"),
+        "is_closed": to_bool(d.get("is_closed"), True),
+        "source": to_jsonb(d.get("source") or {}),
+        "created_at": to_dt(d.get("created_at")) or updated_at,
+        "updated_at": updated_at,
+    }
+
+
 def fundamentals_meta_row(d: Dict[str, Any], instrument_asset_class: Dict[str, str]) -> Dict[str, Any]:
     raw_id = d.get("_id")
     instrument_id = to_text(d.get("instrument_id"))
@@ -383,11 +524,11 @@ def fundamentals_meta_row(d: Dict[str, Any], instrument_asset_class: Dict[str, s
         }
 
     base = {
-        "_id": to_text(raw_id) or None,
+        "_id": to_text(raw_id) or instrument_id or None,
         "instrument_id": instrument_id or None,
         "asset_class": asset_class,
-        "classification": to_jsonb(d.get("classification")),
-        "key_stats": to_jsonb(d.get("key_stats")),
+        "classification": to_jsonb(d.get("classification") or {}),
+        "key_stats": to_jsonb(d.get("key_stats") or {}),
         "updated_at": to_dt(d.get("updated_at")),
     }
 
@@ -399,6 +540,16 @@ def fundamentals_meta_row(d: Dict[str, Any], instrument_asset_class: Dict[str, s
                 "trading_info": to_jsonb(d.get("trading_info")),
                 "index_membership": to_jsonb(d.get("index_membership")),
                 "last_update_time": d.get("last_update_time"),
+                "charts": None,
+                "description": None,
+                "fund_info": None,
+                "fund_profile": None,
+                "identifiers": None,
+                "liquidity": None,
+                "performance": None,
+                "portfolio_analysis": None,
+                "price_info": None,
+                "technical": None,
             }
         )
         return base
@@ -413,8 +564,14 @@ def fundamentals_meta_row(d: Dict[str, Any], instrument_asset_class: Dict[str, s
                 "portfolio_analysis": to_jsonb(d.get("portfolio_analysis")),
                 "fund_info": to_jsonb(d.get("fund_info")),
                 "fund_profile": to_jsonb(d.get("fund_profile")),
+                "identifiers": to_jsonb({"instrument_id": instrument_id or None}),
                 "charts": to_jsonb(d.get("charts")),
-                "description": d.get("description"),
+                "description": None,
+                "company_profile": None,
+                "business_summary": None,
+                "trading_info": None,
+                "index_membership": None,
+                "last_update_time": None,
             }
         )
         return base
@@ -431,6 +588,7 @@ def migrate_collection(
     conflict_cols: Sequence[str],
     required_fields: Optional[Sequence[str]] = None,
     known_instrument_ids: Optional[Set[str]] = None,
+    include_nulls: bool = False,
 ) -> int:
     coll = mdb[mongo_collection]
     n = 0
@@ -442,7 +600,7 @@ def migrate_collection(
             row = dedupe_identifier_isin(cur, row)
         if any(not row.get(f) for f in required):
             continue
-        if upsert_row(cur, pg_table, row, conflict_cols):
+        if upsert_row(cur, pg_table, row, conflict_cols, include_nulls=include_nulls):
             n += 1
     return n
 
@@ -512,6 +670,37 @@ def main() -> None:
                 lambda d: fundamentals_meta_row(d, instrument_asset_class),
                 ("instrument_id",),
                 required_fields=("instrument_id", "asset_class"),
+                include_nulls=True,
+            )
+            totals["live_snapshot"] = migrate_collection(
+                cur,
+                mdb,
+                "live_snapshot",
+                "live_snapshot",
+                args.batch_size,
+                live_snapshot_row,
+                ("instrument_id",),
+                required_fields=("instrument_id",),
+            )
+            totals["daily_candles"] = migrate_collection(
+                cur,
+                mdb,
+                "daily_candles",
+                "daily_candles",
+                args.batch_size,
+                daily_candle_row,
+                ("instrument_id", "trade_date"),
+                required_fields=("instrument_id", "trade_date", "open", "high", "low", "close"),
+            )
+            totals["intraday_candles"] = migrate_collection(
+                cur,
+                mdb,
+                "intraday_candles",
+                "intraday_candles",
+                args.batch_size,
+                intraday_candle_row,
+                ("instrument_id", "interval", "candle_start"),
+                required_fields=("instrument_id", "interval", "candle_start", "candle_end", "open", "high", "low", "close"),
             )
 
         pconn.commit()
