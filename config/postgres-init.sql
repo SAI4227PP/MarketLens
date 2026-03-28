@@ -77,14 +77,14 @@ CREATE TABLE IF NOT EXISTS instrument_identifiers (
 -- New strict fundamentals metadata schema (EQUITY/ETF).
 CREATE TABLE IF NOT EXISTS fundamentals_meta (
     id BIGSERIAL PRIMARY KEY,
-    _id TEXT,
+    _id TEXT NOT NULL,
     instrument_id VARCHAR(64) NOT NULL UNIQUE,
-    asset_class TEXT NOT NULL CHECK (asset_class IN ('EQUITY', 'ETF')),
+    asset_class TEXT CHECK (asset_class IN ('EQUITY', 'ETF')),
     business_summary TEXT,
-    classification JSONB,
+    classification JSONB NOT NULL DEFAULT '{}'::jsonb,
     company_profile JSONB,
     index_membership JSONB,
-    key_stats JSONB,
+    key_stats JSONB NOT NULL DEFAULT '{}'::jsonb,
     last_update_time TEXT,
     trading_info JSONB,
     charts JSONB,
@@ -434,6 +434,23 @@ BEGIN
             CHECK (jsonb_typeof(segments) = 'array');
     END IF;
     IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_id_objectid_hex24'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_id_objectid_hex24
+            CHECK (_id ~ '^[0-9a-fA-F]{24}$');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_segments_items_string'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_segments_items_string
+            CHECK (
+                jsonb_typeof(segments) = 'array'
+                AND NOT jsonb_path_exists(segments, '$[*] ? (@.type() != "string")')
+            );
+    END IF;
+    IF NOT EXISTS (
         SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_object'
     ) THEN
         ALTER TABLE exchanges
@@ -441,11 +458,173 @@ BEGIN
             CHECK (jsonb_typeof(sessions) = 'object');
     END IF;
     IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_required_keys'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_sessions_required_keys
+            CHECK (sessions ? 'post' AND sessions ? 'pre' AND sessions ? 'regular');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_post_null'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_sessions_post_null
+            CHECK ((sessions -> 'post') = 'null'::jsonb);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_pre_string_or_null'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_sessions_pre_string_or_null
+            CHECK (jsonb_typeof(sessions -> 'pre') IN ('string', 'null'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_regular_string'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_sessions_regular_string
+            CHECK (jsonb_typeof(sessions -> 'regular') = 'string');
+    END IF;
+    IF NOT EXISTS (
         SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_listings_array'
     ) THEN
         ALTER TABLE instrument_identifiers
             ADD CONSTRAINT chk_instrument_identifiers_listings_array
             CHECK (jsonb_typeof(listings) = 'array');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_isin_string_or_null'
+    ) THEN
+        ALTER TABLE instrument_identifiers
+            ADD CONSTRAINT chk_instrument_identifiers_isin_string_or_null
+            CHECK (isin IS NULL OR length(trim(isin)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_listings_items_object'
+    ) THEN
+        ALTER TABLE instrument_identifiers
+            ADD CONSTRAINT chk_instrument_identifiers_listings_items_object
+            CHECK (NOT jsonb_path_exists(listings, '$[*] ? (@.type() != "object")'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_listings_required_keys'
+    ) THEN
+        ALTER TABLE instrument_identifiers
+            ADD CONSTRAINT chk_instrument_identifiers_listings_required_keys
+            CHECK (
+                NOT jsonb_path_exists(
+                    listings,
+                    '$[*] ? (!exists(@.active) || !exists(@.exchange) || !exists(@.segment) || !exists(@.symbol) || !exists(@.trading_symbol))'
+                )
+            );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_listings_field_types'
+    ) THEN
+        ALTER TABLE instrument_identifiers
+            ADD CONSTRAINT chk_instrument_identifiers_listings_field_types
+            CHECK (
+                NOT jsonb_path_exists(
+                    listings,
+                    '$[*] ? (@.active.type() != "boolean" || @.exchange.type() != "string" || @.segment.type() != "string" || @.symbol.type() != "string" || @.trading_symbol.type() != "string")'
+                )
+            );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instrument_identifiers_listings_optional_types'
+    ) THEN
+        ALTER TABLE instrument_identifiers
+            ADD CONSTRAINT chk_instrument_identifiers_listings_optional_types
+            CHECK (
+                NOT jsonb_path_exists(
+                    listings,
+                    '$[*] ? ((exists(@.bse_code) && @.bse_code.type() != "string") || (exists(@.group) && @.group.type() != "string"))'
+                )
+            );
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_id_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_id_non_empty
+            CHECK (length(trim(_id)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_instrument_id_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_instrument_id_non_empty
+            CHECK (length(trim(instrument_id)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_asset_class_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_asset_class_non_empty
+            CHECK (length(trim(asset_class)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_country_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_country_non_empty
+            CHECK (length(trim(country)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_market_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_market_non_empty
+            CHECK (length(trim(market)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_name_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_name_non_empty
+            CHECK (length(trim(name)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_security_type_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_security_type_non_empty
+            CHECK (length(trim(security_type)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_instruments_symbol_non_empty'
+    ) THEN
+        ALTER TABLE instruments
+            ADD CONSTRAINT chk_instruments_symbol_non_empty
+            CHECK (length(trim(symbol)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_segments_id_objectid_hex24'
+    ) THEN
+        ALTER TABLE segments
+            ADD CONSTRAINT chk_segments_id_objectid_hex24
+            CHECK (_id ~ '^[0-9a-fA-F]{24}$');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_segments_exchange_non_empty'
+    ) THEN
+        ALTER TABLE segments
+            ADD CONSTRAINT chk_segments_exchange_non_empty
+            CHECK (length(trim(exchange)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_segments_segment_id_non_empty'
+    ) THEN
+        ALTER TABLE segments
+            ADD CONSTRAINT chk_segments_segment_id_non_empty
+            CHECK (length(trim(segment_id)) > 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_segments_type_non_empty'
+    ) THEN
+        ALTER TABLE segments
+            ADD CONSTRAINT chk_segments_type_non_empty
+            CHECK (length(trim(type)) > 0);
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_classification_object'
@@ -460,6 +639,16 @@ BEGIN
         ALTER TABLE fundamentals_meta
             ADD CONSTRAINT chk_fundamentals_meta_company_profile_object
             CHECK (company_profile IS NULL OR jsonb_typeof(company_profile) = 'object');
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_index_membership_string_or_array'
+    ) THEN
+        ALTER TABLE fundamentals_meta
+            ADD CONSTRAINT chk_fundamentals_meta_index_membership_string_or_array
+            CHECK (
+                index_membership IS NULL
+                OR jsonb_typeof(index_membership) IN ('string', 'array')
+            );
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint WHERE conname = 'chk_fundamentals_meta_key_stats_object'

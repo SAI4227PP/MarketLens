@@ -649,6 +649,9 @@ func isETFFundamentalsRow(row map[string]any) bool {
 	if row == nil {
 		return false
 	}
+	if assetClass, ok := row["asset_class"].(string); ok && strings.EqualFold(strings.TrimSpace(assetClass), "ETF") {
+		return true
+	}
 	if cls, ok := row["etf_classification"].(map[string]any); ok {
 		if isETF, ok := cls["is_etf"].(bool); ok && isETF {
 			return true
@@ -659,6 +662,7 @@ func isETFFundamentalsRow(row map[string]any) bool {
 	}
 	return false
 }
+
 
 
 

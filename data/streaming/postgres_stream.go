@@ -92,12 +92,12 @@ func (p *PostgresStream) Setup(ctx context.Context) error {
 	if p == nil || p.pool == nil {
 		return nil
 	}
-	const ddl = `
+const ddl = `
 CREATE TABLE IF NOT EXISTS prices_intraday (
     id BIGSERIAL PRIMARY KEY,
-    instrument_id TEXT NOT NULL,
-    symbol TEXT NOT NULL,
-    bar_time TIMESTAMP NOT NULL,
+    instrument_id VARCHAR(64) NOT NULL,
+    symbol VARCHAR(32) NOT NULL,
+    bar_time TIMESTAMPTZ NOT NULL,
     interval VARCHAR(10) NOT NULL,
     open NUMERIC(18,6) NOT NULL,
     high NUMERIC(18,6) NOT NULL,
@@ -108,16 +108,16 @@ CREATE TABLE IF NOT EXISTS prices_intraday (
     vwap NUMERIC(18,6),
     bid NUMERIC(18,6),
     ask NUMERIC(18,6),
-    exchange VARCHAR(20),
-    currency VARCHAR(10),
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    exchange VARCHAR(16),
+    currency VARCHAR(8),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (instrument_id, interval)
 );
 
 CREATE TABLE IF NOT EXISTS prices_daily (
     id BIGSERIAL PRIMARY KEY,
-    instrument_id TEXT NOT NULL,
-    symbol TEXT NOT NULL,
+    instrument_id VARCHAR(64) NOT NULL,
+    symbol VARCHAR(32) NOT NULL,
     trade_date DATE NOT NULL,
     open NUMERIC(18,6) NOT NULL,
     high NUMERIC(18,6) NOT NULL,
@@ -127,10 +127,10 @@ CREATE TABLE IF NOT EXISTS prices_daily (
     volume BIGINT NOT NULL DEFAULT 0,
     trades_count INTEGER NOT NULL DEFAULT 0,
     vwap NUMERIC(18,6),
-    exchange VARCHAR(20),
-    currency VARCHAR(10),
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    exchange VARCHAR(16),
+    currency VARCHAR(8),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (instrument_id, trade_date)
 );
 
@@ -216,9 +216,6 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	_ = ctx
 	symbol := strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	instrumentID := strings.TrimSpace(evt.InstrumentID)
-	if instrumentID == "" {
-		instrumentID = symbol
-	}
 	source := strings.ToLower(strings.TrimSpace(evt.Source))
 	exchange := strings.ToUpper(strings.TrimSpace(evt.Exchange))
 	if exchange == "" {
@@ -229,7 +226,7 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 		currency = defaultCurrencyForPostgresSource(source)
 	}
 	eventType := strings.ToLower(strings.TrimSpace(evt.EventType))
-	if symbol == "" || source == "" || eventType == "" {
+	if instrumentID == "" || symbol == "" || source == "" || eventType == "" || evt.EventTime <= 0 {
 		return nil
 	}
 	// Keep synthetic snapshot events (used by NSE price-only stream); drop other synthetic events.
@@ -922,13 +919,14 @@ func shouldFlushDailyBarAtEOD(now time.Time, b *barState) bool {
 	loc := time.UTC
 	closeHour := 16
 	closeMinute := 0
-	if strings.EqualFold(strings.TrimSpace(b.exchange), "NSE") {
+	switch strings.ToUpper(strings.TrimSpace(b.exchange)) {
+	case "NSE", "XNSE", "BSE", "XBOM":
 		if nseLoc, err := time.LoadLocation("Asia/Kolkata"); err == nil {
 			loc = nseLoc
 		}
 		closeHour = 15
 		closeMinute = 30
-	} else {
+	default:
 		if nyLoc, err := time.LoadLocation("America/New_York"); err == nil {
 			loc = nyLoc
 		}

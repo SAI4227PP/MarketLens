@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -197,112 +198,109 @@ func (p *PostgresRecordStore) FetchFundamentalsProfile(ctx context.Context, symb
 
 	const query = `
 SELECT
-    id,
-    instrument_id,
-    COALESCE(name, '') AS name,
-    COALESCE(ticker, '') AS ticker,
-    COALESCE(country, '') AS country,
-    COALESCE(currency, '') AS currency,
-    COALESCE(exchange, '') AS exchange,
-    COALESCE(sector, '') AS sector,
-    ipo_date,
-    COALESCE(logo, '') AS logo,
-    COALESCE(phone, '') AS phone,
-    COALESCE(website, '') AS website,
-    COALESCE(shares_outstanding, 0) AS shares_outstanding,
-    COALESCE(market_cap, 0) AS market_cap,
-    profile,
-    updated_at,
-    index_market,
-    index_range,
-    index_performance,
-    index_liquidity,
-    index_market_cap,
-    index_proximity,
-    advance_decline,
-    index_constituents,
-    etf_market,
-    etf_range,
-    etf_tracking,
-    etf_liquidity,
-    etf_classification,
-    bond_market,
-    bond_liquidity,
-    bond_specification
-FROM fundamentals
-WHERE upper(ticker) = upper($1)
-   OR upper(instrument_id) = upper($1)
-   OR upper(split_part(instrument_id, ':', 2)) = upper($1)
-ORDER BY updated_at DESC
+    fm.instrument_id,
+    upper(trim(coalesce(i.symbol, ''))) AS ticker,
+    upper(trim(coalesce(il.listing_exchange, ex.exchange_id, ex.mic, ex.name, i.market, ''))) AS exchange,
+    upper(trim(coalesce(ex.currency, ''))) AS currency,
+    upper(trim(coalesce(i.country, ''))) AS country,
+    coalesce(i.name, '') AS instrument_name,
+    upper(trim(coalesce(i.market, ''))) AS market,
+    upper(trim(coalesce(fm.asset_class, ''))) AS asset_class,
+    fm.business_summary,
+    fm.classification,
+    fm.company_profile,
+    fm.index_membership,
+    fm.key_stats,
+    fm.trading_info,
+    fm.charts,
+    fm.description,
+    fm.fund_info,
+    fm.fund_profile,
+    fm.identifiers,
+    fm.liquidity,
+    fm.performance,
+    fm.portfolio_analysis,
+    fm.price_info,
+    fm.technical,
+    fm.updated_at
+FROM fundamentals_meta fm
+JOIN instruments i
+    ON i.instrument_id = fm.instrument_id
+LEFT JOIN instrument_identifiers ii
+    ON ii.instrument_id = fm.instrument_id
+LEFT JOIN LATERAL (
+    SELECT upper(trim(coalesce(li->>'exchange', ''))) AS listing_exchange
+    FROM jsonb_array_elements(coalesce(ii.listings, '[]'::jsonb)) AS li
+    ORDER BY
+        CASE
+            WHEN lower(trim(coalesce(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
+            ELSE 1
+        END
+    LIMIT 1
+) il ON TRUE
+LEFT JOIN exchanges ex
+    ON upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
+    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.mic, '')))
+    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.name, '')))
+WHERE upper(trim(coalesce(i.symbol, ''))) = upper($1)
+   OR upper(trim(coalesce(fm.instrument_id, ''))) = upper($1)
+   OR upper(split_part(trim(coalesce(fm.instrument_id, '')), ':', 2)) = upper($1)
+ORDER BY fm.updated_at DESC
 LIMIT 1;
 `
 	var (
-		id               int64
-		instrumentID     string
-		name             string
-		ticker           string
-		country          string
-		currency         string
-		exchange         string
-		sector           string
-		ipoDate          *time.Time
-		logo             string
-		phone            string
-		website          string
-		sharesOutstanding float64
-		marketCap        float64
-		profileRaw       []byte
-		updatedAt        time.Time
-		indexMarketRaw   []byte
-		indexRangeRaw    []byte
-		indexPerfRaw     []byte
-		indexLiqRaw      []byte
-		indexMCapRaw     []byte
-		indexProxRaw     []byte
-		advDeclRaw       []byte
-		constituentsRaw  []byte
-		etfMarketRaw     []byte
-		etfRangeRaw      []byte
-		etfTrackingRaw   []byte
-		etfLiquidityRaw  []byte
-		etfClassRaw      []byte
-		bondMarketRaw    []byte
-		bondLiquidityRaw []byte
-		bondSpecRaw      []byte
+		instrumentID      string
+		ticker            string
+		exchange          string
+		currency          string
+		country           string
+		instrumentName    string
+		market            string
+		assetClass        string
+		businessSummary   *string
+		classificationRaw []byte
+		companyProfileRaw []byte
+		indexMemberRaw    []byte
+		keyStatsRaw       []byte
+		tradingInfoRaw    []byte
+		chartsRaw         []byte
+		description       *string
+		fundInfoRaw       []byte
+		fundProfileRaw    []byte
+		identifiersRaw    []byte
+		liquidityRaw      []byte
+		performanceRaw    []byte
+		portfolioRaw      []byte
+		priceInfoRaw      []byte
+		technicalRaw      []byte
+		updatedAt         time.Time
 	)
 	err := p.pool.QueryRow(ctx, query, symbol).Scan(
-		&id,
 		&instrumentID,
-		&name,
 		&ticker,
-		&country,
-		&currency,
 		&exchange,
-		&sector,
-		&ipoDate,
-		&logo,
-		&phone,
-		&website,
-		&sharesOutstanding,
-		&marketCap,
-		&profileRaw,
+		&currency,
+		&country,
+		&instrumentName,
+		&market,
+		&assetClass,
+		&businessSummary,
+		&classificationRaw,
+		&companyProfileRaw,
+		&indexMemberRaw,
+		&keyStatsRaw,
+		&tradingInfoRaw,
+		&chartsRaw,
+		&description,
+		&fundInfoRaw,
+		&fundProfileRaw,
+		&identifiersRaw,
+		&liquidityRaw,
+		&performanceRaw,
+		&portfolioRaw,
+		&priceInfoRaw,
+		&technicalRaw,
 		&updatedAt,
-		&indexMarketRaw,
-		&indexRangeRaw,
-		&indexPerfRaw,
-		&indexLiqRaw,
-		&indexMCapRaw,
-		&indexProxRaw,
-		&advDeclRaw,
-		&constituentsRaw,
-		&etfMarketRaw,
-		&etfRangeRaw,
-		&etfTrackingRaw,
-		&etfLiquidityRaw,
-		&etfClassRaw,
-		&bondMarketRaw,
-		&bondLiquidityRaw,
-		&bondSpecRaw,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -320,46 +318,169 @@ LIMIT 1;
 		}
 		return v
 	}
-	profile := decodeJSON(profileRaw)
+	asMap := func(v any) map[string]any {
+		m, _ := v.(map[string]any)
+		if m == nil {
+			return map[string]any{}
+		}
+		return m
+	}
+	asString := func(v any) string {
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	asFloat := func(v any) float64 {
+		switch n := v.(type) {
+		case float64:
+			return n
+		case float32:
+			return float64(n)
+		case int:
+			return float64(n)
+		case int32:
+			return float64(n)
+		case int64:
+			return float64(n)
+		case json.Number:
+			f, err := n.Float64()
+			if err == nil {
+				return f
+			}
+			return 0
+		case string:
+			f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+			if err == nil {
+				return f
+			}
+			return 0
+		default:
+			return 0
+		}
+	}
 
-	var ipoDateStr any = nil
-	if ipoDate != nil {
-		ipoDateStr = ipoDate.Format("2006-01-02")
+	classification := asMap(decodeJSON(classificationRaw))
+	companyProfile := asMap(decodeJSON(companyProfileRaw))
+	indexMembership := decodeJSON(indexMemberRaw)
+	keyStats := asMap(decodeJSON(keyStatsRaw))
+	tradingInfo := asMap(decodeJSON(tradingInfoRaw))
+	charts := decodeJSON(chartsRaw)
+	fundInfo := asMap(decodeJSON(fundInfoRaw))
+	fundProfile := asMap(decodeJSON(fundProfileRaw))
+	identifiers := asMap(decodeJSON(identifiersRaw))
+	liquidity := decodeJSON(liquidityRaw)
+	performance := decodeJSON(performanceRaw)
+	portfolio := decodeJSON(portfolioRaw)
+	priceInfo := decodeJSON(priceInfoRaw)
+	technical := decodeJSON(technicalRaw)
+
+	name := asString(companyProfile["name"])
+	if strings.EqualFold(assetClass, "ETF") {
+		if v := asString(fundInfo["name"]); v != "" {
+			name = v
+		}
+	}
+	if name == "" {
+		name = strings.TrimSpace(instrumentName)
+	}
+	rowTicker := asString(companyProfile["symbol"])
+	if strings.EqualFold(assetClass, "ETF") {
+		if v := asString(fundInfo["symbol"]); v != "" {
+			rowTicker = v
+		}
+	}
+	if rowTicker == "" {
+		rowTicker = strings.TrimSpace(ticker)
+	}
+	sector := asString(classification["sector"])
+	if sector == "" {
+		sector = asString(classification["category"])
+	}
+	website := asString(companyProfile["website"])
+	if website == "" {
+		website = asString(fundProfile["home_page"])
+	}
+	ipoDate := asString(companyProfile["ipo_date"])
+	if ipoDate == "" {
+		ipoDate = asString(companyProfile["listing_date"])
+	}
+	if ipoDate == "" {
+		ipoDate = asString(fundInfo["listing_date"])
+	}
+
+	sharesOutstanding := asFloat(companyProfile["shares_outstanding"])
+	marketCap := asFloat(keyStats["market_cap"])
+	if strings.EqualFold(assetClass, "ETF") && marketCap == 0 {
+		marketCap = asFloat(keyStats["aum"])
+	}
+
+	if strings.TrimSpace(exchange) == "" {
+		exchange = strings.TrimSpace(market)
+	}
+	if strings.TrimSpace(currency) == "" {
+		if strings.EqualFold(strings.TrimSpace(exchange), "NSE") || strings.EqualFold(strings.TrimSpace(exchange), "XNSE") ||
+			strings.EqualFold(strings.TrimSpace(exchange), "BSE") || strings.EqualFold(strings.TrimSpace(exchange), "XBOM") {
+			currency = "INR"
+		}
+	}
+
+	profile := map[string]any{
+		"asset_class":      strings.TrimSpace(assetClass),
+		"classification":   classification,
+		"company_profile":  companyProfile,
+		"index_membership": indexMembership,
+		"key_stats":        keyStats,
+		"trading_info":     tradingInfo,
+		"fund_info":        fundInfo,
+		"fund_profile":     fundProfile,
+		"identifiers":      identifiers,
+		"charts":           charts,
+		"liquidity":        liquidity,
+		"performance":      performance,
+		"portfolio_analysis": portfolio,
+		"price_info":       priceInfo,
+		"technical":        technical,
+		"description":      strings.TrimSpace(func() string {
+			if description == nil {
+				return ""
+			}
+			return *description
+		}()),
+		"business_summary": strings.TrimSpace(func() string {
+			if businessSummary == nil {
+				return ""
+			}
+			return *businessSummary
+		}()),
 	}
 
 	out := map[string]any{
-		"id":                 id,
 		"instrument_id":      instrumentID,
+		"asset_class":        strings.TrimSpace(assetClass),
 		"name":               name,
-		"ticker":             ticker,
+		"ticker":             rowTicker,
 		"country":            country,
 		"currency":           currency,
 		"exchange":           exchange,
 		"sector":             sector,
-		"ipo_date":           ipoDateStr,
-		"logo":               logo,
-		"phone":              phone,
+		"ipo_date":           ipoDate,
+		"logo":               "",
+		"phone":              "",
 		"website":            website,
 		"shares_outstanding": sharesOutstanding,
 		"market_cap":         marketCap,
 		"profile":            profile,
 		"updated_at":         updatedAt.UTC().Format(time.RFC3339Nano),
-		"index_market":       decodeJSON(indexMarketRaw),
-		"index_range":        decodeJSON(indexRangeRaw),
-		"index_performance":  decodeJSON(indexPerfRaw),
-		"index_liquidity":    decodeJSON(indexLiqRaw),
-		"index_market_cap":   decodeJSON(indexMCapRaw),
-		"index_proximity":    decodeJSON(indexProxRaw),
-		"advance_decline":    decodeJSON(advDeclRaw),
-		"index_constituents": decodeJSON(constituentsRaw),
-		"etf_market":         decodeJSON(etfMarketRaw),
-		"etf_range":          decodeJSON(etfRangeRaw),
-		"etf_tracking":       decodeJSON(etfTrackingRaw),
-		"etf_liquidity":      decodeJSON(etfLiquidityRaw),
-		"etf_classification": decodeJSON(etfClassRaw),
-		"bond_market":        decodeJSON(bondMarketRaw),
-		"bond_liquidity":     decodeJSON(bondLiquidityRaw),
-		"bond_specification": decodeJSON(bondSpecRaw),
+		"classification":     classification,
+		"company_profile":    companyProfile,
+		"key_stats":          keyStats,
+		"fund_info":          fundInfo,
+		"fund_profile":       fundProfile,
+		"trading_info":       tradingInfo,
+		"index_membership":   indexMembership,
+		"etf_classification": classification,
+		"etf_market":         keyStats,
 	}
 	return out, true, nil
 }

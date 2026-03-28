@@ -72,30 +72,45 @@ const q = `
 SELECT
     upper(trim(coalesce(i.instrument_id, ''))) AS instrument_id,
     upper(trim(coalesce(i.symbol, ''))) AS symbol,
-    upper(trim(coalesce(i.exchange, ex.exchange_id, ex.mic, ex.name, ''))) AS exchange,
+    upper(trim(coalesce(il.listing_exchange, ex.exchange_id, ex.mic, ex.name, i.market, ''))) AS exchange,
     upper(trim(coalesce(i.asset_class, ''))) AS asset_class,
-    upper(trim(coalesce(f.currency, ''))) AS currency,
-    upper(trim(coalesce(ii.exchange_ticker, ii.bse_code, ''))) AS exchange_ticker
+    upper(trim(coalesce(ex.currency, ''))) AS currency,
+    upper(trim(coalesce(il.listing_symbol, i.symbol, ''))) AS exchange_ticker
 FROM instruments i
 LEFT JOIN instrument_identifiers ii
     ON ii.instrument_id = i.instrument_id
-LEFT JOIN fundamentals f
-    ON f.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+    SELECT
+        upper(trim(coalesce(li->>'exchange', ''))) AS listing_exchange,
+        upper(trim(coalesce(li->>'symbol', li->>'trading_symbol', ''))) AS listing_symbol
+    FROM jsonb_array_elements(coalesce(ii.listings, '[]'::jsonb)) AS li
+    ORDER BY
+        CASE
+            WHEN upper(trim(coalesce(li->>'exchange', ''))) = ANY($1) THEN 0
+            WHEN upper(trim(coalesce(li->>'segment', ''))) = ANY($1) THEN 1
+            ELSE 2
+        END,
+        CASE
+            WHEN lower(trim(coalesce(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
+            ELSE 1
+        END
+    LIMIT 1
+) il ON TRUE
 LEFT JOIN exchanges ex
-    ON upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
-    OR upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.mic, '')))
-    OR upper(trim(coalesce(i.exchange, ''))) = upper(trim(coalesce(ex.name, '')))
+    ON upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
+    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.mic, '')))
+    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.name, '')))
 WHERE
     i.active = TRUE
     AND (
-        upper(trim(coalesce(i.exchange, ''))) = ANY($1)
+        upper(trim(coalesce(il.listing_exchange, ''))) = ANY($1)
+        OR upper(trim(coalesce(i.market, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.exchange_id, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.mic, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.name, ''))) = ANY($1)
     )
     AND trim(coalesce(i.symbol, '')) <> ''
 ORDER BY
-    coalesce(f.market_cap, 0) DESC,
     i.updated_at DESC,
     symbol ASC
 LIMIT $2`
@@ -163,11 +178,6 @@ func subscriptionSymbolForSource(row securityMasterRow, source string) string {
 
 	switch exchange {
 	case "NSE", "BSE", "XNSE", "XBOM":
-		if ticker != "" {
-			if normalized := normalizeProviderTickerSymbol(ticker); normalized != "" {
-				return normalized
-			}
-		}
 		return normalizeProviderTickerSymbol(base)
 	default:
 		if normalized := normalizeProviderTickerSymbol(base); normalized != "" {

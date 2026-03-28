@@ -491,7 +491,7 @@ func (s *SearchEngine) loadBloom(ctx context.Context) {
 		SELECT symbol
 		FROM instruments
 		WHERE active = TRUE AND symbol IS NOT NULL
-		ORDER BY popularity_score DESC
+		ORDER BY updated_at DESC, symbol ASC
 		LIMIT $1
 	`, loadLimit)
 	if err != nil {
@@ -756,36 +756,31 @@ func (s *SearchEngine) searchSecurityMasterPostgresSuggest(ctx context.Context, 
 	sql := `SELECT
 	i.instrument_id,
 	i.symbol,
-	COALESCE(f.name, i.name) AS name,
+	COALESCE(i.name, '') AS name,
 	COALESCE(i.asset_class, '') AS type,
-	COALESCE(i.exchange, '') AS exchange,
-	COALESCE(f.currency, '') AS currency,
-	COALESCE(i.country, f.country, '') AS country,
-	COALESCE(f.sector, '') AS sector,
+	COALESCE(i.market, '') AS exchange,
+	COALESCE(ex.currency, '') AS currency,
+	COALESCE(i.country, ex.country, '') AS country,
+	COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
 	'' AS industry,
-	COALESCE(f.market_cap, 0) AS market_cap
+	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
 FROM instruments i
-LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
+LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
+LEFT JOIN exchanges ex ON upper(trim(ex.exchange_id)) = upper(trim(i.market)) OR upper(trim(ex.mic)) = upper(trim(i.market))
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
 WHERE i.active = TRUE
 AND (
 	LOWER(i.symbol) = LOWER($1)
 	OR i.symbol ILIKE $1 || '%'
-	OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
-	OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.figi, '')) = UPPER($1)
+	OR LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%'
 	OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.reuters_ticker, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.sedol, '')) = UPPER($1)
 	OR UPPER(i.instrument_id) = UPPER($1)
 )
 ORDER BY
 	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
 	CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
-	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
-	COALESCE(f.market_cap, 0) DESC,
+	CASE WHEN LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
+	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) DESC,
 	i.symbol ASC
 LIMIT $2`
 
@@ -1148,7 +1143,7 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
 	i.instrument_id,
 	i.symbol,
 	COALESCE(i.name, '') AS name,
-	COALESCE(i.exchange, '') AS exchange,
+	COALESCE(i.market, '') AS exchange,
 	COALESCE(i.market, '') AS market,
 	COALESCE(i.country, '') AS country,
 	COALESCE(i.asset_class, '') AS asset_class,
@@ -1181,8 +1176,8 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 	AND ($3 = '' OR upper(i.symbol) = upper($3))
 	AND (
 		$4 = ''
-		OR (position(',' in $4) > 0 AND upper(i.exchange) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*')))
-		OR (position(',' in $4) = 0 AND i.exchange ILIKE '%' || $4 || '%')
+		OR (position(',' in $4) > 0 AND upper(i.market) = ANY(regexp_split_to_array(upper($4), '\\s*,\\s*')))
+		OR (position(',' in $4) = 0 AND i.market ILIKE '%' || $4 || '%')
 	)
 	AND (
 		$5 = ''
@@ -1194,11 +1189,11 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 		OR i.symbol ILIKE '%' || $6 || '%'
 		OR COALESCE(i.name, '') ILIKE '%' || $6 || '%'
 		OR i.instrument_id ILIKE '%' || $6 || '%'
-		OR COALESCE(i.exchange, '') ILIKE '%' || $6 || '%'
+		OR COALESCE(i.market, '') ILIKE '%' || $6 || '%'
 		OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
 	)
 	AND (NOT $7 OR i.active = TRUE)
-ORDER BY COALESCE(p.bar_time, i.updated_at) DESC, i.popularity_score DESC, i.symbol ASC
+ORDER BY COALESCE(p.bar_time, i.updated_at) DESC, i.updated_at DESC, i.symbol ASC
 LIMIT $8 OFFSET $9`
 
 	rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit, offset)
@@ -1321,8 +1316,8 @@ WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
 	AND ($2 = '' OR upper(i.symbol) = upper($2))
 	AND (
 		$3 = ''
-		OR (position(',' in $3) > 0 AND upper(i.exchange) = ANY(regexp_split_to_array(upper($3), '\\s*,\\s*')))
-		OR (position(',' in $3) = 0 AND i.exchange ILIKE '%' || $3 || '%')
+		OR (position(',' in $3) > 0 AND upper(i.market) = ANY(regexp_split_to_array(upper($3), '\\s*,\\s*')))
+		OR (position(',' in $3) = 0 AND i.market ILIKE '%' || $3 || '%')
 	)
 	AND (
 		$4 = ''
@@ -1334,7 +1329,7 @@ WHERE ($1 = '' OR upper(i.instrument_id) = upper($1))
 		OR i.symbol ILIKE '%' || $5 || '%'
 		OR COALESCE(i.name, '') ILIKE '%' || $5 || '%'
 		OR i.instrument_id ILIKE '%' || $5 || '%'
-		OR COALESCE(i.exchange, '') ILIKE '%' || $5 || '%'
+		OR COALESCE(i.market, '') ILIKE '%' || $5 || '%'
 		OR COALESCE(i.country, '') ILIKE '%' || $5 || '%'
 	)
 	AND (NOT $6 OR i.active = TRUE)`
@@ -1423,70 +1418,66 @@ func (s *SearchEngine) searchSecurityMasterPostgres(ctx context.Context, q strin
 		return nil, false, err
 	}
 
-	target := offset + limit + 1
+	target := limit + 1
 	if target < 1 {
-		target = limit + 1
+		target = 1
 	}
 
-	prefixSQL := `SELECT
+	sql := `SELECT
 	i.instrument_id,
 	i.symbol,
-	COALESCE(f.name, i.name) AS name,
+	COALESCE(i.name, '') AS name,
 	COALESCE(i.asset_class, '') AS type,
-	COALESCE(i.exchange, '') AS exchange,
-	COALESCE(f.currency, '') AS currency,
-	COALESCE(i.country, f.country, '') AS country,
-	COALESCE(f.sector, '') AS sector,
+	COALESCE(i.market, '') AS exchange,
+	COALESCE(ex.currency, '') AS currency,
+	COALESCE(i.country, ex.country, '') AS country,
+	COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
 	'' AS industry,
-	COALESCE(f.market_cap, 0) AS market_cap
+	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap
 FROM instruments i
-LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
+LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
+LEFT JOIN exchanges ex ON upper(trim(ex.exchange_id)) = upper(trim(i.market)) OR upper(trim(ex.mic)) = upper(trim(i.market))
 LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
 WHERE i.active = TRUE
 AND (
 	LOWER(i.symbol) = LOWER($1)
 	OR i.symbol ILIKE $1 || '%'
-	OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
-	OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.figi, '')) = UPPER($1)
+	OR LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%'
+	OR i.symbol ILIKE '%' || $1 || '%'
+	OR COALESCE(i.name, '') ILIKE '%' || $1 || '%'
 	OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.reuters_ticker, '')) = UPPER($1)
-	OR UPPER(COALESCE(ii.sedol, '')) = UPPER($1)
 	OR UPPER(i.instrument_id) = UPPER($1)
 )
 ORDER BY
 	CASE WHEN LOWER(i.symbol) = LOWER($1) THEN 100 ELSE 0 END DESC,
 	CASE WHEN i.symbol ILIKE $1 || '%' THEN 50 ELSE 0 END DESC,
-	CASE WHEN LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
-	COALESCE(f.market_cap, 0) DESC,
+	CASE WHEN LOWER(COALESCE(i.name, '')) LIKE LOWER($1) || '%' THEN 25 ELSE 0 END DESC,
+	CASE WHEN i.symbol ILIKE '%' || $1 || '%' THEN 10 ELSE 0 END DESC,
+	COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) DESC,
 	i.symbol ASC
-LIMIT $2`
+LIMIT $2 OFFSET $3`
 
-	prefixRows, err := pool.Query(ctx, prefixSQL, q, target)
+	rows, err := pool.Query(ctx, sql, q, target, offset)
 	if err != nil {
-		return nil, false, fmt.Errorf("postgres prefix query failed: %w", err)
+		return nil, false, fmt.Errorf("postgres search query failed: %w", err)
 	}
-	defer prefixRows.Close()
+	defer rows.Close()
 
-	combined := make([]map[string]any, 0, target)
-	seen := make(map[string]struct{}, target)
-
-	for prefixRows.Next() {
+	out := make([]map[string]any, 0, target)
+	for rows.Next() {
 		var (
-			instrumentID       string
-			symbol             string
-			name               string
-			typeName           string
-			exchange           string
-			currency           string
-			country            string
-			sector             string
-			industry           string
-			marketCap          float64
+			instrumentID string
+			symbol       string
+			name         string
+			typeName     string
+			exchange     string
+			currency     string
+			country      string
+			sector       string
+			industry     string
+			marketCap    float64
 		)
-		if err := prefixRows.Scan(
+		if err := rows.Scan(
 			&instrumentID,
 			&symbol,
 			&name,
@@ -1498,151 +1489,34 @@ LIMIT $2`
 			&industry,
 			&marketCap,
 		); err != nil {
-			return nil, false, fmt.Errorf("postgres prefix scan failed: %w", err)
+			return nil, false, fmt.Errorf("postgres search scan failed: %w", err)
 		}
 
-		seen[instrumentID] = struct{}{}
-		combined = append(combined, map[string]any{
-			"instrument_id":         instrumentID,
-			"symbol":                 symbol,
-			"name":                   name,
-			"type":                   typeName,
-			"exchange":               exchange,
-			"currency":               currency,
-			"country":                country,
-			"sector":                 sector,
-			"industry":               industry,
-			"market_cap":             marketCap,
+		out = append(out, map[string]any{
+			"instrument_id": instrumentID,
+			"symbol":        symbol,
+			"name":          name,
+			"type":          typeName,
+			"exchange":      exchange,
+			"currency":      currency,
+			"country":       country,
+			"sector":        sector,
+			"industry":      industry,
+			"market_cap":    marketCap,
 		})
-		if len(combined) >= target {
-			break
-		}
 	}
-	if err := prefixRows.Err(); err != nil {
-		return nil, false, fmt.Errorf("postgres prefix rows error: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("postgres search rows error: %w", err)
 	}
 
-	if len(combined) < target {
-		excludeIDs := make([]string, 0, len(seen))
-		for id := range seen {
-			excludeIDs = append(excludeIDs, id)
-		}
-		if len(excludeIDs) > 500 {
-			excludeIDs = excludeIDs[:500]
-		}
-
-		fuzzySQL := `SELECT
-	i.instrument_id,
-	i.symbol,
-	COALESCE(f.name, i.name) AS name,
-	COALESCE(i.asset_class, '') AS type,
-	COALESCE(i.exchange, '') AS exchange,
-	COALESCE(f.currency, '') AS currency,
-	COALESCE(i.country, f.country, '') AS country,
-	COALESCE(f.sector, '') AS sector,
-	'' AS industry,
-	COALESCE(f.market_cap, 0) AS market_cap
-FROM instruments i
-LEFT JOIN fundamentals f ON f.instrument_id = i.instrument_id
-LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
-WHERE i.active = TRUE
-	AND (
-		i.symbol ILIKE '%' || $1 || '%'
-		OR COALESCE(f.name, i.name) ILIKE '%' || $1 || '%'
-	)
-	AND NOT (
-		LOWER(i.symbol) = LOWER($1)
-		OR i.symbol ILIKE $1 || '%'
-		OR LOWER(COALESCE(f.name, i.name)) LIKE LOWER($1) || '%'
-		OR UPPER(COALESCE(ii.exchange_ticker, '')) = UPPER($1)
-		OR UPPER(COALESCE(ii.bloomberg_ticker, '')) = UPPER($1)
-		OR UPPER(COALESCE(ii.cusip, '')) = UPPER($1)
-		OR UPPER(COALESCE(ii.figi, '')) = UPPER($1)
-		OR UPPER(COALESCE(ii.isin, '')) = UPPER($1)
-		OR UPPER(COALESCE(ii.reuters_ticker, '')) = UPPER($1)
-		OR UPPER(COALESCE(ii.sedol, '')) = UPPER($1)
-		OR UPPER(i.instrument_id) = UPPER($1)
-	)
-	AND (cardinality($2::text[]) = 0 OR i.instrument_id <> ALL($2::text[]))
-ORDER BY
-	CASE WHEN i.symbol ILIKE $1 || '%' THEN 10 ELSE 0 END DESC,
-	COALESCE(f.market_cap, 0) DESC,
-	i.symbol ASC
-LIMIT $3`
-
-		remaining := target - len(combined)
-		if remaining > 0 {
-			fuzzyRows, err := pool.Query(ctx, fuzzySQL, q, excludeIDs, remaining)
-			if err != nil {
-				return nil, false, fmt.Errorf("postgres fuzzy query failed: %w", err)
-			}
-			defer fuzzyRows.Close()
-
-			for fuzzyRows.Next() {
-				var (
-					instrumentID string
-					symbol       string
-					name         string
-					typeName     string
-					exchange     string
-					currency     string
-					country      string
-					sector       string
-					industry     string
-					marketCap    float64
-				)
-				if err := fuzzyRows.Scan(
-					&instrumentID,
-					&symbol,
-					&name,
-					&typeName,
-					&exchange,
-					&currency,
-					&country,
-					&sector,
-					&industry,
-					&marketCap,
-				); err != nil {
-					return nil, false, fmt.Errorf("postgres fuzzy scan failed: %w", err)
-				}
-				if _, exists := seen[instrumentID]; exists {
-					continue
-				}
-				seen[instrumentID] = struct{}{}
-				combined = append(combined, map[string]any{
-					"instrument_id": instrumentID,
-					"symbol":        symbol,
-					"name":          name,
-					"type":          typeName,
-					"exchange":      exchange,
-					"currency":      currency,
-					"country":       country,
-					"sector":        sector,
-					"industry":      industry,
-					"market_cap":    marketCap,
-				})
-				if len(combined) >= target {
-					break
-				}
-			}
-			if err := fuzzyRows.Err(); err != nil {
-				return nil, false, fmt.Errorf("postgres fuzzy rows error: %w", err)
-			}
-		}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
 	}
-
-	if offset >= len(combined) {
-		return []map[string]any{}, false, nil
+	if out == nil {
+		out = []map[string]any{}
 	}
-
-	end := offset + limit
-	if end > len(combined) {
-		end = len(combined)
-	}
-	hasMore := len(combined) > offset+limit
-
-	results := combined[offset:end]
-	return results, hasMore, nil
+	return out, hasMore, nil
 }
 func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query string, params map[string]string, expectedRows int) ([]map[string]any, error) {
 	endpoint := strings.TrimRight(s.cfg.ClickHouseEndpoint, "/")

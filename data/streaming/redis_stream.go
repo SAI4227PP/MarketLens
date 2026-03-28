@@ -712,6 +712,12 @@ func (r *RedisStream) SubscribeCandles(ctx context.Context, buffer int, interval
 				if err := json.Unmarshal([]byte(msg.Payload), &row); err != nil {
 					continue
 				}
+				if strings.TrimSpace(redisAsString(row["instrument_id"])) == "" {
+					continue
+				}
+				if strings.TrimSpace(redisAsString(row["symbol"])) == "" {
+					continue
+				}
 				if interval != "" && strings.ToLower(strings.TrimSpace(redisAsString(row["interval"]))) != interval {
 					continue
 				}
@@ -765,6 +771,13 @@ func (r *RedisStream) LatestCandleSnapshot(ctx context.Context, interval string,
 	for _, raw := range rawRows {
 		row := map[string]any{}
 		if err := json.Unmarshal([]byte(raw), &row); err != nil {
+			continue
+		}
+		// Enforce new identity shape in snapshots.
+		if strings.TrimSpace(redisAsString(row["instrument_id"])) == "" {
+			continue
+		}
+		if strings.TrimSpace(redisAsString(row["symbol"])) == "" {
 			continue
 		}
 		if source != "" && strings.ToLower(strings.TrimSpace(redisAsString(row["source"]))) != source {
@@ -1905,7 +1918,7 @@ func redisPayloadToMarketEvent(raw string) (connectors.MarketEvent, error) {
 	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
 		return connectors.MarketEvent{}, err
 	}
-	return connectors.MarketEvent{
+	evt := connectors.MarketEvent{
 		InstrumentID: strings.TrimSpace(redisAsString(obj["instrument_id"])),
 		Symbol:       strings.ToUpper(strings.TrimSpace(redisAsString(obj["symbol"]))),
 		Exchange:     strings.ToUpper(strings.TrimSpace(redisAsString(obj["exchange"]))),
@@ -1922,7 +1935,14 @@ func redisPayloadToMarketEvent(raw string) (connectors.MarketEvent, error) {
 		BidSize:      toFloat(obj["bid_size"]),
 		AskSize:      toFloat(obj["ask_size"]),
 		Quality:      strings.TrimSpace(redisAsString(obj["quality"])),
-	}, nil
+	}
+	if strings.TrimSpace(evt.InstrumentID) == "" || strings.TrimSpace(evt.Symbol) == "" {
+		return connectors.MarketEvent{}, errors.New("invalid redis payload: missing instrument_id or symbol")
+	}
+	if strings.TrimSpace(evt.Exchange) == "" {
+		evt.Exchange = defaultExchangeForSource(evt)
+	}
+	return evt, nil
 }
 
 func redisAsString(v any) string {

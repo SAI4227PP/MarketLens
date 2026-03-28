@@ -541,7 +541,7 @@ func (p *KafkaMarketProcessor) replayLatestRedisToPostgres(ctx context.Context) 
 			AskSize:      asFloat64(row["ask_size"]),
 			Quality:      strings.TrimSpace(asString(row["quality"])),
 		}
-		if evt.Symbol == "" || evt.Source == "" || evt.EventType == "" || evt.EventTime <= 0 {
+		if evt.InstrumentID == "" || evt.Symbol == "" || evt.Source == "" || evt.EventType == "" || evt.EventTime <= 0 {
 			continue
 		}
 		if err := p.postgres.Publish(ctx, evt); err != nil {
@@ -762,6 +762,9 @@ func asBool(v any) bool {
 }
 
 func validateMarketEvent(evt connectors.MarketEvent) error {
+	if strings.TrimSpace(evt.InstrumentID) == "" {
+		return errors.New("invalid event: missing instrument_id")
+	}
 	if strings.TrimSpace(evt.Symbol) == "" {
 		return errors.New("invalid event: missing symbol")
 	}
