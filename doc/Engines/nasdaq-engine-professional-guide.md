@@ -344,8 +344,8 @@ Defined in `ClickHouseRecordStore.Setup`:
 - `nasdaq_earnings_estimate`
 - `earnings_analytics` (precomputed per-symbol earnings analytics)
 - `mv_earnings_analytics` (materialized view into `earnings_analytics`)
-- `prices_daily` (symbol daily close series)
-- `mv_prices_daily` (materialized view from `factor_timeseries`)
+- `daily_candles` (symbol daily close series)
+- `mv_daily_candles` (materialized view from `factor_timeseries`)
 - `fundamentals.market_cap` (latest by `updated_at`)
 
 Schema characteristics:

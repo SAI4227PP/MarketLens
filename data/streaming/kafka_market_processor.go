@@ -69,9 +69,9 @@ func NewKafkaMarketProcessor(
 
 	channels := []string{"trades", "quotes", "bars", "meta", "snapshots", "indices"}
 	if src == "nse" {
-		// NSE connector publishes derived trades + index heatmap payloads.
+		// NSE connector publishes derived trades + snapshots + index heatmap payloads.
 		// Avoid binding consumers to channels that may never be created.
-		channels = []string{"trades", "indices", "calendar_announcements", "calendar_actions"}
+		channels = []string{"trades", "snapshots", "indices", "calendar_announcements", "calendar_actions"}
 	} else if src == "alpaca" {
 		// Alpaca connector publishes trades/quotes/snapshots/meta.
 		// Avoid binding to channels that are not produced.

@@ -1259,9 +1259,9 @@ SELECT
     avg((((p5.close_price - p0.close_price) / p0.close_price) * 100.0) * sign(e.surprise_percent)) AS directional_drift_5d,
     count() AS drift_samples
 FROM earnings e
-INNER JOIN %s.prices_daily p0
+INNER JOIN %s.daily_candles p0
     ON p0.symbol = e.symbol AND p0.d = e.report_date
-INNER JOIN %s.prices_daily p5
+INNER JOIN %s.daily_candles p5
     ON p5.symbol = e.symbol AND p5.d = addDays(e.report_date, 5)
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase)
 	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
@@ -1299,9 +1299,9 @@ func (n *NasdaqEarningsEngine) getMarketPostEarningsDrift5D(ctx context.Context,
 )
 SELECT avg(((p5.close_price - p0.close_price) / p0.close_price) * 100.0) AS market_drift_5d
 FROM earnings_dates e
-INNER JOIN %s.prices_daily p0
+INNER JOIN %s.daily_candles p0
     ON p0.symbol = 'SPY' AND p0.d = e.report_date
-INNER JOIN %s.prices_daily p5
+INNER JOIN %s.daily_candles p5
     ON p5.symbol = 'SPY' AND p5.d = addDays(e.report_date, 5)
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase)
 	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
@@ -2260,3 +2260,4 @@ func syntheticEPSBand(epsAvg *float64, stdSurprise float64) (*float64, *float64)
 	high := *epsAvg + band
 	return &low, &high
 }
+

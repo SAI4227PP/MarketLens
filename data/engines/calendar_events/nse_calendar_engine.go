@@ -34,6 +34,7 @@ type NSECalendarEngineConfig struct {
 
 type CalendarEvent struct {
 	EventID         string   `json:"eventId"`
+	InstrumentID    string   `json:"instrumentId"`
 	Exchange        string   `json:"exchange"`
 	Symbol          string   `json:"symbol"`
 	Name            string   `json:"name"`
@@ -70,6 +71,7 @@ type CalendarEvent struct {
 func (e CalendarEvent) MarshalJSON() ([]byte, error) {
 	base := map[string]any{
 		"eventId":         e.EventID,
+		"instrumentId":    e.InstrumentID,
 		"exchange":        e.Exchange,
 		"symbol":          e.Symbol,
 		"name":            e.Name,
@@ -1240,7 +1242,7 @@ func classifyCorporateAction(subject string) string {
 	}
 }
 var (
-	caValueRegex = regexp.MustCompile(`(?i)(rs|re|₹|inr)\s*([\d]+(?:\.\d+)?)(?:/-)?`)
+	caValueRegex = regexp.MustCompile(`(?i)(rs|re|\u20B9|inr)\s*([\d]+(?:\.\d+)?)(?:/-)?`)
 	caRatioRegex = regexp.MustCompile(`\d+\s*:\s*\d+`)
 )
 
@@ -1264,7 +1266,7 @@ func buildCAHeadline(actionType string, value *float64, ratio, symbol string) st
 	switch actionType {
 	case "dividend":
 		if value != nil {
-			return fmt.Sprintf("%s dividend ₹%.2f", s, *value)
+			return fmt.Sprintf("%s dividend \u20B9%.2f", s, *value)
 		}
 		return fmt.Sprintf("%s dividend", s)
 	case "bonus":

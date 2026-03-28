@@ -52,6 +52,7 @@ Example response shape:
   "events": [
     {
       "eventId": "INFY|earnings|2026-03-23",
+      "instrumentId": "INE009A01021",
       "symbol": "INFY",
       "eventType": "earnings",
       "eventCategory": "earnings",
@@ -99,6 +100,7 @@ Example response shape:
   "events": [
     {
       "eventId": "RELIANCE|dividend|2026-03-22",
+      "instrumentId": "INE002A01018",
       "symbol": "RELIANCE",
       "eventType": "dividend",
       "eventCategory": "corporate_action",
@@ -147,6 +149,7 @@ Example response shape:
   "events": [
     {
       "eventId": "RELIANCE|dividend|2026-03-22",
+      "instrumentId": "INE002A01018",
       "symbol": "RELIANCE",
       "eventType": "dividend",
       "eventCategory": "corporate_action",
@@ -159,6 +162,7 @@ Example response shape:
     },
     {
       "eventId": "INFY|earnings|2026-03-23",
+      "instrumentId": "INE009A01021",
       "symbol": "INFY",
       "eventType": "earnings",
       "eventCategory": "earnings",
@@ -174,5 +178,7 @@ Example response shape:
 
 ## Notes
 - Data source is PostgreSQL tables corporate_announcements and corporate_actions.
+- Both tables store `instrument_id` alongside `symbol`.
+- `instrument_id` is resolved at write time from `instruments` + `instrument_identifiers`.
 - The all endpoint is a UNION ALL merge of both sources with stream labels.
 - Pagination is applied at query time using limit and offset.

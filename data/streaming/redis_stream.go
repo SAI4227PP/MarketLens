@@ -132,7 +132,7 @@ func (r *RedisStream) Publish(ctx context.Context, evt connectors.MarketEvent) e
 	}
 	if !isQuoteEventType(eventType) {
 		values["price"] = strconv.FormatFloat(price, 'f', -1, 64)
-		if !isSnapshotEventType(eventType) {
+		if evt.Size > 0 {
 			values["size"] = strconv.FormatFloat(evt.Size, 'f', -1, 64)
 		}
 	}
@@ -1997,7 +1997,7 @@ func sanitizeLatestSnapshotRow(row map[string]any) map[string]any {
 		delete(row, "price")
 		delete(row, "size")
 	}
-	if isSnapshotEventType(eventType) {
+	if toFloat(row["size"]) <= 0 {
 		delete(row, "size")
 	}
 	if isTradeEventType(eventType) {

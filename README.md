@@ -27,7 +27,7 @@ Kafka Stream Processor
         |
         +--> Market State Engine -> /v1/ws/market/stream
         +--> Redis latest cache
-        +--> Postgres bars (prices_intraday, prices_daily)
+        +--> Postgres market model (live_snapshot, intraday_candles, daily_candles)
         +--> ClickHouse tick sink
         |
         v
@@ -98,7 +98,7 @@ Primary datasets include:
 - factor core: `fundamental_factors`, `factor_timeseries`, `factor_snapshot`
 - rank layer: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`, `factor_rank_snapshot`
 - feature/factor governance: `feature_definitions`, `feature_store`, `factor_definitions`, `factor_library_values`
-- returns/risk support: `prices_daily`, `daily_returns`
+- returns/risk support: `daily_candles`, `daily_returns`
 - research registry: `alpha_strategies`, `strategy_returns`, `strategy_genomes`, `strategy_metrics`
 - macro/search/earnings: `macro_*`, `nasdaq_*`, `earnings_analytics`
 - security master/fundamentals: `exchanges`, `instruments`, `instrument_identifiers`, `fundamentals`, `financial_statements`, `earnings`, `ratios`
@@ -115,8 +115,8 @@ PostgreSQL security-master notes:
 - `market_data.payload` accepts JSON `object` or `array` and is GIN-indexed for JSON queries.
 - `fundamentals.profile` is enforced as JSON `object` and is GIN-indexed.
 - time-series pruning/scans are optimized with BRIN indexes:
-  - `idx_prices_intraday_brin` on `prices_intraday(bar_time)`
-  - `idx_prices_daily_brin` on `prices_daily(trade_date)`
+  - `idx_intraday_candles_brin` on `intraday_candles(candle_start)`
+  - `idx_daily_candles_brin` on `daily_candles(trade_date)`
 
 Scale/safety highlights:
 - `feature_store` partitioning: `(toYYYYMM(date), exchange)` for multi-exchange pruning
@@ -163,7 +163,16 @@ PostgreSQL retention jobs:
 - `cleanup_old_price_partitions(retention_months default 36)` for monthly partition cleanup.
 - `cleanup_market_data(retention_days default 7)` for raw payload retention control.
 - optional future tuning (not enabled by default):
-  - `ALTER TABLE prices_intraday SET (autovacuum_vacuum_scale_factor = 0.01);`
+  - `ALTER TABLE intraday_candles SET (autovacuum_vacuum_scale_factor = 0.01);`
+
+Market API endpoints (price/search):
+- `GET /v1/instruments/intraday` returns instrument rows with compact price block:
+  - `price.value`, `price.change`, `price.change_pct`, `price.open`, `price.high`, `price.low`, `price.prev`
+- `GET /v1/instruments/price?instrument_id=<id>` returns one instrument only:
+  - `{ "instrument_id": "...", "price": { ... } }`
+
+Calendar API identity:
+- NSE calendar rows now store and return both `symbol` and `instrument_id`.
 
 ## 7. API and Engine Docs
 Endpoint contracts are maintained in engine-specific docs to avoid README drift.

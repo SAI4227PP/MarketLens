@@ -364,6 +364,7 @@ func buildKafkaRecordByChannel(channel string, evt connectors.MarketEvent) map[s
 	case "snapshots":
 		base["is_synthetic"] = true
 		base["price"] = evt.Price
+		base["size"] = evt.Size
 		base["bid"] = evt.Bid
 		base["ask"] = evt.Ask
 		base["bid_size"] = evt.BidSize
@@ -470,6 +471,7 @@ func schemaForChannel(channel string) string {
 	    {"name":"ingest_time","type":"long"},
 	    {"name":"sequence","type":"long"},
 	    {"name":"price","type":"double"},
+	    {"name":"size","type":"double","default":0},
 	    {"name":"bid","type":"double"},
 	    {"name":"ask","type":"double"},
 	    {"name":"bid_size","type":"double","default":0},
@@ -500,8 +502,6 @@ func schemaForChannel(channel string) string {
 	        {"name":"ffmc","type":"double"},
 	        {"name":"dayHigh","type":"double"},
 	        {"name":"dayLow","type":"double"},
-	        {"name":"yearHigh","type":"double"},
-	        {"name":"yearLow","type":"double"},
 	        {"name":"meta","type":{
 	          "type":"record",
 	          "name":"NSEHeatmapMetaV1",

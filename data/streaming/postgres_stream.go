@@ -93,91 +93,80 @@ func (p *PostgresStream) Setup(ctx context.Context) error {
 		return nil
 	}
 const ddl = `
-CREATE TABLE IF NOT EXISTS prices_intraday (
+CREATE TABLE IF NOT EXISTS live_snapshot (
     id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
-    symbol VARCHAR(32) NOT NULL,
-    bar_time TIMESTAMPTZ NOT NULL,
-    interval VARCHAR(10) NOT NULL,
-    open NUMERIC(18,6) NOT NULL,
-    high NUMERIC(18,6) NOT NULL,
-    low NUMERIC(18,6) NOT NULL,
-    close NUMERIC(18,6) NOT NULL,
-    volume BIGINT NOT NULL DEFAULT 0,
-    trades_count INTEGER NOT NULL DEFAULT 0,
-    vwap NUMERIC(18,6),
-    bid NUMERIC(18,6),
-    ask NUMERIC(18,6),
-    exchange VARCHAR(16),
-    currency VARCHAR(8),
+    symbol VARCHAR(32),
+    segment VARCHAR(32) NOT NULL DEFAULT 'EQUITY',
+    trading_status VARCHAR(32) NOT NULL DEFAULT 'Active',
+    prices JSONB NOT NULL DEFAULT '{}'::jsonb,
+    change_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+    range_52_week JSONB NOT NULL DEFAULT '{}'::jsonb,
+    day_range JSONB NOT NULL DEFAULT '{}'::jsonb,
+    circuit_limits JSONB NOT NULL DEFAULT '{}'::jsonb,
+    market_depth JSONB NOT NULL DEFAULT '{}'::jsonb,
+    pre_open JSONB NOT NULL DEFAULT '{}'::jsonb,
+    feed_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (instrument_id, interval)
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (instrument_id)
 );
 
-CREATE TABLE IF NOT EXISTS prices_daily (
+CREATE TABLE IF NOT EXISTS daily_candles (
     id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
-    symbol VARCHAR(32) NOT NULL,
+    symbol VARCHAR(32),
     trade_date DATE NOT NULL,
     open NUMERIC(18,6) NOT NULL,
     high NUMERIC(18,6) NOT NULL,
     low NUMERIC(18,6) NOT NULL,
     close NUMERIC(18,6) NOT NULL,
-    adjusted_close NUMERIC(18,6),
-    volume BIGINT NOT NULL DEFAULT 0,
-    trades_count INTEGER NOT NULL DEFAULT 0,
+    previous_close NUMERIC(18,6),
+    volume BIGINT,
+    turnover NUMERIC(20,4),
     vwap NUMERIC(18,6),
-    exchange VARCHAR(16),
-    currency VARCHAR(8),
+    change_abs NUMERIC(18,6),
+    change_pct NUMERIC(18,6),
+    range_52_week_high NUMERIC(18,6),
+    range_52_week_low NUMERIC(18,6),
+    source JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (instrument_id, trade_date)
 );
 
-CREATE INDEX IF NOT EXISTS idx_prices_intraday_instrument_time ON prices_intraday(instrument_id, bar_time DESC);
-CREATE INDEX IF NOT EXISTS idx_prices_intraday_interval ON prices_intraday(interval);
-CREATE INDEX IF NOT EXISTS idx_prices_daily_instrument_date ON prices_daily(instrument_id, trade_date DESC);
+CREATE TABLE IF NOT EXISTS intraday_candles (
+    id BIGSERIAL PRIMARY KEY,
+    instrument_id VARCHAR(64) NOT NULL,
+    symbol VARCHAR(32),
+    interval VARCHAR(10) NOT NULL,
+    candle_start TIMESTAMPTZ NOT NULL,
+    candle_end TIMESTAMPTZ NOT NULL,
+    open NUMERIC(18,6) NOT NULL,
+    high NUMERIC(18,6) NOT NULL,
+    low NUMERIC(18,6) NOT NULL,
+    close NUMERIC(18,6) NOT NULL,
+    volume BIGINT,
+    turnover NUMERIC(20,4),
+    vwap NUMERIC(18,6),
+    is_closed BOOLEAN NOT NULL DEFAULT TRUE,
+    source JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (instrument_id, interval, candle_start)
+);
 
--- Keep only the latest intraday row per instrument+interval (current snapshot semantics).
-DELETE FROM prices_intraday p
-USING (
-    SELECT id
-    FROM (
-        SELECT id,
-               ROW_NUMBER() OVER (
-                   PARTITION BY instrument_id, interval
-                   ORDER BY bar_time DESC, created_at DESC, id DESC
-               ) AS rn
-        FROM prices_intraday
-    ) ranked
-    WHERE ranked.rn > 1
-) stale
-WHERE p.id = stale.id;
-
--- Migrate legacy uniqueness (instrument_id, bar_time, interval) -> (instrument_id, interval).
-DO $$
-BEGIN
-    IF EXISTS (
-        SELECT 1
-        FROM pg_constraint
-        WHERE conname = 'prices_intraday_instrument_id_bar_time_interval_key'
-    ) THEN
-        ALTER TABLE prices_intraday
-            DROP CONSTRAINT prices_intraday_instrument_id_bar_time_interval_key;
-    END IF;
-END $$;
-
--- Keep only the table-level unique constraint (prices_intraday_instrument_id_interval_key)
--- to avoid duplicate unique indexes on the same key.
-DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
+CREATE INDEX IF NOT EXISTS idx_live_snapshot_symbol ON live_snapshot(symbol);
+CREATE INDEX IF NOT EXISTS idx_daily_candles_instrument_date ON daily_candles(instrument_id, trade_date DESC);
+CREATE INDEX IF NOT EXISTS idx_intraday_candles_instr_interval_time ON intraday_candles(instrument_id, interval, candle_start DESC);
 
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'fk_prices_intraday_instrument'
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_live_snapshot_instrument'
     ) THEN
-        ALTER TABLE prices_intraday
-            ADD CONSTRAINT fk_prices_intraday_instrument
+        ALTER TABLE live_snapshot
+            ADD CONSTRAINT fk_live_snapshot_instrument
             FOREIGN KEY (instrument_id)
             REFERENCES instruments(instrument_id)
             ON UPDATE CASCADE
@@ -188,10 +177,24 @@ END $$;
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'fk_prices_daily_instrument'
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_daily_candles_instrument'
     ) THEN
-        ALTER TABLE prices_daily
-            ADD CONSTRAINT fk_prices_daily_instrument
+        ALTER TABLE daily_candles
+            ADD CONSTRAINT fk_daily_candles_instrument
+            FOREIGN KEY (instrument_id)
+            REFERENCES instruments(instrument_id)
+            ON UPDATE CASCADE
+            ON DELETE CASCADE;
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_intraday_candles_instrument'
+    ) THEN
+        ALTER TABLE intraday_candles
+            ADD CONSTRAINT fk_intraday_candles_instrument
             FOREIGN KEY (instrument_id)
             REFERENCES instruments(instrument_id)
             ON UPDATE CASCADE
@@ -204,6 +207,18 @@ ALTER TABLE IF EXISTS corporate_announcements
 
 ALTER TABLE IF EXISTS corporate_announcements
     ADD COLUMN IF NOT EXISTS attachment_url TEXT;
+
+ALTER TABLE IF EXISTS corporate_announcements
+	ADD COLUMN IF NOT EXISTS instrument_id VARCHAR(64);
+
+ALTER TABLE IF EXISTS corporate_actions
+	ADD COLUMN IF NOT EXISTS instrument_id VARCHAR(64);
+
+CREATE INDEX IF NOT EXISTS idx_corporate_announcements_instrument_id
+	ON corporate_announcements(instrument_id);
+
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_instrument_id
+	ON corporate_actions(instrument_id);
 `
 	_, err := p.pool.Exec(ctx, ddl)
 	return err
@@ -235,7 +250,7 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 	}
 
 	// Quote updates are used only to maintain bid/ask cache.
-	if eventType == "q" {
+	if eventType == "q" || eventType == "quote" {
 		p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
 		return nil
 	}
@@ -246,12 +261,12 @@ func (p *PostgresStream) Publish(ctx context.Context, evt connectors.MarketEvent
 		if eventType == "snapshot" {
 			p.updateQuoteCache(instrumentID, symbol, evt.Bid, evt.Ask, evt.EventTime)
 		}
-		if (eventType != "t" && eventType != "snapshot") || evt.Price <= 0 {
+		if (eventType != "t" && eventType != "trade" && eventType != "snapshot") || evt.Price <= 0 {
 			return nil
 		}
 	} else {
 		// Non-NSE sources stay strict trade+size for quant-grade OHLC.
-		if eventType != "t" || evt.Price <= 0 || evt.Size <= 0 {
+		if (eventType != "t" && eventType != "trade") || evt.Price <= 0 || evt.Size <= 0 {
 			return nil
 		}
 	}
@@ -333,21 +348,25 @@ func (p *PostgresStream) upsertCorporateAnnouncement(ctx context.Context, record
 	if eventTime == "" {
 		eventTime = "UNKNOWN"
 	}
+	exchange := normalizeCalendarText(asString(record["exchange"]), "NSE")
+	symbol := strings.ToUpper(strings.TrimSpace(asString(record["symbol"])))
+	instrumentID := p.resolveCalendarInstrumentID(ctx, symbol, exchange)
 
 	_, err := p.pool.Exec(ctx, `
 INSERT INTO corporate_announcements (
-	event_id, exchange, symbol, name, sector, event_type, event_category,
+	event_id, instrument_id, exchange, symbol, name, sector, event_type, event_category,
 	date, event_timestamp, event_time, headline, short_title, display_date,
 	event_group, description, attachment_text, attachment_url, is_important, importance_score,
 	is_upcoming, days_to_event, source, raw_type, ingested_at
 ) VALUES (
-	$1, $2, $3, $4, $5, $6, $7,
-	$8::date, $9, $10, $11, $12, $13,
-	$14, $15, $16, $17, $18, $19,
-	$20, $21, $22, $23, NOW()
+	$1, $2, $3, $4, $5, $6, $7, $8,
+	$9::date, $10, $11, $12, $13, $14,
+	$15, $16, $17, $18, $19, $20,
+	$21, $22, $23, $24, NOW()
 )
 ON CONFLICT (event_id)
 DO UPDATE SET
+	instrument_id = EXCLUDED.instrument_id,
 	exchange = EXCLUDED.exchange,
 	symbol = EXCLUDED.symbol,
 	name = EXCLUDED.name,
@@ -373,8 +392,9 @@ DO UPDATE SET
 	ingested_at = NOW()
 `,
 		eventID,
-		normalizeCalendarText(asString(record["exchange"]), "NSE"),
-		strings.ToUpper(strings.TrimSpace(asString(record["symbol"]))),
+		normalizeNullableText(instrumentID),
+		exchange,
+		symbol,
 		normalizeCalendarText(asString(record["name"]), "UNKNOWN"),
 		normalizeNullableText(asString(record["sector"])),
 		normalizeCalendarText(asString(record["event_type"]), "other"),
@@ -419,21 +439,25 @@ func (p *PostgresStream) upsertCorporateAction(ctx context.Context, record map[s
 	if eventTime == "" {
 		eventTime = "UNKNOWN"
 	}
+	exchange := normalizeCalendarText(asString(record["exchange"]), "NSE")
+	symbol := strings.ToUpper(strings.TrimSpace(asString(record["symbol"])))
+	instrumentID := p.resolveCalendarInstrumentID(ctx, symbol, exchange)
 
 	_, err := p.pool.Exec(ctx, `
 INSERT INTO corporate_actions (
-	event_id, exchange, symbol, name, sector, event_type, event_category,
+	event_id, instrument_id, exchange, symbol, name, sector, event_type, event_category,
 	date, event_timestamp, event_time, headline, short_title, display_date,
 	event_group, description, ex_date, record_date, value, currency,
 	is_important, importance_score, is_upcoming, days_to_event, source, raw_type, ingested_at
 ) VALUES (
-	$1, $2, $3, $4, $5, $6, $7,
-	$8::date, $9, $10, $11, $12, $13,
-	$14, $15, $16::date, $17::date, $18, $19,
-	$20, $21, $22, $23, $24, $25, NOW()
+	$1, $2, $3, $4, $5, $6, $7, $8,
+	$9::date, $10, $11, $12, $13, $14,
+	$15, $16, $17::date, $18::date, $19, $20,
+	$21, $22, $23, $24, $25, $26, NOW()
 )
 ON CONFLICT (event_id)
 DO UPDATE SET
+	instrument_id = EXCLUDED.instrument_id,
 	exchange = EXCLUDED.exchange,
 	symbol = EXCLUDED.symbol,
 	name = EXCLUDED.name,
@@ -461,8 +485,9 @@ DO UPDATE SET
 	ingested_at = NOW()
 `,
 		eventID,
-		normalizeCalendarText(asString(record["exchange"]), "NSE"),
-		strings.ToUpper(strings.TrimSpace(asString(record["symbol"]))),
+		normalizeNullableText(instrumentID),
+		exchange,
+		symbol,
 		normalizeCalendarText(asString(record["name"]), "UNKNOWN"),
 		normalizeNullableText(asString(record["sector"])),
 		normalizeCalendarText(asString(record["event_type"]), "other"),
@@ -487,6 +512,56 @@ DO UPDATE SET
 		normalizeCalendarText(asString(record["raw_type"]), "corporate_actions"),
 	)
 	return err
+}
+
+func (p *PostgresStream) resolveCalendarInstrumentID(ctx context.Context, symbol, exchange string) string {
+	if p == nil || p.pool == nil {
+		return ""
+	}
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return ""
+	}
+	ex := strings.ToUpper(strings.TrimSpace(exchange))
+	const q = `
+WITH exchange_aliases AS (
+	SELECT $2::text AS ex
+	UNION ALL SELECT CASE WHEN $2 = 'NSE' THEN 'XNSE' WHEN $2 = 'XNSE' THEN 'NSE' WHEN $2 = 'BSE' THEN 'XBOM' WHEN $2 = 'XBOM' THEN 'BSE' ELSE $2 END
+),
+symbol_match AS (
+	SELECT i.instrument_id, i.updated_at, 0 AS rank_order
+	FROM instruments i
+	WHERE upper(trim(coalesce(i.symbol, ''))) = $1
+	  AND (
+		$2 = ''
+		OR upper(trim(coalesce(i.market, ''))) IN (SELECT ex FROM exchange_aliases)
+	  )
+),
+listing_match AS (
+	SELECT i.instrument_id, i.updated_at, 1 AS rank_order
+	FROM instrument_identifiers ii
+	JOIN instruments i ON i.instrument_id = ii.instrument_id
+	JOIN LATERAL jsonb_array_elements(coalesce(ii.listings, '[]'::jsonb)) li ON TRUE
+	WHERE upper(trim(coalesce(li->>'symbol', li->>'trading_symbol', ''))) = $1
+	  AND (
+		$2 = ''
+		OR upper(trim(coalesce(li->>'exchange', ''))) IN (SELECT ex FROM exchange_aliases)
+		OR upper(trim(coalesce(i.market, ''))) IN (SELECT ex FROM exchange_aliases)
+	  )
+)
+SELECT instrument_id
+FROM (
+	SELECT instrument_id, updated_at, rank_order FROM symbol_match
+	UNION ALL
+	SELECT instrument_id, updated_at, rank_order FROM listing_match
+) m
+ORDER BY rank_order ASC, updated_at DESC
+LIMIT 1`
+	var instrumentID string
+	if err := p.pool.QueryRow(ctx, q, sym, ex).Scan(&instrumentID); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(instrumentID)
 }
 
 func normalizeCalendarText(v, fallback string) string {
@@ -679,30 +754,32 @@ func (p *PostgresStream) upsertIntradayBar(ctx context.Context, b *barState) err
 	if b.volume > 0 {
 		vwap = b.notional / float64(b.volume)
 	}
+	candleEnd := b.barTime.Add(intervalDuration(b.interval))
 	_, err := p.pool.Exec(ctx, `
-INSERT INTO prices_intraday (
-    instrument_id, symbol, bar_time, interval,
-    open, high, low, close, volume, trades_count, vwap, bid, ask, exchange, currency, created_at
+INSERT INTO intraday_candles (
+    instrument_id, symbol, interval, candle_start, candle_end,
+    open, high, low, close, volume, turnover, vwap, is_closed, source, created_at, updated_at
 ) VALUES (
     $1, $2, $3, $4,
-    $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW()
+    $5, $6, $7, $8, $9, $10, $11, $12, TRUE,
+    jsonb_build_object('provider', $13, 'exchange', $14, 'currency', $15),
+    NOW(), NOW()
 )
-ON CONFLICT (instrument_id, interval)
+ON CONFLICT (instrument_id, interval, candle_start)
 DO UPDATE SET
     symbol = EXCLUDED.symbol,
-    bar_time = EXCLUDED.bar_time,
+    candle_end = EXCLUDED.candle_end,
     open = EXCLUDED.open,
     high = EXCLUDED.high,
     low = EXCLUDED.low,
     close = EXCLUDED.close,
     volume = EXCLUDED.volume,
-    trades_count = EXCLUDED.trades_count,
+    turnover = EXCLUDED.turnover,
     vwap = EXCLUDED.vwap,
-    bid = EXCLUDED.bid,
-    ask = EXCLUDED.ask,
-    exchange = EXCLUDED.exchange,
-    currency = EXCLUDED.currency
-`, b.instrumentID, b.symbol, b.barTime, b.interval, b.open, b.high, b.low, b.close, b.volume, b.tradesCount, vwap, nullIfZero(b.bid), nullIfZero(b.ask), b.exchange, b.currency)
+    is_closed = EXCLUDED.is_closed,
+    source = EXCLUDED.source,
+    updated_at = NOW()
+`, b.instrumentID, b.symbol, b.interval, b.barTime, candleEnd, b.open, b.high, b.low, b.close, b.volume, b.notional, vwap, b.sourceProvider(), b.exchange, b.currency)
 	if err != nil {
 		return fmt.Errorf("postgres intraday bar upsert failed: %w", err)
 	}
@@ -718,12 +795,14 @@ func (p *PostgresStream) upsertDailyBar(ctx context.Context, b *barState) error 
 		vwap = b.notional / float64(b.volume)
 	}
 	_, err := p.pool.Exec(ctx, `
-INSERT INTO prices_daily (
-    instrument_id, symbol, trade_date, open, high, low, close, adjusted_close,
-    volume, trades_count, vwap, exchange, currency, created_at, updated_at
+INSERT INTO daily_candles (
+    instrument_id, symbol, trade_date, open, high, low, close,
+    previous_close, volume, turnover, vwap, change_abs, change_pct,
+    range_52_week_high, range_52_week_low, source, created_at, updated_at
 ) VALUES (
-    $1, $2, $3::date, $4, $5, $6, $7, NULL,
-    $8, $9, $10, $11, $12, NOW(), NOW()
+    $1, $2, $3::date, $4, $5, $6, $7,
+    NULL, $8, $9, $10, NULL, NULL,
+    NULL, NULL, jsonb_build_object('provider', $11, 'exchange', $12, 'currency', $13), NOW(), NOW()
 )
 ON CONFLICT (instrument_id, trade_date)
 DO UPDATE SET
@@ -732,17 +811,82 @@ DO UPDATE SET
     high = EXCLUDED.high,
     low = EXCLUDED.low,
     close = EXCLUDED.close,
+    previous_close = EXCLUDED.previous_close,
     volume = EXCLUDED.volume,
-    trades_count = EXCLUDED.trades_count,
+    turnover = EXCLUDED.turnover,
     vwap = EXCLUDED.vwap,
-    exchange = EXCLUDED.exchange,
-    currency = EXCLUDED.currency,
+    change_abs = EXCLUDED.change_abs,
+    change_pct = EXCLUDED.change_pct,
+    range_52_week_high = EXCLUDED.range_52_week_high,
+    range_52_week_low = EXCLUDED.range_52_week_low,
+    source = EXCLUDED.source,
     updated_at = NOW()
-`, b.instrumentID, b.symbol, b.barTime.Format("2006-01-02"), b.open, b.high, b.low, b.close, b.volume, b.tradesCount, vwap, b.exchange, b.currency)
+`, b.instrumentID, b.symbol, b.barTime.Format("2006-01-02"), b.open, b.high, b.low, b.close, b.volume, b.notional, vwap, b.sourceProvider(), b.exchange, b.currency)
 	if err != nil {
 		return fmt.Errorf("postgres daily bar upsert failed: %w", err)
 	}
 	return nil
+}
+
+func (p *PostgresStream) upsertLiveSnapshot(ctx context.Context, b *barState) error {
+	if p == nil || p.pool == nil || b == nil {
+		return nil
+	}
+	vwap := 0.0
+	if b.volume > 0 {
+		vwap = b.notional / float64(b.volume)
+	}
+	_, err := p.pool.Exec(ctx, `
+INSERT INTO live_snapshot (
+    instrument_id, symbol, segment, trading_status,
+    prices, change_metrics, range_52_week, day_range, circuit_limits,
+    market_depth, pre_open, feed_meta, created_at, updated_at
+) VALUES (
+    $1, $2, 'EQUITY', 'Active',
+    jsonb_build_object(
+        'open', $3,
+        'high', $4,
+        'low', $5,
+        'lastPrice', $6,
+        'previousClose', NULL,
+        'close', $6,
+        'vwap', $7
+    ),
+    '{}'::jsonb,
+    '{}'::jsonb,
+    jsonb_build_object('high', $4, 'low', $5),
+    '{}'::jsonb,
+    jsonb_build_object('bid', $8, 'ask', $9),
+    '{}'::jsonb,
+    jsonb_build_object('provider', $10, 'lastUpdateTime', NOW()),
+    NOW(), NOW()
+)
+ON CONFLICT (instrument_id)
+DO UPDATE SET
+    symbol = EXCLUDED.symbol,
+    segment = EXCLUDED.segment,
+    trading_status = EXCLUDED.trading_status,
+    prices = EXCLUDED.prices,
+    change_metrics = EXCLUDED.change_metrics,
+    range_52_week = EXCLUDED.range_52_week,
+    day_range = EXCLUDED.day_range,
+    circuit_limits = EXCLUDED.circuit_limits,
+    market_depth = EXCLUDED.market_depth,
+    pre_open = EXCLUDED.pre_open,
+    feed_meta = EXCLUDED.feed_meta,
+    updated_at = NOW()
+`, b.instrumentID, b.symbol, b.open, b.high, b.low, b.close, vwap, nullIfZero(b.bid), nullIfZero(b.ask), b.sourceProvider())
+	if err != nil {
+		return fmt.Errorf("postgres live snapshot upsert failed: %w", err)
+	}
+	return nil
+}
+
+func (b *barState) sourceProvider() string {
+	if strings.TrimSpace(b.exchange) != "" {
+		return b.exchange
+	}
+	return "market"
 }
 
 func barKey(instrumentID, symbol, interval string, barTime time.Time) string {
@@ -758,6 +902,25 @@ func nullIfZero(v float64) any {
 		return nil
 	}
 	return v
+}
+
+func intervalDuration(interval string) time.Duration {
+	switch strings.ToLower(strings.TrimSpace(interval)) {
+	case "1s":
+		return time.Second
+	case "5s":
+		return 5 * time.Second
+	case "1m":
+		return time.Minute
+	case "5m":
+		return 5 * time.Minute
+	case "15m":
+		return 15 * time.Minute
+	case "1h":
+		return time.Hour
+	default:
+		return time.Minute
+	}
 }
 
 func defaultCurrencyForPostgresSource(source string) string {
@@ -834,6 +997,9 @@ func (p *PostgresStream) flushNow(ctx context.Context) error {
 	intradayBars, dailyBars := p.collectDirtyBarsForFlush(now)
 	for _, b := range intradayBars {
 		if err := p.upsertIntradayBar(ctx, b); err != nil {
+			return err
+		}
+		if err := p.upsertLiveSnapshot(ctx, b); err != nil {
 			return err
 		}
 		p.markBarCleanIfUnchanged(b)

@@ -334,7 +334,7 @@ samples_state AggregateFunction(count, UInt64)
 PARTITION BY toDate(bucket)
 ORDER BY (exchange, symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.prices_daily (
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.daily_candles (
 instrument_id String CODEC(ZSTD(3)),
 exchange LowCardinality(String) CODEC(ZSTD(3)),
 currency LowCardinality(String) CODEC(ZSTD(3)),
@@ -353,7 +353,7 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(d)
 ORDER BY (instrument_id, d, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.prices_intraday (
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.intraday_candles (
 instrument_id String CODEC(ZSTD(3)),
 exchange LowCardinality(String) CODEC(ZSTD(3)),
 currency LowCardinality(String) CODEC(ZSTD(3)),
@@ -868,26 +868,7 @@ stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
 GROUP BY exchange, currency, symbol, bucket`, c.database, c.database, c.database),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_prices_daily
-TO %s.prices_daily AS
-SELECT
-symbol AS instrument_id,
-exchange,
-currency,
-symbol,
-toDate(ts) AS d,
-toDecimal64(argMin(price, ts), 6) AS open,
-toDecimal64(max(price), 6) AS high,
-toDecimal64(min(price), 6) AS low,
-toDecimal64(argMax(price, ts), 6) AS close_price,
-CAST(NULL, 'Nullable(Decimal(18,6))') AS adjusted_close,
-toUInt64(0) AS volume,
-toUInt32(count()) AS trades_count,
-toDecimal64(avg(price), 6) AS vwap,
-now() AS ingested_at
-FROM %s.factor_timeseries
-WHERE price > 0
-GROUP BY exchange, currency, symbol, d`, c.database, c.database, c.database),
+		fmt.Sprintf(`DROP TABLE IF EXISTS %s.mv_daily_candles`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_daily_returns
 TO %s.daily_returns AS
 SELECT
@@ -897,8 +878,8 @@ curr.symbol AS symbol,
 curr.d AS d,
 (curr.close_price / prev.close_price) - 1 AS r,
 now() AS ingested_at
-FROM %s.prices_daily AS curr
-ASOF LEFT JOIN %s.prices_daily AS prev
+FROM %s.daily_candles AS curr
+ASOF LEFT JOIN %s.daily_candles AS prev
 ON curr.exchange = prev.exchange AND curr.symbol = prev.symbol AND prev.d < curr.d
 WHERE prev.close_price > 0`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_earnings_analytics
@@ -1876,9 +1857,9 @@ forward_return_5d,
 forward_return_21d
 ORDER BY (factor_name, date, factor_rank)
 )`, c.database),
-		fmt.Sprintf(`ALTER TABLE %s.prices_daily
+		fmt.Sprintf(`ALTER TABLE %s.daily_candles
 ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
-		fmt.Sprintf(`ALTER TABLE %s.prices_daily
+		fmt.Sprintf(`ALTER TABLE %s.daily_candles
 ADD INDEX IF NOT EXISTS idx_date d TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.daily_returns
 ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
@@ -1941,6 +1922,14 @@ ADD INDEX IF NOT EXISTS idx_identifier_sedol sedol TYPE tokenbf_v1(2048, 3, 0) G
 	}
 	for _, q := range optional {
 		_ = c.exec(ctx, q, nil)
+	}
+	for _, tickTable := range []string{"ticks", "ticks_nse", "ticks_nasdaq", "ticks_other"} {
+		if err := c.EnsureTickTable(ctx, tickTable); err != nil {
+			return err
+		}
+		if err := c.ensureCandleViewsFromTicks(ctx, tickTable); err != nil {
+			return err
+		}
 	}
 	_ = c.setupKafkaTickPipelineFromEnv(ctx)
 	return nil
@@ -2268,6 +2257,60 @@ SETTINGS index_granularity = 8192`, c.database, table)
 	return nil
 }
 
+func (c *ClickHouseRecordStore) ensureCandleViewsFromTicks(ctx context.Context, tickTable string) error {
+	sourceTable := strings.TrimSpace(tickTable)
+	if sourceTable == "" {
+		return nil
+	}
+	suffix := sanitizeTableSuffix(strings.ToLower(sourceTable))
+	mvIntraday := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_intraday_candles_1m
+TO %s.intraday_candles AS
+SELECT
+	if(lengthUTF8(trim(BOTH ' ' FROM instrument_id)) = 0, symbol, instrument_id) AS instrument_id,
+	exchange,
+	currency,
+	symbol,
+	toStartOfMinute(toDateTime(intDiv(event_time, 1000))) AS bar_time,
+	'1m' AS interval,
+	toDecimal64(argMin(price, event_time), 6) AS open,
+	toDecimal64(max(price), 6) AS high,
+	toDecimal64(min(price), 6) AS low,
+	toDecimal64(argMax(price, event_time), 6) AS close,
+	toUInt64(sumIf(size, size > 0)) AS volume,
+	toUInt32(count()) AS trades_count,
+	toDecimal64(avgIf(price, price > 0), 6) AS vwap,
+	toDecimal64(avgIf(bid, bid > 0), 6) AS bid,
+	toDecimal64(avgIf(ask, ask > 0), 6) AS ask,
+	now() AS ingested_at
+FROM %s.%s
+WHERE price > 0
+GROUP BY instrument_id, exchange, currency, symbol, bar_time`, c.database, suffix, c.database, c.database, sourceTable)
+	if err := c.exec(ctx, mvIntraday, nil); err != nil {
+		return err
+	}
+	mvDaily := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_daily_candles
+TO %s.daily_candles AS
+SELECT
+	if(lengthUTF8(trim(BOTH ' ' FROM instrument_id)) = 0, symbol, instrument_id) AS instrument_id,
+	exchange,
+	currency,
+	symbol,
+	toDate(toDateTime(intDiv(event_time, 1000))) AS d,
+	toDecimal64(argMin(price, event_time), 6) AS open,
+	toDecimal64(max(price), 6) AS high,
+	toDecimal64(min(price), 6) AS low,
+	toDecimal64(argMax(price, event_time), 6) AS close_price,
+	CAST(NULL, 'Nullable(Decimal(18,6))') AS adjusted_close,
+	toUInt64(sumIf(size, size > 0)) AS volume,
+	toUInt32(count()) AS trades_count,
+	toDecimal64(avgIf(price, price > 0), 6) AS vwap,
+	now() AS ingested_at
+FROM %s.%s
+WHERE price > 0
+GROUP BY instrument_id, exchange, currency, symbol, d`, c.database, suffix, c.database, c.database, sourceTable)
+	return c.exec(ctx, mvDaily, nil)
+}
+
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {
 	u := c.endpoint
 	var (
@@ -2508,6 +2551,7 @@ func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Contex
 	}
 
 	createKafkaTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+instrument_id String,
 symbol String,
 exchange String,
 source String,
@@ -2520,6 +2564,8 @@ price Float64,
 size Float64,
 bid Float64,
 ask Float64,
+bid_size Float64,
+ask_size Float64,
 quality String
 ) ENGINE = Kafka
 SETTINGS
@@ -2532,12 +2578,24 @@ SETTINGS
 	if err := c.exec(ctx, createKafkaTable, nil); err != nil {
 		return err
 	}
+	alterKafkaInstrumentID := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS instrument_id String FIRST", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaInstrumentID, nil); err != nil {
+		return err
+	}
 	alterKafkaExchange := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS exchange String AFTER symbol", c.database, kafkaTable)
 	if err := c.exec(ctx, alterKafkaExchange, nil); err != nil {
 		return err
 	}
 	alterKafka := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency String AFTER source", c.database, kafkaTable)
 	if err := c.exec(ctx, alterKafka, nil); err != nil {
+		return err
+	}
+	alterKafkaBidSize := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS bid_size Float64 AFTER ask", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaBidSize, nil); err != nil {
+		return err
+	}
+	alterKafkaAskSize := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS ask_size Float64 AFTER bid_size", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaAskSize, nil); err != nil {
 		return err
 	}
 
@@ -2553,7 +2611,7 @@ SETTINGS
 		mvNSE := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
-symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+instrument_id, symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, bid_size, ask_size, quality
 FROM %s.%s
 WHERE upperUTF8(exchange) IN ('NSE', 'BSE', 'XNSE', 'XBOM')`, c.database, kafkaTable, nseTable, c.database, nseTable, c.database, kafkaTable)
 		dropMvNSE := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, nseTable)
@@ -2563,10 +2621,13 @@ WHERE upperUTF8(exchange) IN ('NSE', 'BSE', 'XNSE', 'XBOM')`, c.database, kafkaT
 		if err := c.exec(ctx, mvNSE, nil); err != nil {
 			return err
 		}
+		if err := c.ensureCandleViewsFromTicks(ctx, nseTable); err != nil {
+			return err
+		}
 		mvUS := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
-symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+instrument_id, symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, bid_size, ask_size, quality
 FROM %s.%s
 WHERE upperUTF8(exchange) IN ('NASDAQ', 'NYSE', 'AMEX', 'ARCA', 'XNAS', 'XNYS', 'XASE', 'ARCX')`, c.database, kafkaTable, nasdaqTable, c.database, nasdaqTable, c.database, kafkaTable)
 		dropMvUS := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, nasdaqTable)
@@ -2576,17 +2637,23 @@ WHERE upperUTF8(exchange) IN ('NASDAQ', 'NYSE', 'AMEX', 'ARCA', 'XNAS', 'XNYS', 
 		if err := c.exec(ctx, mvUS, nil); err != nil {
 			return err
 		}
+		if err := c.ensureCandleViewsFromTicks(ctx, nasdaqTable); err != nil {
+			return err
+		}
 		mvOther := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
-symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+instrument_id, symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, bid_size, ask_size, quality
 FROM %s.%s
 WHERE upperUTF8(exchange) NOT IN ('NSE', 'BSE', 'XNSE', 'XBOM', 'NASDAQ', 'NYSE', 'AMEX', 'ARCA', 'XNAS', 'XNYS', 'XASE', 'ARCX')`, c.database, kafkaTable, otherTable, c.database, otherTable, c.database, kafkaTable)
 		dropMvOther := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, otherTable)
 		if err := c.exec(ctx, dropMvOther, nil); err != nil {
 			return err
 		}
-		return c.exec(ctx, mvOther, nil)
+		if err := c.exec(ctx, mvOther, nil); err != nil {
+			return err
+		}
+		return c.ensureCandleViewsFromTicks(ctx, otherTable)
 	}
 
 	if err := c.EnsureTickTable(ctx, targetTable); err != nil {
@@ -2595,6 +2662,7 @@ WHERE upperUTF8(exchange) NOT IN ('NSE', 'BSE', 'XNSE', 'XBOM', 'NASDAQ', 'NYSE'
 	createMV := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
+instrument_id,
 symbol,
 exchange,
 source,
@@ -2607,11 +2675,17 @@ price,
 size,
 bid,
 ask,
+bid_size,
+ask_size,
 quality
 FROM %s.%s`, c.database, kafkaTable, targetTable, c.database, targetTable, c.database, kafkaTable)
 	dropMv := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, targetTable)
 	if err := c.exec(ctx, dropMv, nil); err != nil {
 		return err
 	}
-	return c.exec(ctx, createMV, nil)
+	if err := c.exec(ctx, createMV, nil); err != nil {
+		return err
+	}
+	return c.ensureCandleViewsFromTicks(ctx, targetTable)
 }
+

@@ -58,6 +58,8 @@ type NSEConnector struct {
 	initErr   error
 	metaMu    sync.RWMutex
 	symbolMeta map[string]nseSymbolMeta
+	volumeMu sync.Mutex
+	lastTotalVolumeBySymbol map[string]float64
 	kafkaPublishMu sync.RWMutex
 	kafkaPublish func(context.Context, MarketEvent) error
 	kafkaPublishToChannel func(context.Context, MarketEvent, string, string) error
@@ -84,7 +86,9 @@ type NSEHolidayMaster map[string]any
 const nseExchange = "NSE"
 const nseCurrency = "INR"
 const nseEventTypeTrade = "t"
+const nseEventTypeSnapshot = "snapshot"
 const nseEventQualityDerivedTrade = "derived_trade"
+const nseEventQualitySnapshot = "snapshot"
 
 const (
 	nseDefaultMaxSymbols          = 2000
@@ -255,6 +259,7 @@ func NewNSEConnectorWithConfig(cfg NSEConfig) *NSEConnector {
 		cache:      redis.NewClient(&redis.Options{Addr: cfg.RedisAddr}),
 		initErr:    initErr,
 		symbolMeta: map[string]nseSymbolMeta{},
+		lastTotalVolumeBySymbol: map[string]float64{},
 	}
 }
 
@@ -386,7 +391,7 @@ func (n *NSEConnector) pollLoop() {
 		batchCtx, batchCancel := context.WithTimeout(context.Background(), n.cfg.IndexBatchBudget)
 		seenFromIndices := make(map[string]struct{}, len(symbols))
 		emittedThisCycle := newNSECycleEmitSet(len(symbols))
-		_, _, err = n.fetchBatchIndexPrices(batchCtx, symbolSet, func(snap nseIndexSnapshot, idxPrices map[string]float64) {
+		_, _, err = n.fetchBatchIndexPrices(batchCtx, symbolSet, func(snap nseIndexSnapshot, idxRows map[string]map[string]any) {
 			// Persist/publish each index snapshot immediately.
 			if perr := n.persistWithCategory(context.Background(), "trade", "/equity-stockIndices", snap.IndexName, snap.Payload); perr != nil {
 				n.emitErr(perr)
@@ -394,14 +399,11 @@ func (n *NSEConnector) pollLoop() {
 			n.publishHeatmapSnapshotToKafka(snap.IndexName, snap.Payload)
 
 			// Emit symbol ticks immediately per index (do not wait for full fanout completion).
-			for symbol, price := range idxPrices {
+			for symbol, row := range idxRows {
 				if _, done := seenFromIndices[symbol]; done {
 					continue
 				}
-				if price <= 0 {
-					continue
-				}
-				event, ok := n.toMarketEvent(symbol, price)
+				event, ok := n.toMarketEventFromIndexRow(symbol, row)
 				if !ok {
 					continue
 				}
@@ -414,7 +416,7 @@ func (n *NSEConnector) pollLoop() {
 				default:
 				}
 				n.publishEventToKafka(event)
-				if perr := n.persistWithCategory(context.Background(), "trade", "/ws/trade", event.Symbol, n.strictNSEPayload(event, nil)); perr != nil {
+				if perr := n.persistWithCategory(context.Background(), "trade", "/ws/trade", event.Symbol, n.strictNSEPayload(event, row)); perr != nil {
 					n.emitErr(perr)
 				}
 			}
@@ -507,7 +509,7 @@ func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string, emittedThisCycle
 		return
 	}
 
-	event, ok := n.toMarketEvent(symbol, price)
+	event, ok := n.toMarketEventFromSnapshot(symbol, tradeSnapshot)
 	if ok {
 		if emittedThisCycle != nil && !emittedThisCycle.markIfNew(symbol) {
 			return
@@ -611,7 +613,7 @@ func (n *NSEConnector) FetchTradeSnapshot(ctx context.Context, symbol string) (N
 		price, ok := lastPriceFromNSETradeSnapshot(out)
 		var evt MarketEvent
 		if ok {
-			evt, _ = n.toMarketEvent(normalized, price)
+			evt, _ = n.toMarketEventFromSnapshot(normalized, out)
 		} else {
 			meta := n.lookupSymbolMeta(normalized)
 			instrumentID := strings.TrimSpace(meta.InstrumentID)
@@ -774,7 +776,7 @@ func (s *nseCycleEmitSet) markIfNew(symbol string) bool {
 func (n *NSEConnector) fetchBatchIndexPrices(
 	ctx context.Context,
 	symbols map[string]struct{},
-	onIndex func(nseIndexSnapshot, map[string]float64),
+	onIndex func(nseIndexSnapshot, map[string]map[string]any),
 ) ([]nseIndexSnapshot, map[string]float64, error) {
 	indexNames := append([]string(nil), topIndices...)
 	if len(indexNames) == 0 {
@@ -791,7 +793,7 @@ func (n *NSEConnector) fetchBatchIndexPrices(
 
 	for _, idx := range indexNames {
 		idxCtx, cancel := context.WithTimeout(ctx, n.cfg.IndexRequestTimeout)
-		indexName, payload, idxPrices, err := n.fetchIndexSnapshot(idxCtx, idx, symbols)
+		indexName, payload, idxRows, err := n.fetchIndexSnapshot(idxCtx, idx, symbols)
 		cancel()
 		if err != nil {
 			n.emitErr(fmt.Errorf("nse index snapshot failed index=%s: %w", strings.TrimSpace(idx), err))
@@ -799,9 +801,13 @@ func (n *NSEConnector) fetchBatchIndexPrices(
 		}
 		snapshots = append(snapshots, nseIndexSnapshot{IndexName: indexName, Payload: payload})
 		if onIndex != nil {
-			onIndex(nseIndexSnapshot{IndexName: indexName, Payload: payload}, idxPrices)
+			onIndex(nseIndexSnapshot{IndexName: indexName, Payload: payload}, idxRows)
 		}
-		for sym, px := range idxPrices {
+		for sym, row := range idxRows {
+			px, ok := nseAnyToFloat(row["lastPrice"])
+			if !ok {
+				continue
+			}
 			if px <= 0 {
 				continue
 			}
@@ -846,7 +852,7 @@ func (n *NSEConnector) fetchIndexSnapshot(
 	ctx context.Context,
 	index string,
 	symbols map[string]struct{},
-) (string, NSEIndexConstituents, map[string]float64, error) {
+) (string, NSEIndexConstituents, map[string]map[string]any, error) {
 	var out NSEIndexConstituents
 	indexName := strings.TrimSpace(index)
 	if indexName == "" {
@@ -860,7 +866,7 @@ func (n *NSEConnector) fetchIndexSnapshot(
 		return indexName, out, nil, errors.New("nse index snapshot has no data rows")
 	}
 
-	prices := make(map[string]float64, len(rows))
+	indexRows := make(map[string]map[string]any, len(rows))
 	for _, row := range rows {
 		item, ok := row.(map[string]any)
 		if !ok {
@@ -878,9 +884,9 @@ func (n *NSEConnector) fetchIndexSnapshot(
 		if !ok || price <= 0 {
 			continue
 		}
-		prices[symbol] = price
+		indexRows[symbol] = item
 	}
-	return indexName, out, prices, nil
+	return indexName, out, indexRows, nil
 }
 
 func (n *NSEConnector) FetchHolidayMaster(ctx context.Context, holidayType string) (NSEHolidayMaster, error) {
@@ -1147,6 +1153,75 @@ func (n *NSEConnector) toMarketEvent(symbol string, price float64) (MarketEvent,
 	}, true
 }
 
+func (n *NSEConnector) toMarketEventFromSnapshot(symbol string, snapshot NSETradeSnapshot) (MarketEvent, bool) {
+	price, ok := lastPriceFromNSETradeSnapshot(snapshot)
+	if !ok || price <= 0 {
+		return MarketEvent{}, false
+	}
+	normalized := strings.ToUpper(strings.TrimSpace(symbol))
+	evt, ok := n.toMarketEvent(symbol, price)
+	if !ok {
+		return MarketEvent{}, false
+	}
+	evt.EventType = nseEventTypeSnapshot
+	evt.IsSynthetic = true
+	evt.Quality = nseEventQualitySnapshot
+	if ms, ok := nseSnapshotEventTimeMillis(snapshot); ok && ms > 0 {
+		evt.EventTime = ms
+		if evt.IngestTime <= 0 {
+			evt.IngestTime = time.Now().UTC().UnixMilli()
+		}
+	}
+	if priceInfo, ok := snapshot["priceInfo"].(map[string]any); ok {
+		if bid, ok := nseAnyToFloat(priceInfo["bid"]); ok && bid > 0 {
+			evt.Bid = bid
+		}
+		if ask, ok := nseAnyToFloat(priceInfo["ask"]); ok && ask > 0 {
+			evt.Ask = ask
+		}
+		if bidQty, ok := nseAnyToFloat(priceInfo["bidQty"]); ok && bidQty > 0 {
+			evt.BidSize = bidQty
+		}
+		if askQty, ok := nseAnyToFloat(priceInfo["askQty"]); ok && askQty > 0 {
+			evt.AskSize = askQty
+		}
+	}
+	if size := n.deriveSnapshotTradeSize(normalized, snapshot); size > 0 {
+		evt.Size = size
+	}
+	return evt, true
+}
+
+func (n *NSEConnector) toMarketEventFromIndexRow(symbol string, row map[string]any) (MarketEvent, bool) {
+	if row == nil {
+		return MarketEvent{}, false
+	}
+	price, ok := nseAnyToFloat(row["lastPrice"])
+	if !ok || price <= 0 {
+		return MarketEvent{}, false
+	}
+	normalized := strings.ToUpper(strings.TrimSpace(symbol))
+	evt, ok := n.toMarketEvent(normalized, price)
+	if !ok {
+		return MarketEvent{}, false
+	}
+	evt.EventType = nseEventTypeSnapshot
+	evt.IsSynthetic = true
+	evt.Quality = nseEventQualitySnapshot
+	if ms, ok := nseIndexRowEventTimeMillis(row); ok && ms > 0 {
+		evt.EventTime = ms
+		if evt.IngestTime <= 0 {
+			evt.IngestTime = time.Now().UTC().UnixMilli()
+		}
+	}
+	if v, ok := nseAnyToFloat(row["totalTradedVolume"]); ok {
+		if size := n.deriveCumulativeTradeSize(normalized, v); size > 0 {
+			evt.Size = size
+		}
+	}
+	return evt, true
+}
+
 func (n *NSEConnector) lookupSymbolMeta(symbol string) nseSymbolMeta {
 	n.metaMu.RLock()
 	defer n.metaMu.RUnlock()
@@ -1154,6 +1229,15 @@ func (n *NSEConnector) lookupSymbolMeta(symbol string) nseSymbolMeta {
 }
 
 func (n *NSEConnector) strictNSEPayload(evt MarketEvent, raw any) map[string]any {
+	if strings.EqualFold(strings.TrimSpace(evt.EventType), nseEventTypeSnapshot) || evt.IsSynthetic {
+		snapshotEvt := evt
+		snapshotEvt.EventType = nseEventTypeSnapshot
+		snapshotEvt.IsSynthetic = true
+		if strings.TrimSpace(snapshotEvt.Quality) == "" {
+			snapshotEvt.Quality = nseEventQualitySnapshot
+		}
+		return strictSnapshotPayload(snapshotEvt, raw)
+	}
 	// NSE emits derived trade-like price updates without reliable size.
 	// Persist as trade schema with explicit size=0 to keep connector contract shape stable.
 	if evt.Price <= 0 {
@@ -1172,6 +1256,105 @@ func (n *NSEConnector) strictNSEPayload(evt MarketEvent, raw any) map[string]any
 	payload["price"] = tradeEvt.Price
 	payload["size"] = float64(0)
 	return payload
+}
+
+func nseSnapshotEventTimeMillis(snapshot NSETradeSnapshot) (int64, bool) {
+	metadata, ok := snapshot["metadata"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	raw := strings.TrimSpace(anyToString(metadata["lastUpdateTime"]))
+	if raw == "" {
+		return 0, false
+	}
+	return nseParseTimeMillis(raw)
+}
+
+func nseSnapshotCumulativeVolume(snapshot NSETradeSnapshot) (float64, bool) {
+	if priceInfo, ok := snapshot["priceInfo"].(map[string]any); ok {
+		if v, ok := nseAnyToFloat(priceInfo["totalTradedVolume"]); ok && v >= 0 {
+			return v, true
+		}
+		if v, ok := nseAnyToFloat(priceInfo["tradedVolume"]); ok && v >= 0 {
+			return v, true
+		}
+	}
+	if secInfo, ok := snapshot["securityWiseDP"].(map[string]any); ok {
+		if v, ok := nseAnyToFloat(secInfo["quantityTraded"]); ok && v >= 0 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func (n *NSEConnector) deriveSnapshotTradeSize(symbol string, snapshot NSETradeSnapshot) float64 {
+	cum, ok := nseSnapshotCumulativeVolume(snapshot)
+	if !ok || cum < 0 {
+		return 0
+	}
+	return n.deriveCumulativeTradeSize(symbol, cum)
+}
+
+func (n *NSEConnector) deriveCumulativeTradeSize(symbol string, cumulativeVolume float64) float64 {
+	key := strings.ToUpper(strings.TrimSpace(symbol))
+	if key == "" {
+		return 0
+	}
+	n.volumeMu.Lock()
+	defer n.volumeMu.Unlock()
+	prev, exists := n.lastTotalVolumeBySymbol[key]
+	n.lastTotalVolumeBySymbol[key] = cumulativeVolume
+	if !exists {
+		return 0
+	}
+	delta := cumulativeVolume - prev
+	if delta <= 0 {
+		return 0
+	}
+	return delta
+}
+
+func nseIndexRowEventTimeMillis(row map[string]any) (int64, bool) {
+	if row == nil {
+		return 0, false
+	}
+	if meta, ok := row["meta"].(map[string]any); ok {
+		if qps, ok := meta["quotepreopenstatus"].(map[string]any); ok {
+			if raw := strings.TrimSpace(anyToString(qps["equityTime"])); raw != "" {
+				if ms, ok := nseParseTimeMillis(raw); ok {
+					return ms, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func nseParseTimeMillis(raw string) (int64, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, false
+	}
+	loc, _ := time.LoadLocation("Asia/Kolkata")
+	layouts := []string{
+		"02-Jan-2006 15:04:05",
+		"02 Jan 2006 15:04:05",
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		var t time.Time
+		var err error
+		if loc != nil {
+			t, err = time.ParseInLocation(layout, v, loc)
+		} else {
+			t, err = time.Parse(layout, v)
+		}
+		if err == nil {
+			return t.UTC().UnixMilli(), true
+		}
+	}
+	return 0, false
 }
 
 func lastPriceFromNSETradeSnapshot(snapshot NSETradeSnapshot) (float64, bool) {
@@ -1367,8 +1550,9 @@ func (n *NSEConnector) publishEventToKafka(evt MarketEvent) {
 	key := strings.ToUpper(strings.TrimSpace(evt.Symbol))
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	channel := nseKafkaChannelForEventType(evt.EventType)
 	if publishToChannel != nil {
-		if err := publishToChannel(ctx, evt, "trades", key); err != nil {
+		if err := publishToChannel(ctx, evt, channel, key); err != nil {
 			n.emitErr(fmt.Errorf("nse direct kafka publish failed symbol=%s event_type=%s: %w", evt.Symbol, evt.EventType, err))
 		}
 		return
@@ -1377,6 +1561,19 @@ func (n *NSEConnector) publishEventToKafka(evt MarketEvent) {
 		if err := publish(ctx, evt); err != nil {
 			n.emitErr(fmt.Errorf("nse direct kafka publish failed symbol=%s event_type=%s: %w", evt.Symbol, evt.EventType, err))
 		}
+	}
+}
+
+func nseKafkaChannelForEventType(eventType string) string {
+	switch strings.ToLower(strings.TrimSpace(eventType)) {
+	case "q":
+		return "quotes"
+	case "snapshot", "s":
+		return "snapshots"
+	case "t", "trade":
+		return "trades"
+	default:
+		return "meta"
 	}
 }
 
@@ -1422,9 +1619,6 @@ func buildNSEIndexHeatmapPayload(indexName string, snapshot NSEIndexConstituents
 		ffmc, _ := nseAnyToFloat(item["ffmc"])
 		dayHigh, _ := nseAnyToFloat(item["dayHigh"])
 		dayLow, _ := nseAnyToFloat(item["dayLow"])
-		yearHigh, _ := nseAnyToFloat(item["yearHigh"])
-		yearLow, _ := nseAnyToFloat(item["yearLow"])
-
 		constituent := map[string]any{
 			"symbol":            symbol,
 			"lastPrice":         lastPrice,
@@ -1435,8 +1629,6 @@ func buildNSEIndexHeatmapPayload(indexName string, snapshot NSEIndexConstituents
 			"ffmc":              ffmc,
 			"dayHigh":           dayHigh,
 			"dayLow":            dayLow,
-			"yearHigh":          yearHigh,
-			"yearLow":           yearLow,
 		}
 
 		metaOut := map[string]any{

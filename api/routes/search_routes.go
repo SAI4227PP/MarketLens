@@ -143,6 +143,85 @@ func InstrumentsIntradayHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func InstrumentsPriceHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	instrumentID := strings.TrimSpace(r.URL.Query().Get("instrument_id"))
+	if instrumentID == "" {
+		writeError(w, http.StatusBadRequest, "instrument_id is required")
+		return
+	}
+
+	activeOnly := true
+	rawActiveOnly := strings.TrimSpace(r.URL.Query().Get("active_only"))
+	if rawActiveOnly == "" {
+		rawActiveOnly = strings.TrimSpace(r.URL.Query().Get("activeOnly"))
+	}
+	if rawActiveOnly != "" {
+		switch strings.ToLower(rawActiveOnly) {
+		case "0", "false", "no", "n", "off":
+			activeOnly = false
+		}
+	}
+
+	filter := searchengine.InstrumentsIntradayFilter{
+		InstrumentID: instrumentID,
+		Symbol:       "",
+		Exchange:     strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Country:      strings.TrimSpace(r.URL.Query().Get("country")),
+		Query:        "",
+		Interval:     strings.TrimSpace(r.URL.Query().Get("interval")),
+		Limit:        1,
+		Offset:       0,
+		ActiveOnly:   activeOnly,
+	}
+
+	withSearchEngine(w, r, func(ctx context.Context, e *searchengine.SearchEngine) (any, error) {
+		payload, err := e.InstrumentsIntraday(ctx, filter)
+		if err != nil {
+			return nil, err
+		}
+		if payload == nil {
+			return map[string]any{
+				"instrument_id": instrumentID,
+				"price":        nil,
+			}, nil
+		}
+		results, _ := payload["results"].([]map[string]any)
+		if len(results) == 0 {
+			if arr, ok := payload["results"].([]any); ok {
+				for _, v := range arr {
+					if m, ok := v.(map[string]any); ok {
+						results = append(results, m)
+					}
+				}
+			}
+		}
+		if len(results) == 0 {
+			return map[string]any{
+				"instrument_id": instrumentID,
+				"price":        nil,
+			}, nil
+		}
+
+		row := results[0]
+		if id := strings.TrimSpace(asString(row["instrument_id"])); id != "" && !strings.EqualFold(id, instrumentID) {
+			for _, candidate := range results {
+				if strings.EqualFold(strings.TrimSpace(asString(candidate["instrument_id"])), instrumentID) {
+					row = candidate
+					break
+				}
+			}
+		}
+
+		return map[string]any{
+			"instrument_id": strings.TrimSpace(asString(row["instrument_id"])),
+			"price":         row["price"],
+		}, nil
+	})
+}
+
 func SearchSuggestHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return

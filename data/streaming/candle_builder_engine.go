@@ -173,7 +173,7 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 	}
 
 	switch eventType {
-	case "q", "snapshot":
+	case "q", "quote", "snapshot":
 		// Keep quote cache when quote data is present.
 		if evt.Bid > 0 && evt.Ask > 0 && evt.Ask >= evt.Bid {
 			processingTimeMs := time.Now().UTC().UnixMilli()
@@ -193,7 +193,7 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 			return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
 		}
 		return nil
-	case "t":
+	case "t", "trade":
 		// NSE can emit trade-price without reliable size; other sources require positive size.
 		if evt.Price <= 0 {
 			return nil

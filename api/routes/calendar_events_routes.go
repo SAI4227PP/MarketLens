@@ -437,6 +437,7 @@ func fetchNSECalendarFromPostgres(
 		selectSQL = `
 SELECT
 	event_id,
+	COALESCE(instrument_id, ''),
 	exchange,
 	symbol,
 	name,
@@ -470,6 +471,7 @@ WHERE UPPER(exchange) = 'NSE'`
 		selectSQL = `
 SELECT
 	event_id,
+	COALESCE(instrument_id, ''),
 	exchange,
 	symbol,
 	name,
@@ -549,6 +551,7 @@ WHERE UPPER(exchange) = 'NSE'`
 	for rows.Next() {
 		var (
 			eventID          string
+			instrumentID     string
 			exchange         string
 			eventSymbol      string
 			name             string
@@ -580,6 +583,7 @@ WHERE UPPER(exchange) = 'NSE'`
 
 		if err := rows.Scan(
 			&eventID,
+			&instrumentID,
 			&exchange,
 			&eventSymbol,
 			&name,
@@ -618,6 +622,7 @@ WHERE UPPER(exchange) = 'NSE'`
 		datePtr := eventDate
 		ev := calendareventsengine.CalendarEvent{
 			EventID:         eventID,
+			InstrumentID:    instrumentID,
 			Exchange:        exchange,
 			Symbol:          eventSymbol,
 			Name:            name,
@@ -687,6 +692,7 @@ func fetchNSECalendarAllFromPostgres(
 	const baseSQL = `
 SELECT
 	event_id,
+	instrument_id,
 	symbol,
 	event_type,
 	event_category,
@@ -701,6 +707,7 @@ SELECT
 FROM (
 	SELECT
 		event_id,
+		COALESCE(instrument_id, '') AS instrument_id,
 		exchange,
 		symbol,
 		name,
@@ -718,6 +725,7 @@ FROM (
 	UNION ALL
 	SELECT
 		event_id,
+		COALESCE(instrument_id, '') AS instrument_id,
 		exchange,
 		symbol,
 		name,
@@ -779,6 +787,7 @@ WHERE UPPER(exchange) = 'NSE'`
 	for rows.Next() {
 		var (
 			eventID         string
+			instrumentID    string
 			eventSymbol     string
 			evtType         string
 			eventCategory   string
@@ -794,6 +803,7 @@ WHERE UPPER(exchange) = 'NSE'`
 
 		if err := rows.Scan(
 			&eventID,
+			&instrumentID,
 			&eventSymbol,
 			&evtType,
 			&eventCategory,
@@ -811,6 +821,7 @@ WHERE UPPER(exchange) = 'NSE'`
 
 		events = append(events, map[string]any{
 			"eventId":         eventID,
+			"instrumentId":    instrumentID,
 			"symbol":          eventSymbol,
 			"eventType":       evtType,
 			"eventCategory":   eventCategory,

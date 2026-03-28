@@ -1,5 +1,5 @@
 from pymongo import MongoClient, UpdateOne
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import asyncio
 import aiohttp
 
@@ -18,7 +18,11 @@ ratios_col = db["ratios"]
 instruments_col = db["instruments"]
 identifier_col = db["instrument_identifiers"]
 meta_col = db["fundamentals_meta"]
-market_col = db["market_data"]
+
+# Professional market-data split collections
+live_snapshot_col = db["live_snapshot"]
+daily_candles_col = db["daily_candles"]
+intraday_candles_col = db["intraday_candles"]
 
 NOW = datetime.now(timezone.utc)
 
@@ -27,6 +31,9 @@ HEADERS = {
     "Accept": "application/json",
     "Referer": "https://www.nseindia.com/"
 }
+
+INTRADAY_INTERVAL = "1m"
+
 
 # ==============================
 # HELPERS
@@ -37,6 +44,60 @@ def safe_div(a, b):
         return round(a / b, 4) if b and b != 0 else None
     except:
         return None
+
+
+def to_number(value):
+    try:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            cleaned = value.replace(",", "").strip()
+            if cleaned == "":
+                return None
+            return float(cleaned)
+    except:
+        return None
+    return None
+
+
+def parse_nse_datetime(raw):
+    if not raw:
+        return NOW
+
+    text = str(raw).strip()
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            # NSE update time is in IST; normalize to UTC for storage consistency.
+            dt = datetime.strptime(text, fmt)
+            return dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))).astimezone(timezone.utc)
+        except:
+            pass
+
+    return NOW
+
+
+def start_of_day_utc(dt):
+    return datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc)
+
+
+def minute_bucket_utc(dt):
+    return dt.replace(second=0, microsecond=0)
+
+
+def ensure_indexes():
+    live_snapshot_col.create_index([( "exchange", 1), ("instrument_id", 1)], unique=True)
+    live_snapshot_col.create_index("symbol")
+
+    daily_candles_col.create_index([("exchange", 1), ("instrument_id", 1), ("date", 1)], unique=True)
+    daily_candles_col.create_index([("symbol", 1), ("date", -1)])
+
+    intraday_candles_col.create_index(
+        [("exchange", 1), ("instrument_id", 1), ("interval", 1), ("candle_start", 1)],
+        unique=True,
+    )
+    intraday_candles_col.create_index([("symbol", 1), ("interval", 1), ("candle_start", -1)])
 
 
 # ==============================
@@ -52,15 +113,13 @@ async def fetch_nse_quote_async(session, symbol, retries=5):
                 if res.status == 200:
                     return symbol, await res.json()
 
-                elif res.status in [401, 403, 429]:
+                if res.status in [401, 403, 429]:
                     await asyncio.sleep(3 * (i + 1))
-
                     try:
                         async with session.get("https://www.nseindia.com", headers=HEADERS):
                             pass
                     except:
                         pass
-
         except:
             await asyncio.sleep(2)
 
@@ -73,17 +132,19 @@ async def fetch_nse_quote_async(session, symbol, retries=5):
 
 def get_latest_financials():
     count = financials_col.count_documents({})
-    print(f"📊 Financial docs: {count}")
+    print(f"Financial docs: {count}")
 
     if count == 0:
         return {}
 
     pipeline = [
         {"$sort": {"instrument_id": 1, "period": -1}},
-        {"$group": {
-            "_id": {"instrument_id": "$instrument_id", "statement": "$statement"},
-            "doc": {"$first": "$$ROOT"}
-        }}
+        {
+            "$group": {
+                "_id": {"instrument_id": "$instrument_id", "statement": "$statement"},
+                "doc": {"$first": "$$ROOT"},
+            }
+        },
     ]
 
     data = list(financials_col.aggregate(pipeline))
@@ -102,7 +163,7 @@ def get_latest_financials():
 # ==============================
 
 async def process():
-
+    ensure_indexes()
     financials_map = get_latest_financials()
 
     nse_ids = identifier_col.find({
@@ -118,10 +179,9 @@ async def process():
     connector = aiohttp.TCPConnector(limit=50)
 
     async with aiohttp.ClientSession(connector=connector) as session:
-
         try:
             async with session.get("https://www.nseindia.com", headers=HEADERS):
-                print("🍪 Cookies ready")
+                print("Cookies ready")
         except:
             pass
 
@@ -129,21 +189,20 @@ async def process():
         DELAY = 2
 
         for i in range(0, len(nse_instruments), BATCH_SIZE):
-
-            batch = nse_instruments[i:i+BATCH_SIZE]
-            print(f"🚀 Batch {i//BATCH_SIZE + 1}")
+            batch = nse_instruments[i : i + BATCH_SIZE]
+            print(f"Batch {i // BATCH_SIZE + 1}")
 
             tasks = [fetch_nse_quote_async(session, inst["symbol"]) for inst in batch]
             results = await asyncio.gather(*tasks)
-
             batch_map = dict(results)
 
-            market_ops = []
+            live_ops = []
+            daily_ops = []
+            intraday_ops = []
             meta_ops = []
             ratio_ops = []
 
             for inst in batch:
-
                 instrument_id = inst["_id"]
                 symbol = inst["symbol"]
                 name = inst.get("name")
@@ -157,68 +216,186 @@ async def process():
                 industry = data.get("industryInfo", {})
                 security = data.get("securityInfo", {})
                 metadata = data.get("metadata", {})
-
                 pre = data.get("preOpenMarket") or {}
+                depth = data.get("marketDeptOrderBook") or {}
+
+                shares_outstanding = to_number(security.get("issuedSize"))
+                last_price = to_number(price.get("lastPrice"))
+                market_cap = (
+                    round(shares_outstanding * last_price, 2)
+                    if shares_outstanding is not None and last_price is not None
+                    else None
+                )
+
+                open_px = to_number(price.get("open"))
+                prev_close = to_number(price.get("previousClose"))
+                interday_abs = to_number(price.get("change"))
+                interday_pct = to_number(price.get("pChange"))
+                intraday_abs = (
+                    round(last_price - open_px, 4)
+                    if last_price is not None and open_px is not None
+                    else None
+                )
+                intraday_pct = safe_div(intraday_abs * 100 if intraday_abs is not None else None, open_px)
+                open_gap_abs = (
+                    round(open_px - prev_close, 4)
+                    if open_px is not None and prev_close is not None
+                    else None
+                )
+                open_gap_pct = safe_div(open_gap_abs * 100 if open_gap_abs is not None else None, prev_close)
+
+                update_dt = parse_nse_datetime(metadata.get("lastUpdateTime"))
+                trading_day = start_of_day_utc(update_dt)
+                candle_start = minute_bucket_utc(update_dt)
+                candle_end = candle_start + timedelta(minutes=1)
 
                 # =========================
-                # MARKET
+                # LIVE SNAPSHOT
                 # =========================
-                market_doc = {
+                live_doc = {
                     "instrument_id": instrument_id,
-                    "exchange": "XNSE",
-
-                    "last_price": price.get("lastPrice"),
-                    "change": price.get("change"),
-                    "p_change": price.get("pChange"),
-
-                    "open": price.get("open"),
-                    "close": price.get("close"),
-                    "previous_close": price.get("previousClose"),
-                    "vwap": price.get("vwap"),
-
+                    "symbol": info.get("symbol") or symbol,
+                    "segment": info.get("segment") or "EQUITY",
+                    "trading_status": security.get("tradingStatus") or "Active",
+                    "prices": {
+                        "open": open_px,
+                        "high": to_number(price.get("intraDayHighLow", {}).get("max")),
+                        "low": to_number(price.get("intraDayHighLow", {}).get("min")),
+                        "last_price": last_price,
+                        "previous_close": prev_close,
+                        "close": to_number(price.get("close")),
+                        "vwap": to_number(price.get("vwap")),
+                    },
+                    "change": {
+                        "interday_abs": interday_abs,
+                        "interday_pct": interday_pct,
+                        "intraday_abs": intraday_abs,
+                        "intraday_pct": intraday_pct,
+                        "open_gap_abs": open_gap_abs,
+                        "open_gap_pct": open_gap_pct,
+                    },
+                    "range_52_week": {
+                        "high": to_number(price.get("weekHighLow", {}).get("max")),
+                        "low": to_number(price.get("weekHighLow", {}).get("min")),
+                    },
                     "day_range": {
-                        "high": price.get("intraDayHighLow", {}).get("max"),
-                        "low": price.get("intraDayHighLow", {}).get("min")
+                        "high": to_number(price.get("intraDayHighLow", {}).get("max")),
+                        "low": to_number(price.get("intraDayHighLow", {}).get("min")),
                     },
-
-                    "week_52_range": {
-                        "high": price.get("weekHighLow", {}).get("max"),
-                        "low": price.get("weekHighLow", {}).get("min")
-                    },
-
                     "circuit_limits": {
-                        "upper": float(price.get("upperCP")) if price.get("upperCP") else None,
-                        "lower": float(price.get("lowerCP")) if price.get("lowerCP") else None
+                        "upper": to_number(price.get("upperCP")),
+                        "lower": to_number(price.get("lowerCP")),
                     },
-
                     "market_depth": {
-                        "total_buy_qty": pre.get("totalBuyQuantity"),
-                        "total_sell_qty": pre.get("totalSellQuantity")
+                        "bids": [
+                            {
+                                "price": to_number(x.get("price")),
+                                "quantity": to_number(x.get("quantity")),
+                                "orders": to_number(x.get("orders")),
+                            }
+                            for x in (depth.get("bid") or [])
+                        ],
+                        "asks": [
+                            {
+                                "price": to_number(x.get("price")),
+                                "quantity": to_number(x.get("quantity")),
+                                "orders": to_number(x.get("orders")),
+                            }
+                            for x in (depth.get("ask") or [])
+                        ],
                     },
-
                     "pre_open": {
-                        "iep": pre.get("IEP"),
-                        "final_price": pre.get("finalPrice"),
-                        "total_volume": pre.get("totalTradedVolume"),
-                        "change": pre.get("Change"),
-                        "p_change": pre.get("perChange")
+                        "indicative_price": to_number(pre.get("IEP")),
+                        "change": to_number(pre.get("Change")),
+                        "p_change": to_number(pre.get("perChange")),
                     },
-
-                    "trading_status": security.get("tradingStatus"),
-                    "segment": info.get("segment"),
-
-                    "last_update_time": metadata.get("lastUpdateTime"),
-                    "updated_at": NOW
+                    "feed_meta": {
+                        "last_update_time": metadata.get("lastUpdateTime"),
+                        "updated_at": update_dt,
+                    },
+                    "updated_at": NOW,
                 }
 
-                market_ops.append(UpdateOne(
-                    {"instrument_id": instrument_id, "exchange": "XNSE"},
-                    {"$set": market_doc},
-                    upsert=True
-                ))
+                live_ops.append(
+                    UpdateOne(
+                        {"instrument_id": instrument_id},
+                        {"$set": live_doc, "$unset": {"exchange": ""}},
+                        upsert=True,
+                    )
+                )
 
                 # =========================
-                # META (FULL SCHEMA)
+                # DAILY CANDLE
+                # =========================
+                daily_doc = {
+                    "instrument_id": instrument_id,
+                    "symbol": info.get("symbol") or symbol,
+                    "date": trading_day,
+                    "open": open_px,
+                    "high": to_number(price.get("intraDayHighLow", {}).get("max")),
+                    "low": to_number(price.get("intraDayHighLow", {}).get("min")),
+                    "close": last_price,
+                    "previous_close": prev_close,
+                    "volume": to_number(data.get("securityWiseDP", {}).get("quantityTraded")),
+                    "turnover": to_number(data.get("securityWiseDP", {}).get("deliveryToTradedQuantity")),
+                    "vwap": to_number(price.get("vwap")),
+                    "change_abs": interday_abs,
+                    "change_pct": interday_pct,
+                    "range_52_week_high": to_number(price.get("weekHighLow", {}).get("max")),
+                    "range_52_week_low": to_number(price.get("weekHighLow", {}).get("min")),
+                    "source": {
+                        "provider": "NSE",
+                        "fetched_at": NOW,
+                    },
+                    "updated_at": NOW,
+                }
+
+                daily_ops.append(
+                    UpdateOne(
+                        {"instrument_id": instrument_id, "date": trading_day},
+                        {"$set": daily_doc, "$unset": {"exchange": ""}},
+                        upsert=True,
+                    )
+                )
+
+                # =========================
+                # INTRADAY CANDLE (1m)
+                # =========================
+                intraday_doc = {
+                    "instrument_id": instrument_id,
+                    "symbol": info.get("symbol") or symbol,
+                    "interval": INTRADAY_INTERVAL,
+                    "candle_start": candle_start,
+                    "candle_end": candle_end,
+                    "open": open_px,
+                    "high": to_number(price.get("intraDayHighLow", {}).get("max")),
+                    "low": to_number(price.get("intraDayHighLow", {}).get("min")),
+                    "close": last_price,
+                    "volume": to_number(pre.get("totalTradedVolume")),
+                    "turnover": None,
+                    "vwap": to_number(price.get("vwap")),
+                    "is_closed": False,
+                    "source": {
+                        "provider": "NSE",
+                        "fetched_at": NOW,
+                    },
+                    "updated_at": NOW,
+                }
+
+                intraday_ops.append(
+                    UpdateOne(
+                        {
+                            "instrument_id": instrument_id,
+                            "interval": INTRADAY_INTERVAL,
+                            "candle_start": candle_start,
+                        },
+                        {"$set": intraday_doc, "$unset": {"exchange": ""}},
+                        upsert=True,
+                    )
+                )
+
+                # =========================
+                # META
                 # =========================
                 meta_doc = {
                     "_id": instrument_id,
@@ -236,17 +413,17 @@ async def process():
                         "face_value": security.get("faceValue"),
                         "shares_outstanding": security.get("issuedSize"),
                         "isin": info.get("isin"),
-                        "series": metadata.get("series")
+                        "series": metadata.get("series"),
                     },
                     "business_summary": None,
                     "classification": {
                         "macro": industry.get("macro"),
                         "sector": industry.get("sector"),
                         "industry": industry.get("industry"),
-                        "basic_industry": industry.get("basicIndustry")
+                        "basic_industry": industry.get("basicIndustry"),
                     },
                     "key_stats": {
-                        "market_cap": inst.get("market_cap"),
+                        "market_cap": market_cap,
                         "pe_ttm": metadata.get("pdSymbolPe"),
                         "sector_pe": metadata.get("pdSectorPe"),
                         "eps_ttm": None,
@@ -263,17 +440,19 @@ async def process():
                     },
                     "index_membership": metadata.get("pdSectorIndAll", []),
                     "last_update_time": metadata.get("lastUpdateTime"),
-                    "updated_at": NOW
+                    "updated_at": NOW,
                 }
 
-                meta_ops.append(UpdateOne(
-                    {"_id": instrument_id},
-                    {"$set": meta_doc},
-                    upsert=True
-                ))
+                meta_ops.append(
+                    UpdateOne(
+                        {"_id": instrument_id},
+                        {"$set": meta_doc},
+                        upsert=False,
+                    )
+                )
 
                 # =========================
-                # RATIOS (UNCHANGED)
+                # RATIOS
                 # =========================
                 stmts = financials_map.get(instrument_id, {})
                 income = stmts.get("income_statement")
@@ -293,40 +472,47 @@ async def process():
                         ratio_doc = {
                             "instrument_id": instrument_id,
                             "period": period,
-                            "valuation": {
-                                "pe": safe_div(inst.get("market_cap"), net_income)
-                            },
+                            "valuation": {"pe": safe_div(market_cap, net_income)},
                             "profitability": {
                                 "roe": safe_div(net_income, total_equity),
                                 "roa": safe_div(net_income, total_assets),
-                                "net_margin": safe_div(net_income, revenue)
+                                "net_margin": safe_div(net_income, revenue),
                             },
-                            "updated_at": NOW
+                            "updated_at": NOW,
                         }
 
-                        ratio_ops.append(UpdateOne(
-                            {"instrument_id": instrument_id, "period": period},
-                            {"$set": ratio_doc},
-                            upsert=True
-                        ))
+                        ratio_ops.append(
+                            UpdateOne(
+                                {"instrument_id": instrument_id, "period": period},
+                                {"$set": ratio_doc},
+                                upsert=False,
+                            )
+                        )
 
             # ==========================
             # WRITE
             # ==========================
-            if market_ops:
-                print("📦 Writing market...")
-                print(market_col.bulk_write(market_ops, ordered=False).bulk_api_result)
+            if live_ops:
+                print("Writing live snapshot...")
+                print(live_snapshot_col.bulk_write(live_ops, ordered=False).bulk_api_result)
+
+            if daily_ops:
+                print("Writing daily candles...")
+                print(daily_candles_col.bulk_write(daily_ops, ordered=False).bulk_api_result)
+
+            if intraday_ops:
+                print("Writing intraday candles...")
+                print(intraday_candles_col.bulk_write(intraday_ops, ordered=False).bulk_api_result)
 
             if meta_ops:
-                print("📦 Writing meta...")
+                print("Writing meta...")
                 print(meta_col.bulk_write(meta_ops, ordered=False).bulk_api_result)
 
             if ratio_ops:
-                print("📦 Writing ratios...")
+                print("Writing ratios...")
                 print(ratios_col.bulk_write(ratio_ops, ordered=False).bulk_api_result)
 
-            print(f"✅ Batch {i//BATCH_SIZE + 1} written")
-
+            print(f"Batch {i // BATCH_SIZE + 1} written")
             await asyncio.sleep(DELAY)
 
 
@@ -335,12 +521,13 @@ async def process():
 # ==============================
 
 if __name__ == "__main__":
-    print("🚀 Running FINAL FIXED PIPELINE...")
+    print("Running pipeline")
 
     try:
         loop = asyncio.get_event_loop()
         if loop.is_running():
             import nest_asyncio
+
             nest_asyncio.apply()
             loop.run_until_complete(process())
         else:

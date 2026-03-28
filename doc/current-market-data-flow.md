@@ -163,6 +163,10 @@ NSE calendar note:
 KafkaMarketProcessor
    |--> ClickHouseStream (ticks)
    |
-   +--> PostgresStream (bars/candles persistence path)
+   +--> PostgresStream (canonical market-data model persistence)
 ```
 
+Postgres canonical market-data model:
+- live_snapshot: latest state per instrument (instrument_id unique)
+- intraday_candles: one row per (instrument_id, interval, candle_start)
+- daily_candles: one row per (instrument_id, trade_date)

@@ -1150,28 +1150,53 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
 	COALESCE(i.security_type, '') AS security_type,
 	i.active,
 	i.updated_at,
-	p.bar_time,
-	COALESCE(p.interval, '') AS interval,
-	p.open::double precision,
-	p.high::double precision,
-	p.low::double precision,
-	p.close::double precision,
-	COALESCE(p.volume, 0) AS volume,
-	COALESCE(p.trades_count, 0) AS trades_count,
-	p.vwap::double precision,
-	p.bid::double precision,
-	p.ask::double precision,
-	COALESCE(p.exchange, '') AS price_exchange,
-	COALESCE(p.currency, '') AS price_currency
+	COALESCE(
+		NULLIF(ls.prices->>'lastPrice', '')::double precision,
+		p.close::double precision,
+		d.close::double precision
+	) AS value,
+	COALESCE(
+		NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+		d.change_abs::double precision,
+		COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+			- COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+	) AS change_abs,
+	COALESCE(
+		NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+		d.change_pct::double precision,
+		CASE
+			WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+			THEN (
+				(
+					COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+					- COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+				)
+				/ COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+			) * 100
+			ELSE NULL
+		END
+	) AS change_pct,
+	COALESCE(NULLIF(ls.prices->>'open', '')::double precision, p.open::double precision, d.open::double precision) AS open,
+	COALESCE(NULLIF(ls.prices->>'high', '')::double precision, p.high::double precision, d.high::double precision) AS high,
+	COALESCE(NULLIF(ls.prices->>'low', '')::double precision, p.low::double precision, d.low::double precision) AS low,
+	COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) AS prev
 FROM instruments i
 LEFT JOIN LATERAL (
 	SELECT p.*
-	FROM prices_intraday p
+	FROM intraday_candles p
 	WHERE p.instrument_id = i.instrument_id
 	  AND ($1 = '' OR p.interval = $1)
-	ORDER BY p.bar_time DESC
+	ORDER BY p.candle_start DESC
 	LIMIT 1
 ) p ON TRUE
+LEFT JOIN LATERAL (
+	SELECT d.*
+	FROM daily_candles d
+	WHERE d.instrument_id = i.instrument_id
+	ORDER BY d.trade_date DESC
+	LIMIT 1
+) d ON TRUE
+LEFT JOIN live_snapshot ls ON ls.instrument_id = i.instrument_id
 WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 	AND ($3 = '' OR upper(i.symbol) = upper($3))
 	AND (
@@ -1193,7 +1218,7 @@ WHERE ($2 = '' OR upper(i.instrument_id) = upper($2))
 		OR COALESCE(i.country, '') ILIKE '%' || $6 || '%'
 	)
 	AND (NOT $7 OR i.active = TRUE)
-ORDER BY COALESCE(p.bar_time, i.updated_at) DESC, i.updated_at DESC, i.symbol ASC
+ORDER BY COALESCE(p.candle_start, i.updated_at) DESC, i.updated_at DESC, i.symbol ASC
 LIMIT $8 OFFSET $9`
 
 	rows, err := pool.Query(ctx, sql, interval, instrumentID, symbol, exchange, country, query, filter.ActiveOnly, limit, offset)
@@ -1215,19 +1240,13 @@ LIMIT $8 OFFSET $9`
 			rowSecurityType string
 			rowActive       bool
 			rowUpdatedAt    time.Time
-			barTime         *time.Time
-			rowInterval     string
+			value           *float64
+			changeAbs       *float64
+			changePct       *float64
 			open            *float64
 			high            *float64
 			low             *float64
-			closePrice      *float64
-			volume          int64
-			tradesCount     int32
-			vwap            *float64
-			bid             *float64
-			ask             *float64
-			priceExchange   string
-			priceCurrency   string
+			prev            *float64
 		)
 
 		if err := rows.Scan(
@@ -1241,26 +1260,15 @@ LIMIT $8 OFFSET $9`
 			&rowSecurityType,
 			&rowActive,
 			&rowUpdatedAt,
-			&barTime,
-			&rowInterval,
+			&value,
+			&changeAbs,
+			&changePct,
 			&open,
 			&high,
 			&low,
-			&closePrice,
-			&volume,
-			&tradesCount,
-			&vwap,
-			&bid,
-			&ask,
-			&priceExchange,
-			&priceCurrency,
+			&prev,
 		); err != nil {
 			return nil, fmt.Errorf("postgres scan failed: %w", err)
-		}
-
-		var barTimeValue any
-		if barTime != nil {
-			barTimeValue = barTime.UTC().Format(time.RFC3339)
 		}
 
 		out = append(out, map[string]any{
@@ -1275,19 +1283,13 @@ LIMIT $8 OFFSET $9`
 			"active":        rowActive,
 			"updated_at":    rowUpdatedAt.UTC().Format(time.RFC3339),
 			"price": map[string]any{
-				"bar_time":     barTimeValue,
-				"interval":     rowInterval,
-				"open":         open,
-				"high":         high,
-				"low":          low,
-				"close":        closePrice,
-				"volume":       volume,
-				"trades_count": tradesCount,
-				"vwap":         vwap,
-				"bid":          bid,
-				"ask":          ask,
-				"exchange":     priceExchange,
-				"currency":     priceCurrency,
+				"value":      value,
+				"change":     changeAbs,
+				"change_pct": changePct,
+				"open":       open,
+				"high":       high,
+				"low":        low,
+				"prev":       prev,
 			},
 		})
 	}
@@ -1561,4 +1563,3 @@ func (s *SearchEngine) clickhouseQueryJSONEachRow(ctx context.Context, query str
 	}
 	return rows, nil
 }
-

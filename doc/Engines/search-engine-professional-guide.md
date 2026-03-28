@@ -11,6 +11,7 @@ Primary implementation:
 ## 2. Endpoint
 - `GET /v1/search`
 - `GET /v1/instruments/intraday`
+- `GET /v1/instruments/price`
 
 Query params:
 - `q` (required)
@@ -43,8 +44,8 @@ Intraday endpoint query params:
   - example: `abb`
 - `interval` (optional)
   - type: string
-  - behavior: selects the latest `prices_intraday` row for the given interval per instrument
-  - examples: `1m`, `5m`, `1h`, `1d`
+  - behavior: selects the latest `intraday_candles` row for the given interval per instrument
+  - examples: `1m`, `5m`, `15m`, `1h`
 - `active_only` (optional)
   - type: boolean-like string
   - default: `true`
@@ -67,6 +68,13 @@ Common country/exchange-only queries:
 - Only exchange: `/v1/instruments/intraday?exchange=XBOM`
 - Both: `/v1/instruments/intraday?country=IN&exchange=XBOM`
 - Multi exchange/country lists: `/v1/instruments/intraday?exchange=XBOM,XNSE&country=IN,US`
+
+Price endpoint query params:
+- `instrument_id` (required)
+  - type: string
+  - behavior: exact case-insensitive match for one instrument
+- `exchange` (optional), `country` (optional), `active_only` (optional), `interval` (optional)
+  - note: endpoint returns a single instrument payload only
 
 ## 3. Source of Truth
 Search is currently PostgreSQL-backed (`source = "postgres"`) using security-master tables:
@@ -130,22 +138,32 @@ Search is currently PostgreSQL-backed (`source = "postgres"`) using security-mas
       "active": true,
       "updated_at": "2026-03-11T16:02:38Z",
       "price": {
-        "bar_time": "2026-03-24T10:15:00Z",
-        "interval": "1m",
+        "value": 6115.5,
+        "change": 12.2,
+        "change_pct": 0.2,
         "open": 6110.0,
         "high": 6120.0,
         "low": 6102.5,
-        "close": 6115.5,
-        "volume": 18234,
-        "trades_count": 521,
-        "vwap": 6111.3,
-        "bid": 6115.1,
-        "ask": 6115.8,
-        "exchange": "XBOM",
-        "currency": "INR"
+        "prev": 6103.3
       }
     }
   ]
+}
+```
+
+`GET /v1/instruments/price?instrument_id=XBOM:ABB` response:
+```json
+{
+  "instrument_id": "XBOM:ABB",
+  "price": {
+    "value": 6115.5,
+    "change": 12.2,
+    "change_pct": 0.2,
+    "open": 6110.0,
+    "high": 6120.0,
+    "low": 6102.5,
+    "prev": 6103.3
+  }
 }
 ```
 
@@ -157,9 +175,9 @@ Filters to active instruments and performs case-insensitive search over:
 - exact `instrument_id`
 
 Intraday endpoint behavior:
-- source tables: `instruments` with latest `prices_intraday` row via `LEFT JOIN LATERAL`
-- join key: `prices_intraday.instrument_id = instruments.instrument_id`
-- latest bar selection: newest `bar_time` for each instrument (optionally constrained by `interval`)
+- source tables: `instruments` + latest `intraday_candles` + latest `daily_candles` + `live_snapshot`
+- join key: `instrument_id`
+- latest bar selection: newest `candle_start` for each instrument (optionally constrained by `interval`)
 - exchange filter:
   - single value: partial match (`ILIKE`)
   - comma-separated values: exact membership match
@@ -167,7 +185,7 @@ Intraday endpoint behavior:
   - single value: partial match (`ILIKE`)
   - comma-separated values: exact membership match
 - broad `q` filter matches: `symbol`, `name`, `instrument_id`, `exchange`, `country`
-- when no intraday bar exists for an instrument, instrument row can still be returned with nullable price fields
+- when no live/candle row exists, instrument row can still be returned with nullable price fields
 
 Ranking priority:
 1. exact symbol match
@@ -188,4 +206,4 @@ For fundamentals pages/APIs:
 - `SEARCH_CLICKHOUSE_ENDPOINT` and `SEARCH_CLICKHOUSE_DATABASE` remain in config, but active search path is Postgres-first
 
 ## 8. Route Registration
-- `/v1/search` and `/v1/instruments/intraday` are registered in the API router.
+- `/v1/search`, `/v1/instruments/intraday`, and `/v1/instruments/price` are registered in the API router.

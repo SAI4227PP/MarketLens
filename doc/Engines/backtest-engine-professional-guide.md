@@ -97,7 +97,7 @@ GET /v1/backtest?source=feature&feature_name=quality_score&top=50&rebalance=mont
 ```
 
 Notes:
-- backtest universe is read from `feature_store` and joined with `prices_daily`
+- backtest universe is read from `feature_store` and joined with `daily_candles`
 - optional neutralization (`sector`, `industry`, `market_cap`) is applied using `factor_snapshot`
 - response includes `sourceMode: "feature_store"`
 

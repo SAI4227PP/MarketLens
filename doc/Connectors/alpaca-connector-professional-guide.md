@@ -218,7 +218,7 @@ Kafka Market Processor
        |      |
        |      +--> WS clients (/v1/ws/market/stream)
        +--> Redis latest cache
-       +--> Postgres bars (prices_intraday/prices_daily)
+       +--> Postgres bars (intraday_candles/daily_candles)
        `--> ClickHouse stream sink
 ```
 

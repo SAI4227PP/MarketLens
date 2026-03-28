@@ -338,56 +338,102 @@ CREATE INDEX IF NOT EXISTS idx_ratios_instrument_id ON ratios(instrument_id);
 CREATE INDEX IF NOT EXISTS idx_ratios_symbol_suffix ON ratios ((upper(split_part(instrument_id, ':', 2))));
 CREATE INDEX IF NOT EXISTS idx_ratios_date ON ratios(date DESC);
 
-CREATE TABLE IF NOT EXISTS prices_intraday (
+-- Market-data model split:
+-- 1) live_snapshot      -> latest state per instrument
+-- 2) daily_candles      -> one bar per trade day
+-- 3) intraday_candles   -> one bar per interval start
+CREATE TABLE IF NOT EXISTS live_snapshot (
     id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
-    symbol VARCHAR(32) NOT NULL,
-    bar_time TIMESTAMPTZ NOT NULL,
-    interval VARCHAR(10) NOT NULL,
-    open NUMERIC(18,6) NOT NULL,
-    high NUMERIC(18,6) NOT NULL,
-    low NUMERIC(18,6) NOT NULL,
-    close NUMERIC(18,6) NOT NULL,
-    volume BIGINT NOT NULL DEFAULT 0,
-    trades_count INTEGER NOT NULL DEFAULT 0,
-    vwap NUMERIC(18,6),
-    bid NUMERIC(18,6),
-    ask NUMERIC(18,6),
-    exchange VARCHAR(16),
-    currency VARCHAR(8),
+    symbol VARCHAR(32),
+    segment VARCHAR(32) NOT NULL DEFAULT 'EQUITY',
+    trading_status VARCHAR(32) NOT NULL DEFAULT 'Active',
+    prices JSONB NOT NULL DEFAULT '{}'::jsonb,
+    change_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+    range_52_week JSONB NOT NULL DEFAULT '{}'::jsonb,
+    day_range JSONB NOT NULL DEFAULT '{}'::jsonb,
+    circuit_limits JSONB NOT NULL DEFAULT '{}'::jsonb,
+    market_depth JSONB NOT NULL DEFAULT '{}'::jsonb,
+    pre_open JSONB NOT NULL DEFAULT '{}'::jsonb,
+    feed_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (instrument_id, interval)
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (instrument_id)
 );
 
-CREATE TABLE IF NOT EXISTS prices_daily (
+CREATE TABLE IF NOT EXISTS daily_candles (
     id BIGSERIAL PRIMARY KEY,
     instrument_id VARCHAR(64) NOT NULL,
-    symbol VARCHAR(32) NOT NULL,
+    symbol VARCHAR(32),
     trade_date DATE NOT NULL,
     open NUMERIC(18,6) NOT NULL,
     high NUMERIC(18,6) NOT NULL,
     low NUMERIC(18,6) NOT NULL,
     close NUMERIC(18,6) NOT NULL,
-    adjusted_close NUMERIC(18,6),
-    volume BIGINT NOT NULL DEFAULT 0,
-    trades_count INTEGER NOT NULL DEFAULT 0,
+    previous_close NUMERIC(18,6),
+    volume BIGINT,
+    turnover NUMERIC(20,4),
     vwap NUMERIC(18,6),
-    exchange VARCHAR(16),
-    currency VARCHAR(8),
+    change_abs NUMERIC(18,6),
+    change_pct NUMERIC(18,6),
+    range_52_week_high NUMERIC(18,6),
+    range_52_week_low NUMERIC(18,6),
+    source JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (instrument_id, trade_date)
 );
+
+CREATE TABLE IF NOT EXISTS intraday_candles (
+    id BIGSERIAL PRIMARY KEY,
+    instrument_id VARCHAR(64) NOT NULL,
+    symbol VARCHAR(32),
+    interval VARCHAR(10) NOT NULL,
+    candle_start TIMESTAMPTZ NOT NULL,
+    candle_end TIMESTAMPTZ NOT NULL,
+    open NUMERIC(18,6) NOT NULL,
+    high NUMERIC(18,6) NOT NULL,
+    low NUMERIC(18,6) NOT NULL,
+    close NUMERIC(18,6) NOT NULL,
+    volume BIGINT,
+    turnover NUMERIC(20,4),
+    vwap NUMERIC(18,6),
+    is_closed BOOLEAN NOT NULL DEFAULT TRUE,
+    source JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (instrument_id, interval, candle_start)
+);
+
+-- Strict canonical model: remove legacy price tables/views.
+DROP VIEW IF EXISTS prices_daily;
+DROP VIEW IF EXISTS prices_intraday;
+DROP TABLE IF EXISTS prices_daily CASCADE;
+DROP TABLE IF EXISTS prices_intraday CASCADE;
+DROP TABLE IF EXISTS prices_daily_legacy CASCADE;
+DROP TABLE IF EXISTS prices_intraday_legacy CASCADE;
+
+-- Normalize existing environments that may already have exchange in canonical tables.
+ALTER TABLE live_snapshot DROP COLUMN IF EXISTS exchange;
+ALTER TABLE daily_candles DROP COLUMN IF EXISTS exchange;
+ALTER TABLE intraday_candles DROP COLUMN IF EXISTS exchange;
+
+DROP INDEX IF EXISTS live_snapshot_exchange_instrument_id_key;
+DROP INDEX IF EXISTS daily_candles_exchange_instrument_id_trade_date_key;
+DROP INDEX IF EXISTS intraday_candles_exchange_instrument_id_interval_candle_start_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_live_snapshot_instrument_id ON live_snapshot(instrument_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_candles_instrument_date ON daily_candles(instrument_id, trade_date);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_intraday_candles_instr_interval_start ON intraday_candles(instrument_id, interval, candle_start);
 
 DO $$
 BEGIN
     IF NOT EXISTS (
         SELECT 1
         FROM pg_constraint
-        WHERE conname = 'fk_prices_intraday_instrument'
+        WHERE conname = 'fk_live_snapshot_instrument'
     ) THEN
-        ALTER TABLE prices_intraday
-            ADD CONSTRAINT fk_prices_intraday_instrument
+        ALTER TABLE live_snapshot
+            ADD CONSTRAINT fk_live_snapshot_instrument
             FOREIGN KEY (instrument_id)
             REFERENCES instruments(instrument_id)
             ON UPDATE CASCADE
@@ -400,10 +446,26 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1
         FROM pg_constraint
-        WHERE conname = 'fk_prices_daily_instrument'
+        WHERE conname = 'fk_daily_candles_instrument'
     ) THEN
-        ALTER TABLE prices_daily
-            ADD CONSTRAINT fk_prices_daily_instrument
+        ALTER TABLE daily_candles
+            ADD CONSTRAINT fk_daily_candles_instrument
+            FOREIGN KEY (instrument_id)
+            REFERENCES instruments(instrument_id)
+            ON UPDATE CASCADE
+            ON DELETE CASCADE;
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'fk_intraday_candles_instrument'
+    ) THEN
+        ALTER TABLE intraday_candles
+            ADD CONSTRAINT fk_intraday_candles_instrument
             FOREIGN KEY (instrument_id)
             REFERENCES instruments(instrument_id)
             ON UPDATE CASCADE
@@ -729,15 +791,15 @@ BEGIN
     END IF;
 END $$;
 
-CREATE INDEX IF NOT EXISTS idx_prices_intraday_instrument_time ON prices_intraday(instrument_id, bar_time DESC);
-CREATE INDEX IF NOT EXISTS idx_prices_intraday_interval ON prices_intraday(interval);
-CREATE INDEX IF NOT EXISTS idx_prices_daily_instrument_date ON prices_daily(instrument_id, trade_date DESC);
-CREATE INDEX IF NOT EXISTS idx_prices_intraday_brin ON prices_intraday USING brin (bar_time);
-CREATE INDEX IF NOT EXISTS idx_prices_daily_brin ON prices_daily USING brin (trade_date);
--- Keep only the table unique constraint on (instrument_id, interval).
-DROP INDEX IF EXISTS idx_prices_intraday_instrument_interval;
+CREATE INDEX IF NOT EXISTS idx_live_snapshot_symbol ON live_snapshot(symbol);
+CREATE INDEX IF NOT EXISTS idx_daily_candles_instrument_date ON daily_candles(instrument_id, trade_date DESC);
+CREATE INDEX IF NOT EXISTS idx_daily_candles_symbol_date ON daily_candles(symbol, trade_date DESC);
+CREATE INDEX IF NOT EXISTS idx_intraday_candles_instr_interval_time ON intraday_candles(instrument_id, interval, candle_start DESC);
+CREATE INDEX IF NOT EXISTS idx_intraday_candles_symbol_interval_time ON intraday_candles(symbol, interval, candle_start DESC);
+CREATE INDEX IF NOT EXISTS idx_intraday_candles_brin ON intraday_candles USING brin (candle_start);
+CREATE INDEX IF NOT EXISTS idx_daily_candles_brin ON daily_candles USING brin (trade_date);
 
-CREATE OR REPLACE FUNCTION cleanup_old_price_partitions(retention_months INTEGER DEFAULT 36)
+CREATE OR REPLACE FUNCTION cleanup_old_candle_partitions(retention_months INTEGER DEFAULT 36)
 RETURNS VOID AS $$
 DECLARE
     part RECORD;
@@ -750,9 +812,9 @@ BEGIN
         FROM pg_inherits
         JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
         JOIN pg_class child ON child.oid = pg_inherits.inhrelid
-        WHERE parent.relname IN ('prices_intraday', 'prices_daily')
+        WHERE parent.relname IN ('intraday_candles', 'daily_candles')
     LOOP
-        IF part.part_name ~ '^prices_(intraday|daily)_[0-9]{4}_[0-9]{2}$' THEN
+        IF part.part_name ~ '^(intraday_candles|daily_candles)_[0-9]{4}_[0-9]{2}$' THEN
             suffix := substring(part.part_name FROM '([0-9]{4}_[0-9]{2})$');
             part_month := to_date(suffix, 'YYYY_MM');
             IF part_month < cutoff THEN
@@ -763,7 +825,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 -- Schedule externally (example):
--- 0 2 * * * psql -d market_data -c "SELECT cleanup_old_price_partitions(36);"
+-- 0 2 * * * psql -d market_data -c "SELECT cleanup_old_candle_partitions(36);"
 
 CREATE OR REPLACE FUNCTION cleanup_market_data(retention_days INTEGER DEFAULT 7)
 RETURNS BIGINT AS $$
@@ -781,7 +843,7 @@ $$ LANGUAGE plpgsql;
 -- 15 2 * * * psql -d market_data -c "SELECT cleanup_market_data(7);"
 
 -- Future scaling tune (optional, not enabled by default):
--- ALTER TABLE prices_intraday SET (autovacuum_vacuum_scale_factor = 0.01);
+-- ALTER TABLE intraday_candles SET (autovacuum_vacuum_scale_factor = 0.01);
 
 -- Runtime architecture note:
 -- - Redis: live prices / real-time cache path.
@@ -850,9 +912,21 @@ BEFORE UPDATE ON ratios
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at();
 
-DROP TRIGGER IF EXISTS trg_update_prices_daily ON prices_daily;
-CREATE TRIGGER trg_update_prices_daily
-BEFORE UPDATE ON prices_daily
+DROP TRIGGER IF EXISTS trg_update_live_snapshot ON live_snapshot;
+CREATE TRIGGER trg_update_live_snapshot
+BEFORE UPDATE ON live_snapshot
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at();
+
+DROP TRIGGER IF EXISTS trg_update_daily_candles ON daily_candles;
+CREATE TRIGGER trg_update_daily_candles
+BEFORE UPDATE ON daily_candles
+FOR EACH ROW
+EXECUTE FUNCTION update_updated_at();
+
+DROP TRIGGER IF EXISTS trg_update_intraday_candles ON intraday_candles;
+CREATE TRIGGER trg_update_intraday_candles
+BEFORE UPDATE ON intraday_candles
 FOR EACH ROW
 EXECUTE FUNCTION update_updated_at();
 
@@ -1060,6 +1134,7 @@ CREATE TABLE IF NOT EXISTS earnings_analytics (
 CREATE TABLE IF NOT EXISTS corporate_actions (
     id BIGSERIAL PRIMARY KEY,
     event_id TEXT NOT NULL UNIQUE,
+    instrument_id VARCHAR(64),
     exchange TEXT NOT NULL,
     symbol TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -1097,6 +1172,7 @@ CREATE INDEX IF NOT EXISTS idx_act_full
 CREATE TABLE IF NOT EXISTS corporate_announcements (
     id BIGSERIAL PRIMARY KEY,
     event_id TEXT NOT NULL UNIQUE,
+    instrument_id VARCHAR(64),
     exchange TEXT NOT NULL,
     symbol TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -1134,6 +1210,46 @@ ALTER TABLE corporate_announcements
 
 ALTER TABLE corporate_announcements
     ADD COLUMN IF NOT EXISTS attachment_url TEXT;
+
+ALTER TABLE corporate_announcements
+    ADD COLUMN IF NOT EXISTS instrument_id VARCHAR(64);
+
+ALTER TABLE corporate_actions
+    ADD COLUMN IF NOT EXISTS instrument_id VARCHAR(64);
+
+CREATE INDEX IF NOT EXISTS idx_corporate_announcements_instrument_id
+    ON corporate_announcements(instrument_id);
+
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_instrument_id
+    ON corporate_actions(instrument_id);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_corporate_announcements_instrument'
+    ) THEN
+        ALTER TABLE corporate_announcements
+            ADD CONSTRAINT fk_corporate_announcements_instrument
+            FOREIGN KEY (instrument_id)
+            REFERENCES instruments(instrument_id)
+            ON UPDATE CASCADE
+            ON DELETE SET NULL;
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'fk_corporate_actions_instrument'
+    ) THEN
+        ALTER TABLE corporate_actions
+            ADD CONSTRAINT fk_corporate_actions_instrument
+            FOREIGN KEY (instrument_id)
+            REFERENCES instruments(instrument_id)
+            ON UPDATE CASCADE
+            ON DELETE SET NULL;
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS macro_data (
     id BIGSERIAL PRIMARY KEY,
