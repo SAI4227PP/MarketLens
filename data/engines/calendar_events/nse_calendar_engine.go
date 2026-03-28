@@ -1242,7 +1242,7 @@ func classifyCorporateAction(subject string) string {
 	}
 }
 var (
-	caValueRegex = regexp.MustCompile(`(?i)(rs|re|\u20B9|inr)\s*([\d]+(?:\.\d+)?)(?:/-)?`)
+	caValueRegex = regexp.MustCompile(`(?i)(rs|re|\x{20B9}|inr)\s*([\d]+(?:\.\d+)?)(?:/-)?`)
 	caRatioRegex = regexp.MustCompile(`\d+\s*:\s*\d+`)
 )
 
