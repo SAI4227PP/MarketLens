@@ -503,7 +503,7 @@ func (n *NSEConnector) pollSingleSymbolWithRetry(symbol string, emittedThisCycle
 		time.Sleep(n.cfg.SymbolRetryDelay + time.Duration(rand.Intn(80))*time.Millisecond)
 	}
 
-	price, ok := lastPriceFromNSETradeSnapshot(tradeSnapshot)
+	_, ok := lastPriceFromNSETradeSnapshot(tradeSnapshot)
 	if !ok {
 		n.emitErr(fmt.Errorf("nse lastPrice missing or invalid for symbol=%s", strings.ToUpper(symbol)))
 		return
@@ -610,7 +610,7 @@ func (n *NSEConnector) FetchTradeSnapshot(ctx context.Context, symbol string) (N
 	normalized := strings.ToUpper(strings.TrimSpace(symbol))
 	err := n.getJSONCached(ctx, "/quote-equity", map[string]string{"symbol": normalized}, &out)
 	if err == nil {
-		price, ok := lastPriceFromNSETradeSnapshot(out)
+		_, ok := lastPriceFromNSETradeSnapshot(out)
 		var evt MarketEvent
 		if ok {
 			evt, _ = n.toMarketEventFromSnapshot(normalized, out)
