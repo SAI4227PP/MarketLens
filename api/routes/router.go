@@ -104,6 +104,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/search/suggest", SearchSuggestHandler)
 	mux.HandleFunc("/v1/instruments/intraday", InstrumentsIntradayHandler)
 	mux.HandleFunc("/v1/instruments/price", InstrumentsPriceHandler)
+	mux.HandleFunc("/v1/instruments/related", InstrumentsRelatedHandler)
 
 	// Time-series analytics endpoint.
 	mux.HandleFunc("/v1/timeseries", TimeSeriesHandler)

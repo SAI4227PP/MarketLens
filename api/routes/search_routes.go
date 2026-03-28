@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -215,13 +216,59 @@ func InstrumentsPriceHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		marketStatus, asOfISO, asOfText := buildPriceSessionContext(row)
 		return map[string]any{
 			"instrument_id": strings.TrimSpace(asString(row["instrument_id"])),
+			"exchange":      strings.TrimSpace(asString(row["exchange"])),
+			"market_status": marketStatus,
+			"as_of":         asOfISO,
+			"as_of_text":    asOfText,
 			"price":         row["price"],
 		}, nil
 	})
 }
 
+func InstrumentsRelatedHandler(w http.ResponseWriter, r *http.Request) {
+	if !methodRequired(w, r, http.MethodGet) {
+		return
+	}
+	instrumentID := strings.TrimSpace(r.URL.Query().Get("instrument_id"))
+	if instrumentID == "" {
+		writeError(w, http.StatusBadRequest, "instrument_id is required")
+		return
+	}
+
+	limit := 6
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 24 {
+			limit = n
+		}
+	}
+
+	activeOnly := true
+	rawActiveOnly := strings.TrimSpace(r.URL.Query().Get("active_only"))
+	if rawActiveOnly == "" {
+		rawActiveOnly = strings.TrimSpace(r.URL.Query().Get("activeOnly"))
+	}
+	if rawActiveOnly != "" {
+		switch strings.ToLower(rawActiveOnly) {
+		case "0", "false", "no", "n", "off":
+			activeOnly = false
+		}
+	}
+
+	filter := searchengine.RelatedStocksFilter{
+		InstrumentID: instrumentID,
+		Exchange:     strings.TrimSpace(r.URL.Query().Get("exchange")),
+		Country:      strings.TrimSpace(r.URL.Query().Get("country")),
+		Limit:        limit,
+		ActiveOnly:   activeOnly,
+	}
+
+	withSearchEngine(w, r, func(ctx context.Context, e *searchengine.SearchEngine) (any, error) {
+		return e.RelatedStocks(ctx, filter)
+	})
+}
 func SearchSuggestHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
@@ -271,3 +318,64 @@ func searchActorFromRequest(r *http.Request) string {
 	}
 	return host
 }
+
+func buildPriceSessionContext(row map[string]any) (string, string, string) {
+	exchange := normalizePriceExchange(strings.TrimSpace(asString(row["exchange"])))
+	loc := time.UTC
+	zoneLabel := "GMT+0:00"
+	if exchange == "NSE" || exchange == "BSE" {
+		if l, err := time.LoadLocation("Asia/Kolkata"); err == nil {
+			loc = l
+		}
+		zoneLabel = "GMT+5:30"
+	}
+
+	asOfRaw := strings.TrimSpace(asString(row["updated_at"]))
+	if asOfRaw == "" {
+		return "", "", ""
+	}
+	asOfTime, err := time.Parse(time.RFC3339, asOfRaw)
+	if err != nil {
+		return "", "", ""
+	}
+	asOfLocal := asOfTime.In(loc)
+	nowLocal := time.Now().In(loc)
+	closed := isMarketClosed(exchange, nowLocal)
+	prefix := "As of"
+	status := "Market open"
+	if closed {
+		prefix = "At close"
+		status = "Market closed"
+	}
+
+	timeText := asOfLocal.Format("Jan 2, 15:04")
+	asOfText := prefix + " at " + timeText + " " + zoneLabel
+	return status, asOfTime.UTC().Format(time.RFC3339), asOfText
+}
+
+func normalizePriceExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "XNSE", "NSE_EQ", "NSE":
+		return "NSE"
+	case "XBOM", "BSE_EQ", "BSE":
+		return "BSE"
+	default:
+		return strings.ToUpper(strings.TrimSpace(exchange))
+	}
+}
+
+func isMarketClosed(exchange string, now time.Time) bool {
+	switch exchange {
+	case "NSE", "BSE":
+		if now.Weekday() == time.Saturday || now.Weekday() == time.Sunday {
+			return true
+		}
+		openMinutes := 9*60 + 15
+		closeMinutes := 15*60 + 30
+		nowMinutes := now.Hour()*60 + now.Minute()
+		return nowMinutes < openMinutes || nowMinutes > closeMinutes
+	default:
+		return true
+	}
+}
+

@@ -57,6 +57,14 @@ type InstrumentsIntradayFilter struct {
 	ActiveOnly   bool
 }
 
+type RelatedStocksFilter struct {
+	InstrumentID string
+	Exchange     string
+	Country      string
+	Limit        int
+	ActiveOnly   bool
+}
+
 type SearchEngine struct {
 	cfg       SearchEngineConfig
 	client    *http.Client
@@ -1128,6 +1136,318 @@ func (s *SearchEngine) InstrumentsIntraday(ctx context.Context, filter Instrumen
 	}, nil
 }
 
+func (s *SearchEngine) RelatedStocks(ctx context.Context, filter RelatedStocksFilter) (map[string]any, error) {
+	instrumentID := strings.TrimSpace(filter.InstrumentID)
+	if instrumentID == "" {
+		return nil, errors.New("instrument_id is required")
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 6
+	}
+	if limit > 24 {
+		limit = 24
+	}
+
+	exchange := strings.ToUpper(strings.TrimSpace(filter.Exchange))
+	country := strings.ToUpper(strings.TrimSpace(filter.Country))
+	cacheKey := fmt.Sprintf("search:related:v1:%s:%s:%s:%t:%d", strings.ToUpper(instrumentID), exchange, country, filter.ActiveOnly, limit)
+	if payload, ok := s.getSearchCache(ctx, cacheKey); ok {
+		payload["cache"] = "hit"
+		return payload, nil
+	}
+
+	rows, relationBy, relationValue, err := s.fetchRelatedStocksPostgres(ctx, RelatedStocksFilter{
+		InstrumentID: instrumentID,
+		Exchange:     exchange,
+		Country:      country,
+		Limit:        limit,
+		ActiveOnly:   filter.ActiveOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = []map[string]any{}
+	}
+
+	payload := map[string]any{
+		"source":        "postgres",
+		"cache":         "miss",
+		"instrument_id": instrumentID,
+		"related_by":    relationBy,
+		"related_value": relationValue,
+		"count":         len(rows),
+		"limit":         limit,
+		"exchange":      exchange,
+		"country":       country,
+		"results":       rows,
+	}
+
+	s.setSearchCache(ctx, cacheKey, payload, s.cfg.SuggestionCacheTTL)
+	return payload, nil
+}
+
+func (s *SearchEngine) fetchRelatedStocksPostgres(ctx context.Context, filter RelatedStocksFilter) ([]map[string]any, string, string, error) {
+	pool, err := s.postgresPool()
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	instrumentID := strings.TrimSpace(filter.InstrumentID)
+	exchange := strings.ToUpper(strings.TrimSpace(filter.Exchange))
+	country := strings.ToUpper(strings.TrimSpace(filter.Country))
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 6
+	}
+	if limit > 24 {
+		limit = 24
+	}
+
+	sql := `WITH target AS (
+    SELECT
+        i.instrument_id,
+        upper(trim(COALESCE(i.country, ''))) AS target_country,
+        NULLIF(upper(trim(COALESCE(fm.classification->>'basic_industry', ''))), '') AS basic_industry,
+        NULLIF(upper(trim(COALESCE(fm.classification->>'industry', ''))), '') AS industry,
+        NULLIF(upper(trim(COALESCE(fm.classification->>'sector', fm.classification->>'category', ''))), '') AS sector,
+        COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS target_market_cap,
+        CASE
+            WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) >= 200000000000 THEN 'large'
+            WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) >= 50000000000 THEN 'mid'
+            WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) > 0 THEN 'small'
+            ELSE ''
+        END AS target_cap_bucket
+    FROM instruments i
+    LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
+    WHERE upper(i.instrument_id) = upper($1)
+    LIMIT 1
+), ranked AS (
+    SELECT
+        i.instrument_id,
+        i.symbol,
+        COALESCE(i.name, '') AS name,
+        COALESCE(NULLIF(il.listing_exchange, ''), upper(trim(COALESCE(i.market, '')))) AS exchange,
+        COALESCE(i.market, '') AS market,
+        COALESCE(i.country, '') AS country,
+        COALESCE(ii.isin, '') AS isin,
+        COALESCE(fm.classification->>'sector', fm.classification->>'category', '') AS sector,
+        COALESCE(fm.classification->>'industry', '') AS industry,
+        COALESCE(fm.classification->>'basic_industry', '') AS basic_industry,
+        COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) AS market_cap,
+        CASE
+            WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) >= 200000000000 THEN 'large'
+            WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) >= 50000000000 THEN 'mid'
+            WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) > 0 THEN 'small'
+            ELSE ''
+        END AS market_cap_bucket,
+        COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
+        COALESCE(
+            NULLIF(ls.prices->>'lastPrice', '')::double precision,
+            p.close::double precision,
+            d.close::double precision
+        ) AS value,
+        COALESCE(
+            NULLIF(ls.change_metrics->>'interdayAbs', '')::double precision,
+            d.change_abs::double precision,
+            COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+                - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+        ) AS change_abs,
+        COALESCE(
+            NULLIF(ls.change_metrics->>'interdayPct', '')::double precision,
+            d.change_pct::double precision,
+            CASE
+                WHEN COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision) > 0
+                THEN (
+                    (
+                        COALESCE(NULLIF(ls.prices->>'lastPrice', '')::double precision, p.close::double precision, d.close::double precision)
+                        - COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                    )
+                    / COALESCE(NULLIF(ls.prices->>'previousClose', '')::double precision, d.previous_close::double precision)
+                ) * 100
+                ELSE NULL
+            END
+        ) AS change_pct,
+        CASE
+            WHEN t.basic_industry IS NOT NULL THEN 'basic_industry'
+            WHEN t.industry IS NOT NULL THEN 'industry'
+            WHEN t.sector IS NOT NULL THEN 'sector'
+            ELSE ''
+        END AS relation_by,
+        COALESCE(t.basic_industry, t.industry, t.sector, '') AS relation_value
+    FROM target t
+    JOIN instruments i ON i.instrument_id <> t.instrument_id
+    LEFT JOIN fundamentals_meta fm ON fm.instrument_id = i.instrument_id
+    LEFT JOIN instrument_identifiers ii ON ii.instrument_id = i.instrument_id
+    LEFT JOIN LATERAL (
+        SELECT upper(trim(COALESCE(li->>'exchange', ''))) AS listing_exchange
+        FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li
+        WHERE trim(COALESCE(li->>'exchange', '')) <> ''
+        ORDER BY
+            CASE
+                WHEN upper(trim(COALESCE(li->>'exchange', ''))) = upper($2) THEN 0
+                WHEN lower(trim(COALESCE(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 1
+                ELSE 2
+            END
+        LIMIT 1
+    ) il ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT p.*
+        FROM intraday_candles p
+        WHERE p.instrument_id = i.instrument_id
+        ORDER BY p.candle_start DESC
+        LIMIT 1
+    ) p ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT d.*
+        FROM daily_candles d
+        WHERE d.instrument_id = i.instrument_id
+        ORDER BY d.trade_date DESC
+        LIMIT 1
+    ) d ON TRUE
+    LEFT JOIN live_snapshot ls ON ls.instrument_id = i.instrument_id
+    WHERE
+        (
+            (t.basic_industry IS NOT NULL AND upper(trim(COALESCE(fm.classification->>'basic_industry', ''))) = t.basic_industry)
+            OR (t.basic_industry IS NULL AND t.industry IS NOT NULL AND upper(trim(COALESCE(fm.classification->>'industry', ''))) = t.industry)
+            OR (t.basic_industry IS NULL AND t.industry IS NULL AND t.sector IS NOT NULL AND upper(trim(COALESCE(fm.classification->>'sector', fm.classification->>'category', ''))) = t.sector)
+        )
+        AND (
+            $2 = ''
+            OR upper(trim(COALESCE(i.market, ''))) = upper($2)
+            OR EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(COALESCE(ii.listings, '[]'::jsonb)) AS li_filter
+                WHERE upper(trim(COALESCE(li_filter->>'exchange', ''))) = upper($2)
+            )
+        )
+        AND (
+            COALESCE(NULLIF($3, ''), t.target_country) = ''
+            OR upper(trim(COALESCE(i.country, ''))) = upper(trim(COALESCE(NULLIF($3, ''), t.target_country)))
+        )
+        AND (
+            t.target_cap_bucket = ''
+            OR (
+                CASE
+                    WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) >= 200000000000 THEN 'large'
+                    WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) >= 50000000000 THEN 'mid'
+                    WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) > 0 THEN 'small'
+                    ELSE ''
+                END
+            ) = t.target_cap_bucket
+        )
+        AND (NOT $4 OR i.active = TRUE)
+)
+SELECT
+    instrument_id,
+    symbol,
+    name,
+    exchange,
+    market,
+    country,
+    isin,
+    sector,
+    industry,
+    basic_industry,
+    market_cap,
+    market_cap_bucket,
+    updated_at,
+    value,
+    change_abs,
+    change_pct,
+    relation_by,
+    relation_value
+FROM ranked
+ORDER BY market_cap DESC NULLS LAST, symbol ASC
+LIMIT $5`
+
+	rows, err := pool.Query(ctx, sql, instrumentID, exchange, country, filter.ActiveOnly, limit)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("postgres related stocks query failed: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	relationBy := ""
+	relationValue := ""
+	for rows.Next() {
+		var (
+			rowInstrumentID string
+			rowSymbol       string
+			rowName         string
+			rowExchange     string
+			rowMarket       string
+			rowCountry      string
+			rowISIN         string
+			rowSector       string
+			rowIndustry     string
+			rowBasicIndustry string
+			rowMarketCap    float64
+			rowMarketCapBucket string
+			rowUpdatedAt    time.Time
+			value           *float64
+			changeAbs       *float64
+			changePct       *float64
+			rowRelationBy   string
+			rowRelationValue string
+		)
+
+		if err := rows.Scan(
+			&rowInstrumentID,
+			&rowSymbol,
+			&rowName,
+			&rowExchange,
+			&rowMarket,
+			&rowCountry,
+			&rowISIN,
+			&rowSector,
+			&rowIndustry,
+			&rowBasicIndustry,
+			&rowMarketCap,
+			&rowMarketCapBucket,
+			&rowUpdatedAt,
+			&value,
+			&changeAbs,
+			&changePct,
+			&rowRelationBy,
+			&rowRelationValue,
+		); err != nil {
+			return nil, "", "", fmt.Errorf("postgres related stocks scan failed: %w", err)
+		}
+		if relationBy == "" {
+			relationBy = rowRelationBy
+			relationValue = rowRelationValue
+		}
+
+		out = append(out, map[string]any{
+			"instrument_id":  rowInstrumentID,
+			"symbol":         rowSymbol,
+			"name":           rowName,
+			"exchange":       rowExchange,
+			"market":         rowMarket,
+			"country":        rowCountry,
+			"isin":           rowISIN,
+			"sector":         rowSector,
+			"industry":       rowIndustry,
+			"basic_industry": rowBasicIndustry,
+            "market_cap":     rowMarketCap,
+            "market_cap_bucket": rowMarketCapBucket,
+			"updated_at":     rowUpdatedAt.UTC().Format(time.RFC3339),
+			"price": map[string]any{
+				"value":      value,
+				"change":     changeAbs,
+				"change_pct": changePct,
+			},
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", "", fmt.Errorf("postgres related stocks rows error: %w", err)
+	}
+
+	return out, relationBy, relationValue, nil
+}
 func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, filter InstrumentsIntradayFilter) ([]map[string]any, error) {
     pool, err := s.postgresPool()
     if err != nil {
@@ -1165,7 +1485,7 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
     COALESCE(i.asset_class, '') AS asset_class,
     COALESCE(i.security_type, '') AS security_type,
     i.active,
-    i.updated_at,
+    COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
     COALESCE(
         NULLIF(ls.prices->>'lastPrice', '')::double precision,
         p.close::double precision,
@@ -1291,7 +1611,7 @@ LIMIT 1`
     COALESCE(i.asset_class, '') AS asset_class,
     COALESCE(i.security_type, '') AS security_type,
     i.active,
-    i.updated_at,
+    COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
     COALESCE(
         NULLIF(ls.prices->>'lastPrice', '')::double precision,
         p.close::double precision,

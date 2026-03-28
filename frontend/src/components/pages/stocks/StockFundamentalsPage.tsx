@@ -596,6 +596,8 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const absChange = priceChange ?? (lastPrice - prevClose);
   const pctChange = priceChangePct ?? (prevClose !== 0 ? (absChange / prevClose) * 100 : 0);
   const currencyCode = pickString(profileRow, ["currency"]) || pickString(profileInfo, ["currency"]) || "INR";
+  const priceStatus = pickString(pricePayload, ["market_status"]);
+  const priceAsOfText = pickString(pricePayload, ["as_of_text"]);
 
   const marketCap = pickNumber(profileRow, ["market_cap", "marketCapitalization"]) ??
     pickNumber(profileInfo, ["market_cap"]) ??
@@ -901,6 +903,13 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
                   {absChange >= 0 ? "+" : ""}{absChange.toFixed(2)} {absChange >= 0 ? "+" : ""}{pctChange.toFixed(2)}%
                 </div>
               </div>
+              {priceStatus || priceAsOfText ? (
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[0.82rem] text-(--text-muted)">
+                  {priceStatus ? <span>{priceStatus}</span> : null}
+                  {priceStatus && priceAsOfText ? <span aria-hidden="true">&middot;</span> : null}
+                  {priceAsOfText ? <span>{priceAsOfText}</span> : null}
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
