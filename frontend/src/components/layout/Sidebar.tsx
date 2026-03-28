@@ -31,6 +31,7 @@ interface SearchItem {
   name: string;
   symbol: string;
   desc: string;
+  instrumentId?: string;
 }
 
 function isActive(pathname: string, href: string) {
@@ -43,11 +44,13 @@ function mapSearchResultToItem(row: SearchSymbolResult): SearchItem {
   const name = String(row.name ?? symbol ?? "").trim() || "Unnamed";
   const exchange = String(row.exchange ?? "").trim();
   const type = String(row.type ?? "").trim();
+  const instrumentId = String(row.instrument_id ?? row.instrument?.instrument_id ?? "").trim();
   const descParts = [symbol, exchange, type].filter(Boolean);
   return {
     symbol: symbol || name,
     name,
-    desc: descParts.length > 0 ? descParts.join(" | ") : "No metadata"
+    desc: descParts.length > 0 ? descParts.join(" | ") : "No metadata",
+    instrumentId: instrumentId || undefined
   };
 }
 
@@ -178,7 +181,13 @@ export function Sidebar() {
                     onClick={() => {
                       const symbol = stock.symbol.trim().toUpperCase();
                       if (symbol) {
-                        router.push(`/stocks/${encodeURIComponent(symbol)}`);
+                        const encodedSymbol = encodeURIComponent(symbol);
+                        const instrumentId = stock.instrumentId?.trim();
+                        if (instrumentId) {
+                          router.push(`/stocks/${encodedSymbol}?instrument_id=${encodeURIComponent(instrumentId)}`);
+                        } else {
+                          router.push(`/stocks/${encodedSymbol}`);
+                        }
                       }
                       setSearchOpen(false);
                     }}
@@ -218,10 +227,4 @@ export function Sidebar() {
     </header>
   );
 }
-
-
-
-
-
-
 

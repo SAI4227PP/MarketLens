@@ -9,6 +9,7 @@ import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/f
 
 interface StockFundamentalsPageProps {
   symbol: string;
+  initialInstrumentId?: string;
 }
 
 type ChartRange = "1D" | "5D" | "1M" | "6M" | "YTD" | "1Y" | "5Y" | "10Y" | "All";
@@ -243,7 +244,7 @@ function SymbolLogo({ symbol, theme, size = 48 }: { symbol: string; theme: "ligh
   );
 }
 
-export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
+export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFundamentalsPageProps) {
   const { theme } = useTheme();
   const [profile, setProfile] = useState<unknown>(null);
   const [financials, setFinancials] = useState<Record<string, unknown>[]>([]);
@@ -264,22 +265,37 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
       setLoading(true);
       setError("");
       try {
-        const searchData = await endpoints.searchSymbols(normalized, 20);
-        const candidates = resolveInstrumentCandidates(searchData.results ?? [], normalized);
-        if (candidates.length === 0) {
-          throw new Error(`No instrument_id found for ${normalized}`);
+        let instrumentId = initialInstrumentId?.trim() ?? "";
+        let profileData: unknown = null;
+
+        if (instrumentId) {
+          try {
+            profileData = await endpoints.secCompanyProfile(instrumentId);
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) {
+              instrumentId = "";
+            } else {
+              throw err;
+            }
+          }
         }
 
-        let instrumentId = "";
-        let profileData: unknown = null;
-        for (const candidate of candidates) {
-          try {
-            profileData = await endpoints.secCompanyProfile(candidate);
-            instrumentId = candidate;
-            break;
-          } catch (err) {
-            if (err instanceof ApiError && err.status === 404) continue;
-            throw err;
+        if (!instrumentId) {
+          const searchData = await endpoints.searchSymbols(normalized, 20);
+          const candidates = resolveInstrumentCandidates(searchData.results ?? [], normalized);
+          if (candidates.length === 0) {
+            throw new Error(`No instrument_id found for ${normalized}`);
+          }
+
+          for (const candidate of candidates) {
+            try {
+              profileData = await endpoints.secCompanyProfile(candidate);
+              instrumentId = candidate;
+              break;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 404) continue;
+              throw err;
+            }
           }
         }
 
@@ -301,29 +317,40 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
           }
         };
 
-        const [financialData, ratioData, earningsData] = await Promise.all([
-          fetchOptionalPages(
-            (page) => endpoints.secFinancials(instrumentId, page, 100),
-            (payload) => {
-              const rec = asRecord(payload);
-              return asRows(rec?.records ?? rec?.data);
-            }
-          ),
-          fetchOptionalPages(
-            (page) => endpoints.secRatios(instrumentId, page, 100),
-            (payload) => {
-              const rec = asRecord(payload);
-              return asRows(rec?.data);
-            }
-          ),
-          fetchOptionalPages(
-            (page) => endpoints.secEarnings(instrumentId, page, 100),
-            (payload) => {
-              const rec = asRecord(payload);
-              return asRows(rec?.data);
-            }
-          )
-        ]);
+        const profileRow = asRecord(profileData) ?? {};
+        const nestedProfile = asRecord(profileRow.profile) ?? {};
+        const isETF = pickString(profileRow, ["asset_class"]).toUpperCase() === "ETF" ||
+          pickString(nestedProfile, ["asset_class"]).toUpperCase() === "ETF";
+
+        let financialData: Record<string, unknown>[] = [];
+        let ratioData: Record<string, unknown>[] = [];
+        let earningsData: Record<string, unknown>[] = [];
+
+        if (!isETF) {
+          [financialData, ratioData, earningsData] = await Promise.all([
+            fetchOptionalPages(
+              (page) => endpoints.secFinancials(instrumentId, page, 100),
+              (payload) => {
+                const rec = asRecord(payload);
+                return asRows(rec?.records ?? rec?.data);
+              }
+            ),
+            fetchOptionalPages(
+              (page) => endpoints.secRatios(instrumentId, page, 100),
+              (payload) => {
+                const rec = asRecord(payload);
+                return asRows(rec?.data);
+              }
+            ),
+            fetchOptionalPages(
+              (page) => endpoints.secEarnings(instrumentId, page, 100),
+              (payload) => {
+                const rec = asRecord(payload);
+                return asRows(rec?.data);
+              }
+            )
+          ]);
+        }
 
         let announcementCards: NewsCard[] = [];
         try {
@@ -356,7 +383,7 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [symbol]);
+  }, [symbol, initialInstrumentId]);
 
   const profileRec = asRecord(profile) ?? {};
   const profileInfo = asRecord(profileRec.profile) ?? {};
@@ -892,21 +919,4 @@ export function StockFundamentalsPage({ symbol }: StockFundamentalsPageProps) {
     </div>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 

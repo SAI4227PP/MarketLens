@@ -3,6 +3,7 @@ import { StockFundamentalsPage } from "@/components/pages/stocks/StockFundamenta
 
 interface StockPageProps {
   params: Promise<{ symbol: string }>;
+  searchParams?: Promise<{ instrument_id?: string }>;
 }
 
 export async function generateMetadata({ params }: StockPageProps): Promise<Metadata> {
@@ -22,7 +23,7 @@ export async function generateMetadata({ params }: StockPageProps): Promise<Meta
   };
 }
 
-export default async function StockPage({ params }: StockPageProps) {
+export default async function StockPage({ params, searchParams }: StockPageProps) {
   const { symbol } = await params;
   const raw = String(symbol ?? "").trim();
   const decoded = (() => {
@@ -33,5 +34,8 @@ export default async function StockPage({ params }: StockPageProps) {
     }
   })();
   const normalized = decoded.toUpperCase();
-  return <StockFundamentalsPage symbol={normalized} />;
+  const qp = (await searchParams) ?? {};
+  const initialInstrumentId = String(qp.instrument_id ?? "").trim();
+  return <StockFundamentalsPage symbol={normalized} initialInstrumentId={initialInstrumentId} />;
 }
+
