@@ -2,11 +2,15 @@
 
 import { useTheme } from "@/components/theme/ThemeProvider";
 
-export function ThemeToggle() {
+interface ThemeToggleProps {
+  className?: string;
+}
+
+export function ThemeToggle({ className }: ThemeToggleProps) {
   const { theme, toggleTheme } = useTheme();
 
   return (
-    <button className="theme-toggle" onClick={toggleTheme} type="button" aria-label="Toggle theme">
+    <button className={className} onClick={toggleTheme} type="button" aria-label="Toggle theme">
       {theme === "light" ? "Dark" : "Light"} Theme
     </button>
   );

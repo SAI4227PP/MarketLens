@@ -878,7 +878,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     : "inline-flex h-4 w-4 items-center justify-center rounded-full bg-[#d8d8d8] text-[0.55rem] font-semibold text-[#3d3d3d]";
 
   return (
-    <div className="page-stack px-0 pb-6">
+    <div className="flex flex-col gap-3.5 px-0 pb-6">
       <section className="rounded-xl border border-(--border) bg-(--panel) p-4 sm:p-5">
         <div className="mb-2 text-[0.78rem] text-(--text-muted)">
           Markets / India / Stocks / {industry || "Industry"} / {name}
@@ -1306,4 +1306,5 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     </div>
   );
 }
+
 

@@ -80,39 +80,51 @@ export function MarketClientPage() {
   };
 
   return (
-    <div className="page-stack">
+    <div className="flex flex-col gap-3.5">
       <Topbar
         title="Execution Terminal"
         subtitle="Institutional chart + signal surface for cross-market trade workflow"
-        right={<span className="badge"><span className="badge-dot live" /> Execution Ready</span>}
+        right={<span className="inline-flex items-center gap-1.5 rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)"><span className="h-2 w-2 rounded-full bg-(--primary) animate-pulse" /> Execution Ready</span>}
       />
 
-      <section className="market-terminal-ribbon">
-        <div className="market-terminal-chip"><span>Market</span><strong>{market.replace("_", " ")}</strong></div>
-        <div className="market-terminal-chip"><span>Symbol</span><strong>{symbol.toUpperCase()}</strong></div>
-        <div className="market-terminal-chip"><span>Interval</span><strong>{interval}</strong></div>
-        <div className="market-terminal-chip"><span>Venue</span><strong>{market === "CRYPTO" ? cryptoExchange : marketDefaults[market].exchange}</strong></div>
+      <section className="mb-3 grid grid-cols-2 gap-2.5 rounded-xl border border-[#cfe0d8] bg-linear-to-br from-[#f5faf7] to-white p-2.5 lg:grid-cols-4">
+        <div className="rounded-[10px] border border-[#d9e5df] bg-white p-2.5">
+          <span className="text-[0.7rem] uppercase tracking-[0.04em] text-[#607a73]">Market</span>
+          <strong className="mt-0.5 block text-[0.95rem] text-[#183d34]">{market.replace("_", " ")}</strong>
+        </div>
+        <div className="rounded-[10px] border border-[#d9e5df] bg-white p-2.5">
+          <span className="text-[0.7rem] uppercase tracking-[0.04em] text-[#607a73]">Symbol</span>
+          <strong className="mt-0.5 block text-[0.95rem] text-[#183d34]">{symbol.toUpperCase()}</strong>
+        </div>
+        <div className="rounded-[10px] border border-[#d9e5df] bg-white p-2.5">
+          <span className="text-[0.7rem] uppercase tracking-[0.04em] text-[#607a73]">Interval</span>
+          <strong className="mt-0.5 block text-[0.95rem] text-[#183d34]">{interval}</strong>
+        </div>
+        <div className="rounded-[10px] border border-[#d9e5df] bg-white p-2.5">
+          <span className="text-[0.7rem] uppercase tracking-[0.04em] text-[#607a73]">Venue</span>
+          <strong className="mt-0.5 block text-[0.95rem] text-[#183d34]">{market === "CRYPTO" ? cryptoExchange : marketDefaults[market].exchange}</strong>
+        </div>
       </section>
 
-      <div className="grid">
-        <section className="col-12 panel market-control-panel">
-          <div className="market-control-head">
-            <h3>Terminal Controls</h3>
-            <span className="badge">{marketDefaults[market].note}</span>
+      <div className="grid grid-cols-12 gap-3.5">
+        <section className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow)">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-['Space_Grotesk',sans-serif] text-[1.02rem] font-bold">Terminal Controls</h3>
+            <span className="inline-flex items-center rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">{marketDefaults[market].note}</span>
           </div>
 
-          <div className="control-row">
-            <select className="select" value={market} onChange={(e) => switchMarket(e.target.value as TradingMarket)}>
+          <div className="mb-2.5 flex flex-wrap gap-2">
+            <select className="rounded-md border border-(--border) bg-white px-2.5 py-2" value={market} onChange={(e) => switchMarket(e.target.value as TradingMarket)}>
               <option value="US">US</option>
               <option value="INDIA_NSE">India NSE</option>
               <option value="INDIA_BSE">India BSE</option>
               <option value="CRYPTO">Crypto</option>
             </select>
 
-            <input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder={marketDefaults[market].symbol} />
+            <input className="rounded-md border border-(--border) bg-white px-2.5 py-2" value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder={marketDefaults[market].symbol} />
 
             {market === "CRYPTO" ? (
-              <select className="select" value={cryptoExchange} onChange={(e) => setCryptoExchange(e.target.value)}>
+              <select className="rounded-md border border-(--border) bg-white px-2.5 py-2" value={cryptoExchange} onChange={(e) => setCryptoExchange(e.target.value)}>
                 <option value="BINANCE">BINANCE</option>
                 <option value="BYBIT">BYBIT</option>
                 <option value="COINBASE">COINBASE</option>
@@ -120,7 +132,7 @@ export function MarketClientPage() {
               </select>
             ) : null}
 
-            <select className="select" value={interval} onChange={(e) => setInterval(e.target.value)}>
+            <select className="rounded-md border border-(--border) bg-white px-2.5 py-2" value={interval} onChange={(e) => setInterval(e.target.value)}>
               <option value="5">5m</option>
               <option value="15">15m</option>
               <option value="60">1h</option>
@@ -129,18 +141,18 @@ export function MarketClientPage() {
               <option value="W">1W</option>
             </select>
 
-            <button className="button" onClick={runAlpha} disabled={loading}>
+            <button className="rounded-md bg-(--primary) px-3 py-2 text-white transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60" onClick={runAlpha} disabled={loading}>
               {loading ? "Running" : "Run Alpha"}
             </button>
 
-            {error ? <span className="badge">{error}</span> : null}
+            {error ? <span className="inline-flex items-center rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">{error}</span> : null}
           </div>
 
-          <div className="market-preset-row">
+          <div className="flex flex-wrap gap-2">
             {presets.map((preset) => (
               <button
                 key={preset.label}
-                className="market-preset"
+                className="rounded-full border border-[#c6d8d0] bg-white px-2.5 py-1.5 text-[0.8rem] text-[#1c5548] transition hover:bg-[#ebf5f1]"
                 onClick={() => switchMarket(preset.market, preset.symbol)}
               >
                 {preset.label}
@@ -149,8 +161,8 @@ export function MarketClientPage() {
           </div>
         </section>
 
-        <section className="col-9 panel">
-          <h3>Primary Chart</h3>
+        <section className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-9">
+          <h3 className="mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.02rem] font-bold">Primary Chart</h3>
           <TradingViewWidget
             symbol={symbol}
             market={market}
@@ -160,11 +172,11 @@ export function MarketClientPage() {
           />
         </section>
 
-        <section className="col-3 panel market-watchlist-panel">
-          <h3>Desk Watchlist</h3>
-          <div className="market-watchlist-scroll">
+        <section className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-3">
+          <h3 className="mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.02rem] font-bold">Desk Watchlist</h3>
+          <div className="max-h-[400px] overflow-auto rounded-[10px] border border-[#d9e6e1] bg-[#f9fcfb]">
             {mixedWatchlist.map((item) => (
-              <div key={item} className="market-watch-row">{item}</div>
+              <div key={item} className="border-b border-[#e4eeea] px-2.5 py-[9px] font-mono text-[0.78rem] text-[#30584f] last:border-b-0">{item}</div>
             ))}
           </div>
         </section>

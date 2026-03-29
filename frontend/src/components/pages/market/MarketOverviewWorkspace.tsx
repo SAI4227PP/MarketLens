@@ -18,6 +18,10 @@ type FinancialQuote = {
 };
 
 type IntradayPrice = {
+  value?: number;
+  change?: number;
+  change_pct?: number;
+  prev?: number;
   close?: number;
   open?: number;
   high?: number;
@@ -143,23 +147,24 @@ export function MarketOverviewWorkspace() {
       const nextResults = payload.results ?? [];
       const nextQuotes = nextResults.map((item): FinancialQuote => {
         const open = item.price?.open ?? 0;
-        const close = item.price?.close ?? open;
-        const high = item.price?.high ?? close;
-        const low = item.price?.low ?? close;
-        const change = close - open;
-        const pct = open !== 0 ? (change / open) * 100 : 0;
+        const value = item.price?.value ?? item.price?.close ?? 0;
+        const prev = item.price?.prev ?? open;
+        const high = item.price?.high ?? value;
+        const low = item.price?.low ?? value;
+        const change = item.price?.change ?? (value - prev);
+        const pct = item.price?.change_pct ?? (prev !== 0 ? (change / prev) * 100 : 0);
 
         return {
           key: item.instrument_id ?? item.symbol ?? `${item.name ?? "unknown"}-${quotesOffset}`,
           symbol: item.symbol ?? "-",
           name: item.name ?? "Unknown",
-          price: close,
+          price: value,
           change,
           pct,
           open,
           high,
           low,
-          prev: open
+          prev
         };
       });
 
