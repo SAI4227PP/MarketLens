@@ -526,12 +526,18 @@ BEGIN
             ADD CONSTRAINT chk_exchanges_sessions_required_keys
             CHECK (sessions ? 'post' AND sessions ? 'pre' AND sessions ? 'regular');
     END IF;
-    IF NOT EXISTS (
+    IF EXISTS (
         SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_post_null'
     ) THEN
         ALTER TABLE exchanges
-            ADD CONSTRAINT chk_exchanges_sessions_post_null
-            CHECK ((sessions -> 'post') = 'null'::jsonb);
+            DROP CONSTRAINT chk_exchanges_sessions_post_null;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_post_string_or_null'
+    ) THEN
+        ALTER TABLE exchanges
+            ADD CONSTRAINT chk_exchanges_sessions_post_string_or_null
+            CHECK (jsonb_typeof(sessions -> 'post') IN ('string', 'null'));
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint WHERE conname = 'chk_exchanges_sessions_pre_string_or_null'

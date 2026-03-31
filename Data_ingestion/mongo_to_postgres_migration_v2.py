@@ -235,7 +235,18 @@ def exchange_row(d: Dict[str, Any]) -> Dict[str, Any]:
     country = d.get("country") or "IN"
     currency = d.get("currency") or ("INR" if timezone == "Asia/Kolkata" else "USD")
     sessions = d.get("sessions")
-    if not isinstance(sessions, dict):
+    if isinstance(sessions, dict):
+        regular = to_text(sessions.get("regular")) or "0000-2359"
+        pre_raw = sessions.get("pre")
+        post_raw = sessions.get("post")
+        pre = to_text(pre_raw) if pre_raw is not None else None
+        post = to_text(post_raw) if post_raw is not None else None
+        if pre == "":
+            pre = None
+        if post == "":
+            post = None
+        sessions = {"regular": regular, "pre": pre, "post": post}
+    else:
         sessions = {"regular": "0000-2359", "pre": None, "post": None}
     return {
         "_id": to_object_id_text(d.get("_id")),
