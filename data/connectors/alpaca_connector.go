@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1241,17 +1242,7 @@ func (a *AlpacaConnector) fetchSnapshotsBatch(ctx context.Context, symbols []str
 	q.Set("symbols", strings.Join(symbols, ","))
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	a.addAuthHeaders(req)
-	if err := a.waitForREST(ctx); err != nil {
-		return nil, err
-	}
-	atomic.AddInt64(&a.restCallCount, 1)
-
-	resp, err := a.client.Do(req)
+	resp, err := a.doRESTGetWithRetry(ctx, u.String())
 	if err != nil {
 		return nil, err
 	}
@@ -1274,17 +1265,7 @@ func (a *AlpacaConnector) FetchAssets(ctx context.Context, status string) ([]Alp
 		u += "?status=" + url.QueryEscape(status)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	a.addAuthHeaders(req)
-	if err := a.waitForREST(ctx); err != nil {
-		return nil, err
-	}
-	atomic.AddInt64(&a.restCallCount, 1)
-
-	resp, err := a.client.Do(req)
+	resp, err := a.doRESTGetWithRetry(ctx, u)
 	if err != nil {
 		return nil, err
 	}
@@ -1372,6 +1353,82 @@ func (a *AlpacaConnector) waitForREST(ctx context.Context) error {
 	case <-a.restTicker.C:
 		return nil
 	}
+}
+
+func (a *AlpacaConnector) doRESTGetWithRetry(ctx context.Context, endpoint string) (*http.Response, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		a.addAuthHeaders(req)
+		if err := a.waitForREST(ctx); err != nil {
+			return nil, err
+		}
+		atomic.AddInt64(&a.restCallCount, 1)
+
+		resp, err := a.client.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt == maxAttempts-1 {
+				break
+			}
+			backoff := restRetryBackoff("", attempt)
+			if !sleepWithContext(ctx, backoff) {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		if resp.StatusCode < 400 {
+			return resp, nil
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("alpaca REST request failed: status=%d", resp.StatusCode)
+			_ = resp.Body.Close()
+			if attempt == maxAttempts-1 {
+				break
+			}
+			backoff := restRetryBackoff(resp.Header.Get("Retry-After"), attempt)
+			if !sleepWithContext(ctx, backoff) {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		return resp, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("alpaca REST request failed")
+}
+
+func restRetryBackoff(retryAfter string, attempt int) time.Duration {
+	if v := strings.TrimSpace(retryAfter); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d > 30*time.Second {
+				return 30 * time.Second
+			}
+			return d
+		}
+		if t, err := http.ParseTime(v); err == nil {
+			d := time.Until(t)
+			if d < 100*time.Millisecond {
+				return 100 * time.Millisecond
+			}
+			if d > 30*time.Second {
+				return 30 * time.Second
+			}
+			return d
+		}
+	}
+	d := time.Duration(250*(1<<attempt)) * time.Millisecond
+	if d > 5*time.Second {
+		return 5 * time.Second
+	}
+	return d
 }
 
 func (a *AlpacaConnector) lookupSymbolMeta(symbol string) alpacaSymbolMeta {

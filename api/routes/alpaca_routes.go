@@ -34,6 +34,7 @@ func getAlpacaRESTConnector() (*connectors.AlpacaConnector, error) {
 			APIKey:              key,
 			APISecret:           secret,
 			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+			RESTRequestsPerSec:  intEnvOrDefault("ALPACA_REST_REQUESTS_PER_SEC", 3),
 			Universe:            connectors.UniverseConfig{SymbolMode: "all"},
 			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", loadAlpacaMaxSymbolsFromFile(50)),
 		}
