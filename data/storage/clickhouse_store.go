@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -2025,7 +2026,7 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 		"symbol":       symbol,
 		"payload":      string(record.Payload),
 		"payload_hash": hashPayload(record.Payload),
-		"fetched_at":   record.Fetched.UTC().Format(time.RFC3339Nano),
+		"fetched_at":   record.Fetched.UTC().Format("2006-01-02 15:04:05"),
 	}
 
 	b, err := json.Marshal(row)
@@ -2051,6 +2052,35 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	if tick.Currency == "" {
 		tick.Currency = defaultCurrencyFromSource(tick.Source)
 	}
+	if !isFiniteFloat64(tick.Price) || tick.Price < 0 {
+		tick.Price = 0
+	}
+	if !isFiniteFloat64(tick.Size) || tick.Size < 0 {
+		tick.Size = 0
+	}
+	if !isFiniteFloat64(tick.BidSize) || tick.BidSize < 0 {
+		tick.BidSize = 0
+	}
+	if !isFiniteFloat64(tick.AskSize) || tick.AskSize < 0 {
+		tick.AskSize = 0
+	}
+	// Keep bid/ask finite and positive to prevent legacy MV avgIf(...)->NaN->Decimal overflow.
+	if !isFiniteFloat64(tick.Bid) || tick.Bid <= 0 {
+		if tick.Price > 0 {
+			tick.Bid = tick.Price
+		} else {
+			tick.Bid = 0
+		}
+	}
+	if !isFiniteFloat64(tick.Ask) || tick.Ask <= 0 {
+		if tick.Bid > 0 {
+			tick.Ask = tick.Bid
+		} else if tick.Price > 0 {
+			tick.Ask = tick.Price
+		} else {
+			tick.Ask = 0
+		}
+	}
 	table = resolveTickTable(table, tick.Exchange)
 	if err := c.ensureTickTableOnce(ctx, table); err != nil {
 		if isClickHouseAuthError(err) || isTickInitCooldownError(err) {
@@ -2064,6 +2094,13 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", c.database, table)
 	if err := c.exec(ctx, query, append(b, '\n')); err != nil {
+		if isLegacyBidAskMVDecimalOverflow(err) {
+			if healErr := c.ensureCandleViewsFromTicks(ctx, table); healErr == nil {
+				if retryErr := c.exec(ctx, query, append(b, '\n')); retryErr == nil {
+					return nil
+				}
+			}
+		}
 		if isClickHouseAuthError(err) {
 			return nil
 		}
@@ -2263,6 +2300,10 @@ func (c *ClickHouseRecordStore) ensureCandleViewsFromTicks(ctx context.Context, 
 		return nil
 	}
 	suffix := sanitizeTableSuffix(strings.ToLower(sourceTable))
+	dropIntraday := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_intraday_candles_1m", c.database, suffix)
+	if err := c.exec(ctx, dropIntraday, nil); err != nil {
+		return err
+	}
 	mvIntraday := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_intraday_candles_1m
 TO %s.intraday_candles AS
 SELECT
@@ -2279,13 +2320,25 @@ SELECT
 	toUInt64(sumIf(size, size > 0)) AS volume,
 	toUInt32(count()) AS trades_count,
 	toDecimal64(avgIf(price, price > 0), 6) AS vwap,
-	toDecimal64(avgIf(bid, bid > 0), 6) AS bid,
-	toDecimal64(avgIf(ask, ask > 0), 6) AS ask,
+	if(
+		isFinite(avgIf(bid, bid > 0)),
+		toDecimal64(avgIf(bid, bid > 0), 6),
+		CAST(NULL, 'Nullable(Decimal(18,6))')
+	) AS bid,
+	if(
+		isFinite(avgIf(ask, ask > 0)),
+		toDecimal64(avgIf(ask, ask > 0), 6),
+		CAST(NULL, 'Nullable(Decimal(18,6))')
+	) AS ask,
 	now() AS ingested_at
 FROM %s.%s
 WHERE price > 0
 GROUP BY instrument_id, exchange, currency, symbol, bar_time`, c.database, suffix, c.database, c.database, sourceTable)
 	if err := c.exec(ctx, mvIntraday, nil); err != nil {
+		return err
+	}
+	dropDaily := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_daily_candles", c.database, suffix)
+	if err := c.exec(ctx, dropDaily, nil); err != nil {
 		return err
 	}
 	mvDaily := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_daily_candles
@@ -2501,6 +2554,24 @@ func isClickHouseAuthError(err error) bool {
 		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
 	}
 	return false
+}
+
+func isFiniteFloat64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func isLegacyBidAskMVDecimalOverflow(err error) bool {
+	var httpErr *clickHouseHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	body := strings.ToLower(strings.TrimSpace(httpErr.Body))
+	if body == "" {
+		return false
+	}
+	return strings.Contains(body, "decimal convert overflow") &&
+		strings.Contains(body, "cannot convert infinity or nan to decimal") &&
+		strings.Contains(body, "avgif(__table1.bid")
 }
 
 type tickInitCooldownError struct {

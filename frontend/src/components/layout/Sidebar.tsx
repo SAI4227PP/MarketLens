@@ -107,7 +107,7 @@ const moreCompanyItems: Array<{ label: string; hasArrow?: boolean }> = [
   { label: "Merch", hasArrow: true }
 ];
 const MENU_CARD_BASE =
-  "absolute left-0 top-[calc(100%+8px)] z-[95] overflow-hidden rounded-[10px] border border-[#d6d9de] bg-[#f2f2f3] text-[#15171b] shadow-[0_28px_70px_rgba(0,0,0,0.35)]";
+  "absolute left-0 top-[calc(100%+8px)] z-[95] overflow-hidden rounded-[10px] bg-[#f2f2f3] text-[#15171b]";
 const MENU_SINGLE_WIDTH = "w-[236px]";
 const MENU_MEDIUM_WIDTH = "w-[252px]";
 const MENU_DOUBLE_WIDTH = "w-[392px]";
@@ -513,12 +513,12 @@ export function Sidebar() {
                       >
                         <div className={`grid ${activeProductsPane ? "grid-cols-[236px_156px]" : "grid-cols-[236px]"}`}>
                           <div>
-                            <div className="border-b border-[#d7d9de] px-3.5 py-2.5">
+                            <div className="px-3.5 py-2.5" style={{ border: "none", boxShadow: "none" }}>
                               <div className="flex items-center gap-2 text-[0.92rem] font-semibold leading-tight"><BarChart3 size={15} />Supercharts</div>
                               <div className="mt-1 text-[0.7rem] text-[#6f737b]">One terminal to rule them all</div>
                             </div>
 
-                            <div className="px-3.5 pb-2.5 pt-2">
+                            <div className="px-3.5 pb-2.5 pt-2" style={{ border: "none", boxShadow: "none" }}>
                               <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">Individual Tools</div>
                               <div className="space-y-0.5">
                                 {moreTools.map(({ label, Icon }) => {
@@ -542,7 +542,7 @@ export function Sidebar() {
                               </div>
                             </div>
 
-                            <div className="border-t border-[#d7d9de] px-3.5 pb-2.5 pt-2">
+                            <div className="px-3.5 pb-2.5 pt-2" style={{ border: "none", boxShadow: "none" }}>
                               <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">About</div>
                               <div className="space-y-0.5">
                                 {moreAbout.map((link) => (
@@ -559,7 +559,7 @@ export function Sidebar() {
                           </div>
 
                           {activeProductsPane ? (
-                            <div className="border-l border-[#d7d9de] px-3.5 py-2.5">
+                            <div className="px-3.5 py-2.5" style={{ border: "none", boxShadow: "none" }}>
                               {activeProductsPane === "Screeners" ? (
                                 <div className="space-y-3">
                                   <div>
@@ -628,12 +628,12 @@ export function Sidebar() {
                         onMouseEnter={openCommunityMenu}
                         onMouseLeave={closeCommunityMenu}
                       >
-                        <div className="border-b border-[#d7d9de] px-3.5 py-2.5">
+                        <div className="px-3.5 py-2.5" style={{ border: "none", boxShadow: "none" }}>
                           <div className="flex items-center gap-2 text-[0.92rem] font-semibold leading-tight"><Trophy size={15} />The Leap</div>
                           <div className="mt-1 text-[0.7rem] text-[#6f737b]">Compete for real-money prizes in a risk-free competition</div>
                         </div>
 
-                        <div className="px-3.5 pb-2.5 pt-2">
+                        <div className="px-3.5 pb-2.5 pt-2" style={{ border: "none", boxShadow: "none" }}>
                           <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">Created by traders</div>
                           <div className="space-y-0.5">
                             {communityItems.map(({ label, Icon }) => (
@@ -649,7 +649,7 @@ export function Sidebar() {
                           </div>
                         </div>
 
-                        <div className="border-t border-[#d7d9de] px-3.5 pb-2.5 pt-2">
+                        <div className="px-3.5 pb-2.5 pt-2" style={{ border: "none", boxShadow: "none" }}>
                           <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">About</div>
                           <button
                             type="button"
@@ -706,7 +706,7 @@ export function Sidebar() {
                           </div>
                         </div>
 
-                        <div className="px-3.5 pb-2.5 pt-2">
+                        <div className="px-3.5 pb-2.5 pt-2" style={{ border: "none", boxShadow: "none" }}>
                           <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">Assets</div>
                           <div className="space-y-0.5">
                             {marketsAssets.map((label) => (
@@ -766,11 +766,11 @@ export function Sidebar() {
                           </div>
                         </div>
 
-                        <div className="border-t border-[#d7d9de] px-3 pb-2.5 pt-2">
+                        <div className="px-3 pb-2.5 pt-2">
                           <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">Top platinum brokers</div>
                           <button
                             type="button"
-                            className="flex w-full items-center gap-2 rounded-[8px] border border-[#d6d9de] bg-[#efefef] px-2 py-1.5 text-left transition-colors hover:bg-[#e8e8e8]"
+                            className="flex w-full items-center gap-2 rounded-[8px] bg-[#efefef] px-2 py-1.5 text-left transition-colors hover:bg-[#e8e8e8]"
                           >
                             <span className="inline-flex h-7 w-7 items-center justify-center rounded bg-[#d03a31] text-white">
                               <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
@@ -791,7 +791,7 @@ export function Sidebar() {
                           </button>
                         </div>
 
-                        <div className="border-t border-[#d7d9de] px-3 pb-2.5 pt-2">
+                        <div className="px-3 pb-2.5 pt-2">
                           <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">About</div>
                           <button
                             type="button"
@@ -848,7 +848,7 @@ export function Sidebar() {
                           </div>
                         </div>
 
-                        <div className="border-t border-[#d7d9de] px-3 pb-2.5 pt-2">
+                        <div className="px-3 pb-2.5 pt-2">
                           <div className="pb-2 text-[0.58rem] font-semibold uppercase tracking-[0.08em] text-[#8b9098]">Company</div>
                           <div className="space-y-0.5">
                             {moreCompanyItems.map(({ label, hasArrow }) => (
@@ -970,6 +970,11 @@ export function Sidebar() {
     </header>
   );
 }
+
+
+
+
+
 
 
 
