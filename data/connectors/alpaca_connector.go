@@ -558,7 +558,12 @@ func (a *AlpacaConnector) resolveHybridUniverses(ctx context.Context) ([]string,
 	} else {
 		loadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		rows, err := loadSecurityMasterUniverse(loadCtx, a.cfg.PostgresDSN, []string{"XNAS", "XNYS", "XASE", "ARCX"}, a.cfg.MaxSymbols)
+		rows, err := loadSecurityMasterUniverse(
+			loadCtx,
+			a.cfg.PostgresDSN,
+			[]string{"XNAS", "XNYS", "XASE", "ARCX", "BATS", "IEXG", "XMEM"},
+			a.cfg.MaxSymbols,
+		)
 		if err != nil {
 			log.Printf("alpaca universe load warning: security master unavailable, falling back to defaults: %v", err)
 			resolved, meta = a.fallbackUniverseFromDefaults()
@@ -632,6 +637,14 @@ func (a *AlpacaConnector) resolveHybridUniverses(ctx context.Context) ([]string,
 	a.snapshotUniverse = snapshotSymbols
 	a.universeResolvedAt = time.Now().UTC()
 	a.pruneStateForUniverse(resolved)
+	log.Printf(
+		"alpaca universe loaded symbols=%d ws_symbols=%d snapshot_symbols=%d max_symbols=%d realtime_symbols=%d",
+		len(resolved),
+		len(wsSymbols),
+		len(snapshotSymbols),
+		a.cfg.MaxSymbols,
+		a.cfg.RealtimeSymbols,
+	)
 	return append([]string(nil), wsSymbols...), append([]string(nil), snapshotSymbols...), nil
 }
 
@@ -764,6 +777,10 @@ func (a *AlpacaConnector) handleMessage(msg []byte) {
 			continue
 		case "error":
 			a.publishControlEvent(e)
+			if isAlpacaSymbolLimitError(e.Msg) {
+				log.Printf("alpaca stream symbol-cap notice: %s", strings.TrimSpace(e.Msg))
+				continue
+			}
 			a.emitErr(fmt.Errorf("alpaca stream error: %s", e.Msg))
 			continue
 		default:
@@ -1028,7 +1045,7 @@ func (a *AlpacaConnector) snapshotLoop() {
 		now := time.Now()
 		if !a.isWithinConfiguredMarketWindow(now) {
 			windowCheckSeq++
-			if a.cfg.CycleLogEvery > 0 && windowCheckSeq%int64(a.cfg.CycleLogEvery) == 0 {
+			if windowCheckSeq == 1 || (a.cfg.CycleLogEvery > 0 && windowCheckSeq%int64(a.cfg.CycleLogEvery) == 0) {
 				log.Printf(
 					"alpaca market status market=closed reason=window now=%s timezone=%s window=%s-%s",
 					now.Format(time.RFC3339),
@@ -1039,6 +1056,7 @@ func (a *AlpacaConnector) snapshotLoop() {
 			}
 			continue
 		}
+		windowCheckSeq = 0
 
 		symbols, err := a.SnapshotUniverse(a.runCtx)
 		if err != nil {
@@ -1790,7 +1808,8 @@ func (a *AlpacaConnector) updateWSSubscriptions(ctx context.Context, oldWS, newW
 	}
 	if len(toUnsubscribe) > 0 {
 		payload := map[string]any{"action": "unsubscribe"}
-		for _, ch := range normalizeAlpacaStreamChannels(a.cfg.StreamChannels) {
+		channels := normalizeAlpacaStreamChannels(a.cfg.StreamChannels)
+		for _, ch := range channels {
 			payload[ch] = toUnsubscribe
 		}
 		unsubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1799,17 +1818,67 @@ func (a *AlpacaConnector) updateWSSubscriptions(ctx context.Context, oldWS, newW
 		if err != nil {
 			return fmt.Errorf("alpaca unsubscribe failed: %w", err)
 		}
+		ackCtx, ackCancel := context.WithTimeout(ctx, 5*time.Second)
+		waitErr := a.waitForControlEvent(ackCtx, func(e alpacaStreamEvent) (bool, error) {
+			if e.EventType == "error" {
+				return false, fmt.Errorf("alpaca unsubscribe error: %s", e.Msg)
+			}
+			if e.EventType == "subscription" {
+				return true, nil
+			}
+			return false, nil
+		})
+		ackCancel()
+		if waitErr != nil {
+			return waitErr
+		}
 	}
 	if len(toSubscribe) > 0 {
-		payload := map[string]any{"action": "subscribe"}
-		for _, ch := range normalizeAlpacaStreamChannels(a.cfg.StreamChannels) {
-			payload[ch] = toSubscribe
+		channels := normalizeAlpacaStreamChannels(a.cfg.StreamChannels)
+		stableCount := len(newWS) - len(toSubscribe)
+		if stableCount < 0 {
+			stableCount = 0
 		}
-		subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := a.writeJSON(subCtx, conn, payload)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("alpaca subscribe delta failed: %w", err)
+		attemptSymbols := append([]string(nil), toSubscribe...)
+		for {
+			payload := map[string]any{"action": "subscribe"}
+			for _, ch := range channels {
+				payload[ch] = attemptSymbols
+			}
+			subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := a.writeJSON(subCtx, conn, payload)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("alpaca subscribe delta failed: %w", err)
+			}
+			ackCtx, ackCancel := context.WithTimeout(ctx, 6*time.Second)
+			waitErr := a.waitForControlEvent(ackCtx, func(e alpacaStreamEvent) (bool, error) {
+				if e.EventType == "error" {
+					return false, fmt.Errorf("alpaca subscribe delta error: %s", e.Msg)
+				}
+				if e.EventType == "subscription" {
+					return true, nil
+				}
+				return false, nil
+			})
+			ackCancel()
+			if waitErr == nil {
+				a.recordRealtimeSymbolCap(stableCount + len(attemptSymbols))
+				break
+			}
+			if !isAlpacaSymbolLimitError(waitErr.Error()) {
+				return waitErr
+			}
+			if len(attemptSymbols) <= 1 {
+				return waitErr
+			}
+			nextLen := len(attemptSymbols) / 2
+			if nextLen < 1 {
+				nextLen = 1
+			}
+			log.Printf("alpaca subscribe delta cap retry previous=%d next=%d", len(attemptSymbols), nextLen)
+			attemptSymbols = attemptSymbols[:nextLen]
+			a.recordRealtimeSymbolCap(stableCount + nextLen)
 		}
 	}
 	a.stateMu.Lock()

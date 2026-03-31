@@ -226,6 +226,21 @@ func expandUniverseExchangeAliases(exchanges []string) []string {
 			add("ARCA")
 			add("ARCX")
 			add("NYSE ARCA")
+			add("NYSE_ARCA")
+		case "BATS", "BZX":
+			add("BATS")
+			add("BZX")
+			add("CBOE")
+			add("CBOE BZX")
+			add("CBOE BZX EXCHANGE")
+		case "IEX", "IEXG":
+			add("IEX")
+			add("IEXG")
+			add("INVESTORS EXCHANGE")
+		case "MEMX", "XMEM":
+			add("MEMX")
+			add("XMEM")
+			add("MEMBERS EXCHANGE")
 		case "NSE":
 			add("NSE")
 			add("XNSE")

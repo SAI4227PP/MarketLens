@@ -171,7 +171,7 @@ func buildMarketRuntimeSinks(ctx context.Context, sourcePrefix string) marketRun
 	}
 
 	redisAddr := envOrDefault(prefix+"_REDIS_ADDR", envOrDefault("REDIS_ADDR", "localhost:6379"))
-	redisKey := envOrDefault(prefix+"_TRADE_STREAM_KEY", envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+	redisKey := resolveCanonicalMarketRedisKey(prefix + "_TRADE_STREAM_KEY")
 	redisStream := streaming.NewRedisStream(redisAddr, redisKey)
 
 	clickhouseEndpoint := envOrDefault(prefix+"_CLICKHOUSE_ENDPOINT", envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123"))
@@ -228,6 +228,27 @@ func buildMarketRuntimeSinks(ctx context.Context, sourcePrefix string) marketRun
 		clickhouseStream: clickhouseStream,
 		postgresStream:   postgresStream,
 	}
+}
+
+func resolveCanonicalMarketRedisKey(providerKeyEnv string) string {
+	marketKey := strings.TrimSpace(envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+	if marketKey == "" {
+		marketKey = "market.price.latest"
+	}
+	providerKey := strings.TrimSpace(os.Getenv(strings.TrimSpace(providerKeyEnv)))
+	if providerKey == "" {
+		return marketKey
+	}
+	if strings.EqualFold(providerKey, marketKey) {
+		return providerKey
+	}
+	log.Printf(
+		"market runtime redis key mismatch provider_env=%s provider_key=%s market_key=%s using=MARKET_STREAM_KEY",
+		strings.TrimSpace(providerKeyEnv),
+		providerKey,
+		marketKey,
+	)
+	return marketKey
 }
 
 func startKafkaProcessorLoop(

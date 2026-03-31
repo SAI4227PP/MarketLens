@@ -671,6 +671,12 @@ func (p *PostgresStream) aggregateBars(instrumentID, symbol, exchange, currency 
 			}
 			p.intraday[key] = state
 		}
+		if state.exchange == "" {
+			state.exchange = exchange
+		}
+		if state.currency == "" {
+			state.currency = currency
+		}
 		applyTradeToBar(state, evt.Price, vol)
 		if quote.bid > 0 {
 			state.bid = quote.bid
@@ -702,6 +708,12 @@ func (p *PostgresStream) aggregateBars(instrumentID, symbol, exchange, currency 
 			close:        evt.Price,
 		}
 		p.daily[dKey] = dState
+	}
+	if dState.exchange == "" {
+		dState.exchange = exchange
+	}
+	if dState.currency == "" {
+		dState.currency = currency
 	}
 	applyTradeToBar(dState, evt.Price, vol)
 	return out, cloneBar(dState)

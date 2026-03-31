@@ -10,6 +10,7 @@ import (
 	"marketlens/data/connectors"
 	"marketlens/data/streaming"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -187,20 +188,6 @@ func streamTicks(
 				_ = flushWSBatch(ctx, conn, provider, "ticks", &pending)
 				return
 			}
-			// Latest-wins under bursty upstream rates.
-			for {
-				select {
-				case newer, ok := <-updates:
-					if !ok {
-						_ = flushWSBatch(ctx, conn, provider, "ticks", &pending)
-						return
-					}
-					evt = newer
-				default:
-					goto appendTick
-				}
-			}
-		appendTick:
 			if source != "" && strings.ToLower(strings.TrimSpace(evt.Source)) != source {
 				continue
 			}
@@ -260,20 +247,6 @@ func streamCandles(
 				_ = flushWSBatch(ctx, conn, provider, "candles", &pending)
 				return
 			}
-			// Latest-wins under bursty upstream rates.
-			for {
-				select {
-				case newer, ok := <-updates:
-					if !ok {
-						_ = flushWSBatch(ctx, conn, provider, "candles", &pending)
-						return
-					}
-					row = newer
-				default:
-					goto appendCandle
-				}
-			}
-		appendCandle:
 			if err := appendWSMessageWithLimit(&pending, candleUpdatePayload(provider, row), "candles"); err != nil {
 				return
 			}
@@ -330,19 +303,6 @@ func streamCalendar(
 				_ = flushWSBatch(ctx, conn, provider, "calendar", &pending)
 				return
 			}
-			for {
-				select {
-				case newer, ok := <-updates:
-					if !ok {
-						_ = flushWSBatch(ctx, conn, provider, "calendar", &pending)
-						return
-					}
-					row = newer
-				default:
-					goto appendCalendar
-				}
-			}
-		appendCalendar:
 			if err := appendWSMessageWithLimit(&pending, calendarUpdatePayload(provider, row), "calendar"); err != nil {
 				return
 			}
@@ -1352,12 +1312,32 @@ func resolveMarketRedisAddr(provider string) string {
 }
 
 func resolveMarketRedisKey(provider string) string {
+	marketKey := strings.TrimSpace(envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+	if marketKey == "" {
+		marketKey = "market.price.latest"
+	}
+	var providerEnv string
 	switch provider {
 	case "nse":
-		return envOrDefault("NSE_TRADE_STREAM_KEY", envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+		providerEnv = "NSE_TRADE_STREAM_KEY"
 	default:
-		return envOrDefault("ALPACA_TRADE_STREAM_KEY", envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+		providerEnv = "ALPACA_TRADE_STREAM_KEY"
 	}
+	providerKey := strings.TrimSpace(os.Getenv(providerEnv))
+	if providerKey == "" {
+		return marketKey
+	}
+	if strings.EqualFold(providerKey, marketKey) {
+		return providerKey
+	}
+	log.Printf(
+		"market ws redis key mismatch provider=%s provider_env=%s provider_key=%s market_key=%s using=MARKET_STREAM_KEY",
+		provider,
+		providerEnv,
+		providerKey,
+		marketKey,
+	)
+	return marketKey
 }
 
 func marketEventToPayload(evt connectors.MarketEvent) map[string]any {

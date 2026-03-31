@@ -17,6 +17,7 @@ const (
 	candleShardCount          = 32
 	candleCleanupEveryUpdates = 1024
 	candleStateTTL            = 30 * time.Minute
+	candleGapFillMaxIdle      = 10 * time.Minute
 	candlePublishMinInterval  = 200 * time.Millisecond
 	candleMaxStatesPerShard   = 10000
 	candleMaxGapFillSteps     = 1000
@@ -383,6 +384,15 @@ func (c *CandleBuilderEngine) flushIdleCandles(ctx context.Context, processingTi
 			}
 			durMs := c.intervalDurMs[strings.ToLower(strings.TrimSpace(state.candle.interval))]
 			if durMs <= 0 || processingTimeMs < state.candle.endTime {
+				continue
+			}
+			// Stop generating synthetic gap candles indefinitely after prolonged inactivity.
+			// This prevents unbounded zero-volume candle churn when markets are closed.
+			if processingTimeMs-state.candle.eventTime > candleGapFillMaxIdle.Milliseconds() {
+				finalUpdates = append(finalUpdates, state.toCandle())
+				delete(shard.candles, stateKey)
+				delete(shard.lastPublished, stateKey)
+				delete(shard.lastSeen, stateKey)
 				continue
 			}
 
