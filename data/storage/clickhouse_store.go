@@ -2017,6 +2017,20 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 	}
 
 	exchange, currency, symbol := normalizeRecordDimensions(record)
+	payloadValue := map[string]any{}
+	if len(record.Payload) > 0 {
+		var decoded any
+		if err := json.Unmarshal(record.Payload, &decoded); err == nil {
+			if obj, ok := decoded.(map[string]any); ok && obj != nil {
+				payloadValue = obj
+			} else {
+				// ClickHouse JSON column expects object-like payloads in this table.
+				payloadValue = map[string]any{"_value": decoded}
+			}
+		} else {
+			payloadValue = map[string]any{"_raw": string(record.Payload)}
+		}
+	}
 	row := map[string]any{
 		"provider":     record.Provider,
 		"category":     record.Category,
@@ -2024,7 +2038,7 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 		"exchange":     exchange,
 		"currency":     currency,
 		"symbol":       symbol,
-		"payload":      string(record.Payload),
+		"payload":      payloadValue,
 		"payload_hash": hashPayload(record.Payload),
 		"fetched_at":   record.Fetched.UTC().Format("2006-01-02 15:04:05"),
 	}
