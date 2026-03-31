@@ -493,6 +493,7 @@ func schemaForChannel(channel string) string {
 	      "type":"record",
 	      "name":"NSEHeatmapConstituentV1",
 	      "fields":[
+	        {"name":"instrument_id","type":"string","default":""},
 	        {"name":"symbol","type":"string"},
 	        {"name":"lastPrice","type":"double"},
 	        {"name":"change","type":"double"},

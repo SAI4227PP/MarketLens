@@ -140,24 +140,36 @@ function createColorScale(min: number, max: number) {
 }
 
 
-function getLogoUrl(symbol: string, theme: "light" | "dark") {
-  return `https://trackeatfit.me/logos/${encodeURIComponent(symbol)}-${theme}.png`;
+function getLogoUrls(instrumentId: string | undefined, symbol: string, theme: "light" | "dark"): string[] {
+  const id = String(instrumentId ?? "").trim();
+  const sym = String(symbol ?? "").trim();
+  if (!id || !sym) return [];
+  const encodedId = encodeURIComponent(id);
+  const encodedSym = encodeURIComponent(sym);
+  const urls: string[] = [];
+  urls.push(`https://logo.trackeatfit.me/${encodedId}/${encodedSym}_${theme}.webp`);
+  return urls;
 }
 
 function StockLogo({
   symbol,
+  instrumentId,
   theme,
   background
 }: {
   symbol: string;
+  instrumentId?: string;
   theme: "dark" | "light";
   background: string;
 }) {
   const [logoError, setLogoError] = useState(false);
+  const [urlIndex, setUrlIndex] = useState(0);
+  const logoUrls = useMemo(() => getLogoUrls(instrumentId, symbol, theme), [instrumentId, symbol, theme]);
 
   useEffect(() => {
     setLogoError(false);
-  }, [symbol, theme]);
+    setUrlIndex(0);
+  }, [symbol, instrumentId, theme]);
 
   if (logoError) {
     return (
@@ -172,10 +184,16 @@ function StockLogo({
 
   return (
     <img
-      src={getLogoUrl(symbol, theme)}
+      src={logoUrls[urlIndex] ?? ""}
       alt={`${symbol} logo`}
       className="h-8 w-8 rounded-full object-cover"
-      onError={() => setLogoError(true)}
+      onError={() => {
+        if (urlIndex < logoUrls.length - 1) {
+          setUrlIndex((value) => value + 1);
+          return;
+        }
+        setLogoError(true);
+      }}
     />
   );
 }
@@ -386,10 +404,15 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
 
 
   useEffect(() => {
-    const symbols = Array.from(new Set(renderRows.map((row) => row.symbol).filter(Boolean)));
+    const logoTargets = renderRows.map((row) => ({
+      symbol: String(row.symbol ?? "").trim(),
+      instrumentId: String(row.instrumentId ?? "").trim()
+    }));
     let cancelled = false;
 
-    for (const symbol of symbols) {
+    for (const row of logoTargets) {
+      const symbol = row.symbol;
+      if (!symbol) continue;
       const key = `${theme}:${symbol}`;
       if (logoImagesRef.current.has(key) || failedLogosRef.current.has(key)) continue;
 
@@ -403,7 +426,34 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
         if (cancelled) return;
         failedLogosRef.current.add(key);
       };
-      img.src = getLogoUrl(symbol, theme);
+      const logoUrls = getLogoUrls(row.instrumentId, symbol, theme);
+      if (logoUrls.length === 0) {
+        failedLogosRef.current.add(key);
+        continue;
+      }
+      const tryLoadAt = (index: number) => {
+        const logoUrl = logoUrls[index];
+        if (!logoUrl) {
+          failedLogosRef.current.add(key);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          if (cancelled) return;
+          logoImagesRef.current.set(key, img);
+          setLogoVersion((value) => value + 1);
+        };
+        img.onerror = () => {
+          if (cancelled) return;
+          if (index < logoUrls.length - 1) {
+            tryLoadAt(index + 1);
+            return;
+          }
+          failedLogosRef.current.add(key);
+        };
+        img.src = logoUrl;
+      };
+      tryLoadAt(0);
     }
 
     return () => {
@@ -906,7 +956,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
                   }}
                 >
                   <div className="flex items-center gap-3">
-                    <StockLogo symbol={hoverInfo.data.symbol} theme={theme} background={tokens.tooltipAvatarBackground} />
+                    <StockLogo symbol={hoverInfo.data.symbol} instrumentId={hoverInfo.data.instrumentId} theme={theme} background={tokens.tooltipAvatarBackground} />
                     <div className="text-sm font-semibold">{hoverInfo.data.symbol}</div>
                   </div>
                   <div className="text-sm">
@@ -1006,6 +1056,14 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     </section>
   );
 }
+
+
+
+
+
+
+
+
 
 
 

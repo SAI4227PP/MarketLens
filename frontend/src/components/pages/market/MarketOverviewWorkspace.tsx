@@ -48,6 +48,8 @@ type InstrumentsIntradayResponse = {
 type CalendarEvent = {
   eventId: string;
   symbol?: string;
+  instrument_id?: string;
+  instrumentId?: string;
   headline?: string;
   attchmntText?: string;
   date?: string;
@@ -72,18 +74,24 @@ function cls(value: number): string {
   return value >= 0 ? "text-[#22c07f]" : "text-[#ff5d78]";
 }
 
-function getStoryLogoUrl(symbol: string, theme: "light" | "dark"): string {
-  return `https://trackeatfit.me/logos/${encodeURIComponent(symbol)}-${theme}.png`;
+function getStoryLogoUrl(symbol: string, theme: "light" | "dark", instrumentId?: string): string {
+  const id = String(instrumentId ?? "").trim();
+  const sym = String(symbol ?? "").trim();
+  if (!id || !sym) return "";
+  const encodedId = encodeURIComponent(id);
+  const encodedSym = encodeURIComponent(sym);
+  return `https://logo.trackeatfit.me/${encodedId}/${encodedSym}_${theme}.webp`;
 }
 
-function StoryLogo({ symbol, theme }: { symbol: string; theme: "light" | "dark" }) {
+function StoryLogo({ symbol, theme, instrumentId }: { symbol: string; theme: "light" | "dark"; instrumentId?: string }) {
   const [logoError, setLogoError] = useState(false);
+  const src = getStoryLogoUrl(symbol, theme, instrumentId);
 
   useEffect(() => {
     setLogoError(false);
-  }, [symbol, theme]);
+  }, [symbol, theme, instrumentId]);
 
-  if (logoError) {
+  if (logoError || !src) {
     return (
       <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-(--panel-soft) text-[0.68rem] font-semibold text-(--text)">
         {symbol.slice(0, 2).toUpperCase()}
@@ -93,7 +101,7 @@ function StoryLogo({ symbol, theme }: { symbol: string; theme: "light" | "dark" 
 
   return (
     <img
-      src={getStoryLogoUrl(symbol, theme)}
+      src={src}
       alt={`${symbol} logo`}
       className="h-8 w-8 shrink-0 rounded-full object-cover"
       onError={() => setLogoError(true)}
@@ -373,7 +381,7 @@ export function MarketOverviewWorkspace() {
                 return (
                   <div key={story.eventId} className="px-2.5 py-2.5">
                     <div className="flex items-start gap-2.5">
-                      <StoryLogo symbol={symbol} theme={theme} />
+                      <StoryLogo symbol={symbol} theme={theme} instrumentId={story.instrument_id ?? story.instrumentId} />
                       <div className="min-w-0">
                         <div className="leading-[1.45] text-(--text)">{title}</div>
                         {detail && detail !== title ? (

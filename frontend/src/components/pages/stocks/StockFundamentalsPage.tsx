@@ -385,16 +385,18 @@ function formatCompactNumber(value: number | null, unit?: string): string {
   if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M${unit ? ` ${unit}` : ""}`;
   return `${value.toLocaleString("en-IN")}${unit ? ` ${unit}` : ""}`;
 }
-function logoUrl(symbol: string, theme: "light" | "dark"): string {
-  return `https://trackeatfit.me/logos/${encodeURIComponent(symbol)}-${theme}.png`;
+function logoUrl(symbol: string, theme: "light" | "dark", instrument_id: string): string {
+  const encodedId = encodeURIComponent(instrument_id.trim());
+  const encodedSym = encodeURIComponent(symbol.trim().toUpperCase());
+  return `https://logo.trackeatfit.me/${encodedId}/${encodedSym}_${theme}.webp`;
 }
 
-function SymbolLogo({ symbol, theme, size = 48 }: { symbol: string; theme: "light" | "dark"; size?: number }) {
+function SymbolLogo({ symbol, theme, size = 48, instrument_id }: { symbol: string; theme: "light" | "dark"; size?: number; instrument_id: string }) {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setFailed(false);
-  }, [symbol, theme]);
+  }, [symbol, theme, instrument_id]);
 
   if (failed) {
     return (
@@ -409,7 +411,7 @@ function SymbolLogo({ symbol, theme, size = 48 }: { symbol: string; theme: "ligh
 
   return (
     <img
-      src={logoUrl(symbol, theme)}
+      src={logoUrl(symbol, theme, instrument_id)}
       alt={`${symbol} logo`}
       style={{ width: size, height: size }}
       className="rounded-full object-cover"
@@ -889,7 +891,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
             {pickString(profileInfo, ["logo"]) ? (
               <img src={pickString(profileInfo, ["logo"])} alt={`${ticker} logo`} className="h-20 w-20 rounded-full object-cover ring-1 ring-(--border)" />
             ) : (
-              <SymbolLogo symbol={ticker} theme={theme} size={80} />
+              <SymbolLogo symbol={ticker} theme={theme} size={80} instrument_id={resolvedInstrumentId || initialInstrumentId || ""} />
             )}
             <div>
               <h1 className="font-['Space_Grotesk',sans-serif] text-[1.95rem] leading-[1.15] text-(--text)">{name}</h1>
@@ -1129,7 +1131,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
               return (
                 <div key={`${peer.symbol}-${peer.instrumentId || "fallback"}`} className="min-w-[220px] rounded-xl border border-(--border) bg-(--panel-soft) p-3">
                   <div className="flex items-start gap-2.5">
-                    <SymbolLogo symbol={peer.symbol} theme={theme} size={30} />
+                    <SymbolLogo symbol={peer.symbol} theme={theme} size={30} instrument_id={peer.instrumentId || ""} />
                     <div>
                       <div className="text-[0.82rem] font-semibold text-(--text)">{peer.symbol}</div>
                       <div className="line-clamp-1 text-[0.72rem] text-(--text-muted)">{peer.name}</div>
@@ -1306,5 +1308,8 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     </div>
   );
 }
+
+
+
 
 

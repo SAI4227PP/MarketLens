@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -17,6 +17,7 @@ export type ConnectionState = "connecting" | "live" | "disconnected";
 
 export interface IndianStockHeatmapPoint {
   symbol: string;
+  instrumentId?: string;
   name: string;
   sector: string;
   industry?: string;
@@ -35,6 +36,8 @@ export interface IndianStockHeatmapPoint {
 
 type WsTile = {
   symbol?: string;
+  instrument_id?: string;
+  instrumentId?: string;
   industry?: string;
   last_price?: number;
   p_change?: number;
@@ -55,6 +58,8 @@ type WsSector = {
 
 type WsDeltaTile = {
   symbol?: string;
+  instrument_id?: string;
+  instrumentId?: string;
   last_price?: number;
   p_change?: number;
   color_bucket?: ColorBucket;
@@ -359,6 +364,7 @@ function toPointsFromWs(payload: WsEnvelope): IndianStockHeatmapPoint[] {
     for (const tile of sectorRow.tiles) {
       points.push({
         symbol: tile.symbol ?? "UNKNOWN",
+        instrumentId: tile.instrument_id ?? tile.instrumentId,
         name: tile.symbol ?? "UNKNOWN",
         sector: sectorName,
         industry: tile.industry,
@@ -406,6 +412,12 @@ function mergeDeltaIntoPoints(
 
     const next: IndianStockHeatmapPoint = { ...prev };
     let localChanged = false;
+
+    const deltaInstrumentId = delta.instrument_id ?? delta.instrumentId;
+    if (typeof deltaInstrumentId === "string" && deltaInstrumentId.length > 0 && next.instrumentId !== deltaInstrumentId) {
+      next.instrumentId = deltaInstrumentId;
+      localChanged = true;
+    }
 
     if (Number.isFinite(Number(delta.last_price))) {
       const last = Number(delta.last_price);
@@ -583,4 +595,7 @@ export function useNseHeatmapStream(enabled: boolean): {
   const stablePoints = useMemo(() => livePoints, [livePoints]);
   return { livePoints: stablePoints, connState };
 }
+
+
+
 

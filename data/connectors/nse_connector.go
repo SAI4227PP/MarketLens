@@ -1555,7 +1555,7 @@ func (n *NSEConnector) publishHeatmapSnapshotToKafka(indexName string, snapshot 
 	if strings.EqualFold(strings.TrimSpace(indexName), "NIFTY 500") {
 		return
 	}
-	payload := buildNSEIndexHeatmapPayload(indexName, snapshot)
+	payload := n.buildNSEIndexHeatmapPayload(indexName, snapshot)
 	if payload == nil {
 		return
 	}
@@ -1614,7 +1614,7 @@ func nseKafkaChannelForEventType(eventType string) string {
 	}
 }
 
-func buildNSEIndexHeatmapPayload(indexName string, snapshot NSEIndexConstituents) map[string]any {
+func (n *NSEConnector) buildNSEIndexHeatmapPayload(indexName string, snapshot NSEIndexConstituents) map[string]any {
 	rows, ok := snapshot["data"].([]any)
 	if !ok || len(rows) == 0 {
 		return nil
@@ -1647,6 +1647,10 @@ func buildNSEIndexHeatmapPayload(indexName string, snapshot NSEIndexConstituents
 		if symbol == "" {
 			continue
 		}
+		instrumentID := strings.TrimSpace(n.lookupSymbolMeta(symbol).InstrumentID)
+		if instrumentID == "" {
+			instrumentID = "NSE:" + symbol
+		}
 
 		lastPrice, _ := nseAnyToFloat(item["lastPrice"])
 		change, _ := nseAnyToFloat(item["change"])
@@ -1657,6 +1661,7 @@ func buildNSEIndexHeatmapPayload(indexName string, snapshot NSEIndexConstituents
 		dayHigh, _ := nseAnyToFloat(item["dayHigh"])
 		dayLow, _ := nseAnyToFloat(item["dayLow"])
 		constituent := map[string]any{
+			"instrument_id":     instrumentID,
 			"symbol":            symbol,
 			"lastPrice":         lastPrice,
 			"change":            change,
