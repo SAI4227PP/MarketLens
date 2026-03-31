@@ -321,6 +321,15 @@ func searchActorFromRequest(r *http.Request) string {
 
 func buildPriceSessionContext(row map[string]any) (string, string, string) {
 	exchange := normalizePriceExchange(strings.TrimSpace(asString(row["exchange"])))
+	if exchange == "" {
+		instrumentID := strings.ToUpper(strings.TrimSpace(asString(row["instrument_id"])))
+		switch {
+		case strings.HasPrefix(instrumentID, "NSE:"), strings.HasPrefix(instrumentID, "XNSE:"):
+			exchange = "NSE"
+		case strings.HasPrefix(instrumentID, "BSE:"), strings.HasPrefix(instrumentID, "XBOM:"):
+			exchange = "BSE"
+		}
+	}
 	loc := time.UTC
 	zoneLabel := "GMT+0:00"
 	if exchange == "NSE" || exchange == "BSE" {
@@ -349,7 +358,7 @@ func buildPriceSessionContext(row map[string]any) (string, string, string) {
 	}
 
 	timeText := asOfLocal.Format("Jan 2, 15:04")
-	asOfText := prefix + " at " + timeText + " " + zoneLabel
+	asOfText := prefix + " " + timeText + " " + zoneLabel
 	return status, asOfTime.UTC().Format(time.RFC3339), asOfText
 }
 

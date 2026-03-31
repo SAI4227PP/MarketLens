@@ -471,7 +471,8 @@ func (p *KafkaMarketProcessor) publishToSinks(ctx context.Context, evt connector
 	}
 	if p.postgres != nil {
 		if err := p.postgres.Publish(ctx, evt); err != nil {
-			return fmt.Errorf("postgres publish failed: %w", err)
+			// Keep realtime flow (Kafka->Redis/WS) alive when Postgres sink is unavailable/migrating.
+			log.Printf("kafka processor sink warning: postgres publish failed source=%s symbol=%s: %v", evt.Source, evt.Symbol, err)
 		}
 	}
 	return nil

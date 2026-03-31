@@ -513,7 +513,14 @@ func (c *CandleBuilderEngine) enqueueRedisPublish(kind candlePublishType, candle
 	case c.redisPublishCh <- req:
 		return
 	case <-timer.C:
-		log.Printf("candle engine redis queue full, dropping candle kind=%s interval=%s symbol=%s", kind, candle.Interval, candle.Symbol)
+		log.Printf(
+			"candle engine internal queue full, dropping candle kind=%s interval=%s symbol=%s queue_len=%d queue_cap=%d",
+			kind,
+			candle.Interval,
+			candle.Symbol,
+			len(c.redisPublishCh),
+			cap(c.redisPublishCh),
+		)
 	}
 }
 
