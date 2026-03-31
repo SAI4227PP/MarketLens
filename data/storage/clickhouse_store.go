@@ -2041,6 +2041,7 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 		"payload":      payloadValue,
 		"payload_hash": hashPayload(record.Payload),
 		"fetched_at":   record.Fetched.UTC().Format("2006-01-02 15:04:05"),
+		"updated_at":   time.Now().UTC().Format("2006-01-02 15:04:05"),
 	}
 
 	b, err := json.Marshal(row)
@@ -2437,8 +2438,9 @@ currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 payload JSON,
 payload_hash String CODEC(ZSTD(3)),
-fetched_at DateTime CODEC(Delta(4), ZSTD(3))
-) ENGINE = ReplacingMergeTree(fetched_at)
+fetched_at DateTime CODEC(Delta(4), ZSTD(3)),
+updated_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (provider, category, endpoint, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database, c.restTable)
 	if err := c.exec(ctx, jsonDDL, nil); err != nil {
@@ -2449,7 +2451,23 @@ SETTINGS index_granularity = 8192`, c.database, c.restTable)
 		return err
 	}
 	alterCurrency := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency LowCardinality(String) AFTER exchange", c.database, c.restTable)
-	return c.exec(ctx, alterCurrency, nil)
+	if err := c.exec(ctx, alterCurrency, nil); err != nil {
+		return err
+	}
+	alterUpdatedAt := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS updated_at DateTime AFTER fetched_at", c.database, c.restTable)
+	if err := c.exec(ctx, alterUpdatedAt, nil); err != nil {
+		return err
+	}
+	// Best-effort schema alignment for existing deployments that may still have legacy String types.
+	optional := []string{
+		fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN payload JSON", c.database, c.restTable),
+		fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN fetched_at DateTime", c.database, c.restTable),
+		fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN updated_at DateTime", c.database, c.restTable),
+	}
+	for _, q := range optional {
+		_ = c.exec(ctx, q, nil)
+	}
+	return nil
 }
 
 func (c *ClickHouseRecordStore) FetchFundamentalsProfile(ctx context.Context, symbol string) (map[string]any, bool, error) {

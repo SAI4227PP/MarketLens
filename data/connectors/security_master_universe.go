@@ -40,11 +40,13 @@ func loadSecurityMasterUniverse(ctx context.Context, postgresDSN string, exchang
 		return nil, fmt.Errorf("at least one exchange is required for security master universe")
 	}
 	aliases := expandUniverseExchangeAliases(filterExchanges)
-	if cached, ok := loadSecurityMasterUniverseRedisCache(ctx, postgresDSN, aliases, maxSymbols); ok {
-		return cached, nil
-	}
-	if cached, ok := loadSecurityMasterUniverseCache(postgresDSN, aliases, maxSymbols); ok {
-		return cached, nil
+	if !securityMasterBypassCache() {
+		if cached, ok := loadSecurityMasterUniverseRedisCache(ctx, postgresDSN, aliases, maxSymbols); ok {
+			return cached, nil
+		}
+		if cached, ok := loadSecurityMasterUniverseCache(postgresDSN, aliases, maxSymbols); ok {
+			return cached, nil
+		}
 	}
 
 	poolCfg, err := pgxpool.ParseConfig(dsn)
@@ -275,7 +277,21 @@ func securityMasterCachePath(postgresDSN string, aliases []string, maxSymbols in
 }
 
 func securityMasterCacheBaseKey(postgresDSN string, aliases []string, maxSymbols int) string {
-	return strings.TrimSpace(postgresDSN) + "|" + strings.Join(aliases, ",") + "|" + strconv.Itoa(maxSymbols)
+	version := strings.TrimSpace(os.Getenv("SECURITY_MASTER_CACHE_VERSION"))
+	if version == "" {
+		version = "v2"
+	}
+	return version + "|" + strings.TrimSpace(postgresDSN) + "|" + strings.Join(aliases, ",") + "|" + strconv.Itoa(maxSymbols)
+}
+
+func securityMasterBypassCache() bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("SECURITY_MASTER_BYPASS_CACHE")))
+	switch raw {
+	case "1", "true", "yes", "y", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 func securityMasterRedisKey(postgresDSN string, aliases []string, maxSymbols int) string {

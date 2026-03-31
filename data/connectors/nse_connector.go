@@ -320,6 +320,7 @@ func (n *NSEConnector) pollLoop() {
 		n.emitErr(err)
 		return
 	}
+	log.Printf("nse universe loaded symbols=%d max_symbols=%d", len(symbols), n.cfg.MaxSymbols)
 	if len(symbols) == 0 {
 		n.emitErr(errors.New("empty nse subscription universe"))
 		return
@@ -364,6 +365,22 @@ func (n *NSEConnector) pollLoop() {
 			n.emitErr(fmt.Errorf("nse market status check failed: %w", statusErr))
 			<-ticker.C
 			continue
+		}
+		if _, known, reason := parseNSECapitalMarketState(statusPayload); !known {
+			// If NSE status payload shape drifts, avoid dead pipeline during valid market window.
+			windowOpen := n.isWithinConfiguredMarketWindow(cycleStart)
+			if windowOpen {
+				marketOpen = true
+			}
+			log.Printf(
+				"nse market status fallback reason=%s window_open=%t now=%s timezone=%s window=%s-%s",
+				reason,
+				windowOpen,
+				cycleStart.Format(time.RFC3339),
+				strings.TrimSpace(n.cfg.MarketTimezone),
+				strings.TrimSpace(n.cfg.MarketStartTime),
+				strings.TrimSpace(n.cfg.MarketEndTime),
+			)
 		}
 		if err := n.persistWithCategory(context.Background(), "market", "/marketStatus", "CAPITAL MARKET", statusPayload); err != nil {
 			n.emitErr(err)
@@ -530,7 +547,8 @@ func (n *NSEConnector) fetchCapitalMarketStatus(ctx context.Context) (NSEMarketS
 	if err := n.getJSON(ctx, "/marketStatus", nil, &out); err != nil {
 		return nil, false, err
 	}
-	return out, isNSECapitalMarketOpen(out), nil
+	isOpen, _, _ := parseNSECapitalMarketState(out)
+	return out, isOpen, nil
 }
 
 func (n *NSEConnector) buildSubscriptionUniverse(ctx context.Context) ([]string, error) {
@@ -1412,30 +1430,49 @@ func nseAnyToFloat(v any) (float64, bool) {
 	}
 }
 
-func isNSECapitalMarketOpen(status NSEMarketStatus) bool {
+func parseNSECapitalMarketState(status NSEMarketStatus) (bool, bool, string) {
 	rawState, ok := status["marketState"]
 	if !ok {
-		return false
+		return false, false, "marketState missing"
 	}
 	rows, ok := rawState.([]any)
 	if !ok {
-		return false
+		return false, false, "marketState not array"
 	}
 
+	foundCapitalRow := false
 	for _, row := range rows {
 		item, ok := row.(map[string]any)
 		if !ok {
 			continue
 		}
 		market := strings.ToLower(strings.TrimSpace(anyToString(item["market"])))
-		if market != "capital market" {
+		if !strings.Contains(market, "capital") || !strings.Contains(market, "market") {
 			continue
 		}
+		foundCapitalRow = true
 		state := strings.ToLower(strings.TrimSpace(anyToString(item["marketStatus"])))
+		if state == "" {
+			state = strings.ToLower(strings.TrimSpace(anyToString(item["status"])))
+		}
 		msg := strings.ToLower(strings.TrimSpace(anyToString(item["marketStatusMessage"])))
-		return state == "open" || strings.Contains(msg, "open")
+		if msg == "" {
+			msg = strings.ToLower(strings.TrimSpace(anyToString(item["statusMessage"])))
+		}
+		combined := strings.TrimSpace(state + " " + msg)
+		switch {
+		case strings.Contains(combined, "open"), strings.Contains(combined, "pre-open"):
+			return true, true, combined
+		case strings.Contains(combined, "close"), strings.Contains(combined, "closed"):
+			return false, true, combined
+		default:
+			return false, false, "capital row present but state unknown"
+		}
 	}
-	return false
+	if !foundCapitalRow {
+		return false, false, "capital market row missing"
+	}
+	return false, false, "unknown"
 }
 
 func anyToString(v any) string {

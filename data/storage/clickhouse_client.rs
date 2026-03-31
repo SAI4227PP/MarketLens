@@ -41,6 +41,7 @@ pub struct RestRecord {
     pub payload: String,
     pub payload_hash: String,
     pub fetched_at: String,
+    pub updated_at: Option<String>,
 }
 
 pub struct ClickhouseClient {
@@ -211,28 +212,37 @@ SETTINGS index_granularity = 8192",
     pub fn insert_rest_record(&self, record: &RestRecord, rest_table: Option<&str>) -> Result<(), String> {
         let target = normalize_identifier_or_default(rest_table.unwrap_or("rest_data"), "rest_data");
         self.ensure_rest_table(Some(&target))?;
-        let query = format!(
-            "INSERT INTO {}.{} (provider, category, endpoint, exchange, currency, symbol, payload, payload_hash, fetched_at) FORMAT Values",
-            self.database, target
-        );
+        let query = format!("INSERT INTO {}.{} FORMAT JSONEachRow", self.database, target);
+        let payload = if record.payload.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            record.payload.trim().to_string()
+        };
+        let updated_at = record
+            .updated_at
+            .as_ref()
+            .map(|v| v.as_str())
+            .unwrap_or(&record.fetched_at);
+        let fetched_at = normalize_clickhouse_datetime(&record.fetched_at);
+        let updated_at = normalize_clickhouse_datetime(updated_at);
         let body = format!(
-            "('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}')",
-            escape(&record.provider),
-            escape(&record.category),
-            escape(&record.endpoint),
-            escape(&record.exchange),
-            escape(&record.currency),
-            escape(&record.symbol),
-            escape(&record.payload),
-            escape(&record.payload_hash),
-            escape(&record.fetched_at),
+            "{{\"provider\":\"{}\",\"category\":\"{}\",\"endpoint\":\"{}\",\"exchange\":\"{}\",\"currency\":\"{}\",\"symbol\":\"{}\",\"payload\":{},\"payload_hash\":\"{}\",\"fetched_at\":\"{}\",\"updated_at\":\"{}\"}}\n",
+            escape_json(&record.provider),
+            escape_json(&record.category),
+            escape_json(&record.endpoint),
+            escape_json(&record.exchange),
+            escape_json(&record.currency),
+            escape_json(&record.symbol),
+            payload,
+            escape_json(&record.payload_hash),
+            escape_json(&fetched_at),
+            escape_json(&updated_at),
         );
         self.exec(&query, Some(body))
     }
 
     pub fn ensure_rest_table(&self, rest_table: Option<&str>) -> Result<(), String> {
         let target = normalize_identifier_or_default(rest_table.unwrap_or("rest_data"), "rest_data");
-        // Keep string payload for maximum ClickHouse version compatibility.
         let query = format!(
             "CREATE TABLE IF NOT EXISTS {}.{} (
 provider String,
@@ -241,15 +251,36 @@ endpoint String,
 exchange String,
 currency String,
 symbol String,
-payload String,
+payload JSON,
 payload_hash String,
-fetched_at String
-) ENGINE = ReplacingMergeTree(fetched_at)
+fetched_at DateTime,
+updated_at DateTime
+) ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (provider, category, endpoint, exchange, symbol)
 SETTINGS index_granularity = 8192",
             self.database, target
         );
-        self.exec(&query, None)
+        self.exec(&query, None)?;
+        let alter_updated = format!(
+            "ALTER TABLE {}.{} ADD COLUMN IF NOT EXISTS updated_at DateTime AFTER fetched_at",
+            self.database, target
+        );
+        self.exec(&alter_updated, None)?;
+        let optional = vec![
+            format!("ALTER TABLE {}.{} MODIFY COLUMN payload JSON", self.database, target),
+            format!(
+                "ALTER TABLE {}.{} MODIFY COLUMN fetched_at DateTime",
+                self.database, target
+            ),
+            format!(
+                "ALTER TABLE {}.{} MODIFY COLUMN updated_at DateTime",
+                self.database, target
+            ),
+        ];
+        for q in optional {
+            let _ = self.exec(&q, None);
+        }
+        Ok(())
     }
 
     pub fn insert(&self, row: &AnalyticsRow) -> Result<(), String> {
@@ -275,6 +306,33 @@ SETTINGS index_granularity = 8192",
 
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn normalize_clickhouse_datetime(raw: &str) -> String {
+    let mut v = raw.trim().replace('T', " ");
+    if let Some(idx) = v.find('Z') {
+        v = v[..idx].to_string();
+    }
+    if let Some(idx) = v.find('+') {
+        v = v[..idx].to_string();
+    }
+    if let Some(idx) = v.find('.') {
+        v = v[..idx].to_string();
+    }
+    if v.len() >= 19 {
+        return v[..19].to_string();
+    }
+    if v.len() == 10 {
+        return format!("{v} 00:00:00");
+    }
+    if v.is_empty() {
+        return "1970-01-01 00:00:00".to_string();
+    }
+    v
 }
 
 fn build_query_params(
