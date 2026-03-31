@@ -368,6 +368,8 @@ func normalizePriceExchange(exchange string) string {
 		return "NSE"
 	case "XBOM", "BSE_EQ", "BSE":
 		return "BSE"
+	case "IN", "INDIA":
+		return "NSE"
 	default:
 		return strings.ToUpper(strings.TrimSpace(exchange))
 	}

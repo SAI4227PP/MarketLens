@@ -1243,7 +1243,7 @@ func (s *SearchEngine) fetchRelatedStocksPostgres(ctx context.Context, filter Re
             WHEN COALESCE(NULLIF(fm.key_stats->>'market_cap', '')::double precision, 0) > 0 THEN 'small'
             ELSE ''
         END AS market_cap_bucket,
-        COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
+        COALESCE(ls.updated_at, p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
         COALESCE(
             NULLIF(ls.prices->>'lastPrice', '')::double precision,
             p.close::double precision,
@@ -1486,7 +1486,7 @@ func (s *SearchEngine) fetchInstrumentsIntradayPostgres(ctx context.Context, fil
     COALESCE(i.asset_class, '') AS asset_class,
     COALESCE(i.security_type, '') AS security_type,
     i.active,
-    COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
+    COALESCE(ls.updated_at, p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
     COALESCE(
         NULLIF(ls.prices->>'lastPrice', '')::double precision,
         p.close::double precision,
@@ -1613,7 +1613,7 @@ LIMIT 1`
     COALESCE(i.asset_class, '') AS asset_class,
     COALESCE(i.security_type, '') AS security_type,
     i.active,
-    COALESCE(p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
+    COALESCE(ls.updated_at, p.candle_start, (d.trade_date::timestamp + time '15:59'), i.updated_at) AS updated_at,
     COALESCE(
         NULLIF(ls.prices->>'lastPrice', '')::double precision,
         p.close::double precision,
