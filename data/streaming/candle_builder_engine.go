@@ -201,8 +201,9 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 				shard.mu.Unlock()
 			}
 		}
-		// NSE can publish price-only snapshot updates; treat them as trade-like for candles.
-		if source == "nse" && eventType == "snapshot" && evt.Price > 0 {
+		// NSE and Alpaca may publish snapshot price updates without a corresponding trade tick
+		// in the current processing window; treat those as trade-like for candle continuity.
+		if (source == "nse" || source == "alpaca") && eventType == "snapshot" && evt.Price > 0 {
 			return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
 		}
 		return nil
