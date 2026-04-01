@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { endpoints } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/client";
 import type { SearchSymbolResult } from "@/lib/types/api";
@@ -351,6 +351,7 @@ export function Sidebar() {
   const [results, setResults] = useState<SearchItem[]>(popularStocks);
   const [loading, setLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [, startTransition] = useTransition();
   const suppressRemoteUntilRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -715,12 +716,11 @@ export function Sidebar() {
                           const symbol = stock.symbol.trim().toUpperCase();
                           if (symbol) {
                             const encodedSymbol = encodeURIComponent(symbol);
-                            const instrumentId = stock.instrumentId?.trim();
-                            if (instrumentId) {
-                              router.push(`/stocks/${encodedSymbol}?instrument_id=${encodeURIComponent(instrumentId)}`);
-                            } else {
+                            setSearchOpen(false);
+                            startTransition(() => {
                               router.push(`/stocks/${encodedSymbol}`);
-                            }
+                            });
+                            return;
                           }
                           setSearchOpen(false);
                         }}
@@ -1400,22 +1400,3 @@ export function Sidebar() {
     </header>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
