@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -195,101 +196,382 @@ func (p *PostgresRecordStore) FetchFundamentalsProfile(ctx context.Context, symb
 		return nil, false, errors.New("symbol is required")
 	}
 
-	const query = `
+	const baseSelect = `
 SELECT
-    instrument_id,
-    COALESCE(name, '') AS name,
-    COALESCE(ticker, '') AS ticker,
-    COALESCE(country, '') AS country,
-    COALESCE(currency, '') AS currency,
-    COALESCE(exchange, '') AS exchange,
-    COALESCE(sector, '') AS sector,
-    ipo_date,
-    COALESCE(logo, '') AS logo,
-    COALESCE(phone, '') AS phone,
-    COALESCE(website, '') AS website,
-    COALESCE(shares_outstanding, 0) AS shares_outstanding,
-    COALESCE(market_cap, 0) AS market_cap,
-    profile,
-    updated_at
-FROM fundamentals
-WHERE upper(ticker) = upper($1)
-   OR upper(instrument_id) = upper($1)
-   OR upper(split_part(instrument_id, ':', 2)) = upper($1)
-ORDER BY updated_at DESC
+    fm.instrument_id,
+    upper(trim(coalesce(i.symbol, ''))) AS ticker,
+    upper(trim(coalesce(i.country, ''))) AS country,
+    coalesce(i.name, '') AS instrument_name,
+    upper(trim(coalesce(i.market, ''))) AS market,
+    upper(trim(coalesce(fm.asset_class, ''))) AS asset_class,
+    coalesce(ii.isin, '') AS isin,
+    coalesce(ii.listings, '[]'::jsonb) AS listings,
+    fm.business_summary,
+    fm.classification,
+    fm.company_profile,
+    fm.index_membership,
+    fm.key_stats,
+    fm.trading_info,
+    fm.charts,
+    fm.description,
+    fm.fund_info,
+    fm.fund_profile,
+    fm.identifiers,
+    fm.liquidity,
+    fm.performance,
+    fm.portfolio_analysis,
+    fm.price_info,
+    fm.technical,
+    fm.updated_at
+FROM fundamentals_meta fm
+JOIN instruments i
+    ON i.instrument_id = fm.instrument_id
+LEFT JOIN instrument_identifiers ii
+    ON ii.instrument_id = fm.instrument_id
+`
+	const queryByInstrumentID = baseSelect + `
+WHERE fm.instrument_id = $1
+ORDER BY fm.updated_at DESC
 LIMIT 1;
 `
+	const queryBySymbol = baseSelect + `
+WHERE i.symbol = $1
+ORDER BY fm.updated_at DESC
+LIMIT 1;
+`
+
 	var (
-		instrumentID     string
-		name             string
-		ticker           string
-		country          string
-		currency         string
-		exchange         string
-		sector           string
-		ipoDate          *time.Time
-		logo             string
-		phone            string
-		website          string
-		sharesOutstanding float64
-		marketCap        float64
-		profileRaw       []byte
-		updatedAt        time.Time
+		instrumentID      string
+		ticker            string
+		country           string
+		instrumentName    string
+		market            string
+		assetClass        string
+		isin              string
+		listingsRaw       []byte
+		businessSummary   *string
+		classificationRaw []byte
+		companyProfileRaw []byte
+		indexMemberRaw    []byte
+		keyStatsRaw       []byte
+		tradingInfoRaw    []byte
+		chartsRaw         []byte
+		description       *string
+		fundInfoRaw       []byte
+		fundProfileRaw    []byte
+		identifiersRaw    []byte
+		liquidityRaw      []byte
+		performanceRaw    []byte
+		portfolioRaw      []byte
+		priceInfoRaw      []byte
+		technicalRaw      []byte
+		updatedAt         time.Time
 	)
-	err := p.pool.QueryRow(ctx, query, symbol).Scan(
-		&instrumentID,
-		&name,
-		&ticker,
-		&country,
-		&currency,
-		&exchange,
-		&sector,
-		&ipoDate,
-		&logo,
-		&phone,
-		&website,
-		&sharesOutstanding,
-		&marketCap,
-		&profileRaw,
-		&updatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	profile := map[string]any{}
-	if len(profileRaw) > 0 {
-		_ = json.Unmarshal(profileRaw, &profile)
+
+	runLookup := func(query, key string) error {
+		return p.pool.QueryRow(ctx, query, key).Scan(
+			&instrumentID,
+			&ticker,
+			&country,
+			&instrumentName,
+			&market,
+			&assetClass,
+			&isin,
+			&listingsRaw,
+			&businessSummary,
+			&classificationRaw,
+			&companyProfileRaw,
+			&indexMemberRaw,
+			&keyStatsRaw,
+			&tradingInfoRaw,
+			&chartsRaw,
+			&description,
+			&fundInfoRaw,
+			&fundProfileRaw,
+			&identifiersRaw,
+			&liquidityRaw,
+			&performanceRaw,
+			&portfolioRaw,
+			&priceInfoRaw,
+			&technicalRaw,
+			&updatedAt,
+		)
 	}
 
-	var ipoDateStr any = nil
-	if ipoDate != nil {
-		ipoDateStr = ipoDate.Format("2006-01-02")
+	lookup := strings.ToUpper(symbol)
+	lookupSuffix := lookup
+	if parts := strings.SplitN(lookup, ":", 2); len(parts) == 2 {
+		lookupSuffix = strings.TrimSpace(parts[1])
+	}
+	lookupKeys := make([]string, 0, 2)
+	lookupKeys = append(lookupKeys, lookup)
+	if lookupSuffix != "" && lookupSuffix != lookup {
+		lookupKeys = append(lookupKeys, lookupSuffix)
+	}
+
+	found := false
+	for _, key := range lookupKeys {
+		if key == "" {
+			continue
+		}
+		err := runLookup(queryByInstrumentID, key)
+		if err == nil {
+			found = true
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, err
+		}
+
+		err = runLookup(queryBySymbol, key)
+		if err == nil {
+			found = true
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, err
+		}
+	}
+	if !found {
+		return nil, false, nil
+	}
+
+	decodeJSON := func(raw []byte) any {
+		if len(raw) == 0 {
+			return nil
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil
+		}
+		return v
+	}
+	asMap := func(v any) map[string]any {
+		m, _ := v.(map[string]any)
+		if m == nil {
+			return map[string]any{}
+		}
+		return m
+	}
+	asString := func(v any) string {
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	asFloat := func(v any) float64 {
+		switch n := v.(type) {
+		case float64:
+			return n
+		case float32:
+			return float64(n)
+		case int:
+			return float64(n)
+		case int32:
+			return float64(n)
+		case int64:
+			return float64(n)
+		case json.Number:
+			f, err := n.Float64()
+			if err == nil {
+				return f
+			}
+			return 0
+		case string:
+			f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+			if err == nil {
+				return f
+			}
+			return 0
+		default:
+			return 0
+		}
+	}
+	normalizeExchange := func(v string) string {
+		up := strings.ToUpper(strings.TrimSpace(v))
+		switch up {
+		case "XNSE", "NSE_EQ":
+			return "NSE"
+		case "XBOM", "BSE_EQ":
+			return "BSE"
+		default:
+			return up
+		}
+	}
+	pickPrimaryExchange := func(listings any) string {
+		arr, ok := listings.([]any)
+		if !ok {
+			return ""
+		}
+		for pass := 0; pass < 2; pass++ {
+			for _, item := range arr {
+				row, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				active := true
+				if v, ok := row["active"].(bool); ok {
+					active = v
+				}
+				if pass == 0 && !active {
+					continue
+				}
+				ex := normalizeExchange(asString(row["exchange"]))
+				if ex == "" {
+					ex = normalizeExchange(asString(row["segment"]))
+				}
+				if ex == "" {
+					tsym := asString(row["trading_symbol"])
+					if parts := strings.SplitN(tsym, ":", 2); len(parts) == 2 {
+						ex = normalizeExchange(parts[0])
+					}
+				}
+				if ex != "" {
+					return ex
+				}
+			}
+		}
+		return ""
+	}
+
+	classification := asMap(decodeJSON(classificationRaw))
+	companyProfile := asMap(decodeJSON(companyProfileRaw))
+	indexMembership := decodeJSON(indexMemberRaw)
+	keyStats := asMap(decodeJSON(keyStatsRaw))
+	tradingInfo := asMap(decodeJSON(tradingInfoRaw))
+	charts := decodeJSON(chartsRaw)
+	fundInfo := asMap(decodeJSON(fundInfoRaw))
+	fundProfile := asMap(decodeJSON(fundProfileRaw))
+	identifiers := asMap(decodeJSON(identifiersRaw))
+	liquidity := decodeJSON(liquidityRaw)
+	performance := decodeJSON(performanceRaw)
+	portfolio := decodeJSON(portfolioRaw)
+	priceInfo := decodeJSON(priceInfoRaw)
+	technical := decodeJSON(technicalRaw)
+	listings := decodeJSON(listingsRaw)
+
+	name := asString(companyProfile["name"])
+	if strings.EqualFold(assetClass, "ETF") {
+		if v := asString(fundInfo["name"]); v != "" {
+			name = v
+		}
+	}
+	if name == "" {
+		name = strings.TrimSpace(instrumentName)
+	}
+	rowTicker := asString(companyProfile["symbol"])
+	if strings.EqualFold(assetClass, "ETF") {
+		if v := asString(fundInfo["symbol"]); v != "" {
+			rowTicker = v
+		}
+	}
+	if rowTicker == "" {
+		rowTicker = strings.TrimSpace(ticker)
+	}
+	sector := asString(classification["sector"])
+	if sector == "" {
+		sector = asString(classification["category"])
+	}
+	website := asString(companyProfile["website"])
+	if website == "" {
+		website = asString(fundProfile["home_page"])
+	}
+	ipoDate := asString(companyProfile["ipo_date"])
+	if ipoDate == "" {
+		ipoDate = asString(companyProfile["listing_date"])
+	}
+	if ipoDate == "" {
+		ipoDate = asString(fundInfo["listing_date"])
+	}
+
+	sharesOutstanding := asFloat(companyProfile["shares_outstanding"])
+	marketCap := asFloat(keyStats["market_cap"])
+	if strings.EqualFold(assetClass, "ETF") && marketCap == 0 {
+		marketCap = asFloat(keyStats["aum"])
+	}
+
+	exchange := pickPrimaryExchange(listings)
+	if strings.TrimSpace(exchange) == "" {
+		exchange = normalizeExchange(market)
+	}
+
+	currency := asString(companyProfile["currency"])
+	if currency == "" {
+		currency = asString(fundInfo["currency"])
+	}
+	if strings.TrimSpace(currency) == "" {
+		if strings.EqualFold(strings.TrimSpace(exchange), "NSE") || strings.EqualFold(strings.TrimSpace(exchange), "BSE") || strings.EqualFold(strings.TrimSpace(country), "IN") {
+			currency = "INR"
+		}
+	}
+
+	profile := map[string]any{
+		"asset_class":        strings.TrimSpace(assetClass),
+		"classification":     classification,
+		"company_profile":    companyProfile,
+		"index_membership":   indexMembership,
+		"key_stats":          keyStats,
+		"trading_info":       tradingInfo,
+		"fund_info":          fundInfo,
+		"fund_profile":       fundProfile,
+		"identifiers":        identifiers,
+		"charts":             charts,
+		"liquidity":          liquidity,
+		"performance":        performance,
+		"portfolio_analysis": portfolio,
+		"price_info":         priceInfo,
+		"technical":          technical,
+		"listings":           listings,
+		"description": strings.TrimSpace(func() string {
+			if description == nil {
+				return ""
+			}
+			return *description
+		}()),
+		"business_summary": strings.TrimSpace(func() string {
+			if businessSummary == nil {
+				return ""
+			}
+			return *businessSummary
+		}()),
 	}
 
 	out := map[string]any{
 		"instrument_id":      instrumentID,
+		"isin":               strings.TrimSpace(isin),
+		"asset_class":        strings.TrimSpace(assetClass),
 		"name":               name,
-		"ticker":             ticker,
+		"ticker":             rowTicker,
 		"country":            country,
 		"currency":           currency,
 		"exchange":           exchange,
 		"sector":             sector,
-		"ipo_date":           ipoDateStr,
-		"logo":               logo,
-		"phone":              phone,
+		"ipo_date":           ipoDate,
+		"logo":               "",
+		"phone":              "",
 		"website":            website,
 		"shares_outstanding": sharesOutstanding,
 		"market_cap":         marketCap,
 		"profile":            profile,
 		"updated_at":         updatedAt.UTC().Format(time.RFC3339Nano),
+		"classification":     classification,
+		"company_profile":    companyProfile,
+		"listings":           listings,
+		"key_stats":          keyStats,
+		"fund_info":          fundInfo,
+		"fund_profile":       fundProfile,
+		"trading_info":       tradingInfo,
+		"index_membership":   indexMembership,
+		"etf_classification": classification,
+		"etf_market":         keyStats,
 	}
 	return out, true, nil
 }
-
 func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symbol, from, to string, limit int) ([]map[string]any, bool, error) {
+	return p.FetchFinancialStatementsPage(ctx, symbol, from, to, limit, 0)
+}
+
+func (p *PostgresRecordStore) FetchFinancialStatementsPage(ctx context.Context, symbol, from, to string, limit, offset int) ([]map[string]any, bool, error) {
 	if p == nil || p.pool == nil {
 		return nil, false, errors.New("postgres store is not configured")
 	}
@@ -300,8 +582,11 @@ func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symb
 	if limit <= 0 {
 		limit = 20
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	var (
 		params []any
@@ -326,6 +611,7 @@ func (p *PostgresRecordStore) FetchFinancialStatements(ctx context.Context, symb
 		conds = append(conds, fmt.Sprintf("report_date <= $%d", len(params)))
 	}
 	params = append(params, limit)
+	params = append(params, offset)
 
 	query := fmt.Sprintf(`
 SELECT
@@ -341,7 +627,7 @@ SELECT
 FROM financial_statements
 WHERE %s
 ORDER BY report_date DESC NULLS LAST, updated_at DESC
-LIMIT $%d`, strings.Join(conds, " AND "), len(params))
+LIMIT $%d OFFSET $%d`, strings.Join(conds, " AND "), len(params)-1, len(params))
 
 	rows, err := p.pool.Query(ctx, query, params...)
 	if err != nil {
@@ -408,6 +694,10 @@ LIMIT $%d`, strings.Join(conds, " AND "), len(params))
 }
 
 func (p *PostgresRecordStore) FetchEarnings(ctx context.Context, symbol string, limit int) ([]map[string]any, bool, error) {
+	return p.FetchEarningsPage(ctx, symbol, limit, 0)
+}
+
+func (p *PostgresRecordStore) FetchEarningsPage(ctx context.Context, symbol string, limit, offset int) ([]map[string]any, bool, error) {
 	if p == nil || p.pool == nil {
 		return nil, false, errors.New("postgres store is not configured")
 	}
@@ -418,8 +708,11 @@ func (p *PostgresRecordStore) FetchEarnings(ctx context.Context, symbol string, 
 	if limit <= 0 {
 		limit = 40
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	const query = `
 SELECT instrument_id, period, actual_eps, estimate_eps, surprise, surprise_percent, updated_at
@@ -427,9 +720,9 @@ FROM earnings
 WHERE upper(instrument_id) = upper($1)
    OR upper(split_part(instrument_id, ':', 2)) = upper($1)
 ORDER BY updated_at DESC, period DESC
-LIMIT $2;
+LIMIT $2 OFFSET $3;
 `
-	rows, err := p.pool.Query(ctx, query, symbol, limit)
+	rows, err := p.pool.Query(ctx, query, symbol, limit, offset)
 	if err != nil {
 		return nil, false, err
 	}
@@ -447,10 +740,6 @@ LIMIT $2;
 		)
 		if err := rows.Scan(&instrumentID, &period, &actualEPS, &estimateEPS, &surprise, &surprisePercent, &updatedAt); err != nil {
 			return nil, false, err
-		}
-		if actualEPS == nil {
-			// Schema requires actual_eps; skip incomplete rows.
-			continue
 		}
 		row := map[string]any{
 			"instrument_id":    instrumentID,
@@ -473,6 +762,14 @@ LIMIT $2;
 }
 
 func (p *PostgresRecordStore) FetchRatiosLatest(ctx context.Context, symbol string) (map[string]any, bool, error) {
+	rows, ok, err := p.FetchRatios(ctx, symbol, 1, 0)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return rows[0], true, nil
+}
+
+func (p *PostgresRecordStore) FetchRatios(ctx context.Context, symbol string, limit, offset int) ([]map[string]any, bool, error) {
 	if p == nil || p.pool == nil {
 		return nil, false, errors.New("postgres store is not configured")
 	}
@@ -480,43 +777,64 @@ func (p *PostgresRecordStore) FetchRatiosLatest(ctx context.Context, symbol stri
 	if symbol == "" {
 		return nil, false, errors.New("symbol is required")
 	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	const query = `
 SELECT instrument_id, date, metrics, updated_at
 FROM ratios
 WHERE upper(instrument_id) = upper($1)
    OR upper(split_part(instrument_id, ':', 2)) = upper($1)
 ORDER BY date DESC NULLS LAST, updated_at DESC
-LIMIT 1;
+LIMIT $2 OFFSET $3;
 `
-	var (
-		instrumentID string
-		date         *time.Time
-		metricsRaw   []byte
-		updatedAt    time.Time
-	)
-	err := p.pool.QueryRow(ctx, query, symbol).Scan(&instrumentID, &date, &metricsRaw, &updatedAt)
+	rows, err := p.pool.Query(ctx, query, symbol, limit, offset)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, nil
-		}
 		return nil, false, err
 	}
-	metrics := map[string]any{}
-	if len(metricsRaw) > 0 {
-		_ = json.Unmarshal(metricsRaw, &metrics)
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var (
+			instrumentID string
+			date         *time.Time
+			metricsRaw   []byte
+			updatedAt    time.Time
+		)
+		if err := rows.Scan(&instrumentID, &date, &metricsRaw, &updatedAt); err != nil {
+			return nil, false, err
+		}
+		metrics := map[string]any{}
+		if len(metricsRaw) > 0 {
+			_ = json.Unmarshal(metricsRaw, &metrics)
+		}
+		var dateStr any = nil
+		if date != nil {
+			dateStr = date.Format(time.RFC3339Nano)
+		}
+		row := map[string]any{
+			"instrument_id": instrumentID,
+			"date":          dateStr,
+			"metrics":       metrics,
+			"updated_at":    updatedAt.UTC().Format(time.RFC3339Nano),
+		}
+		if date != nil {
+			row["date"] = date.Format(time.RFC3339Nano)
+		}
+		out = append(out, row)
 	}
-	var dateStr any = nil
-	if date != nil {
-		dateStr = date.Format(time.RFC3339Nano)
+	if rows.Err() != nil {
+		return nil, false, rows.Err()
 	}
-	out := map[string]any{
-		"instrument_id": instrumentID,
-		"date":          dateStr,
-		"metrics":       metrics,
-		"updated_at":    updatedAt.UTC().Format(time.RFC3339Nano),
-	}
-	if date != nil {
-		out["date"] = date.Format(time.RFC3339Nano)
+	if len(out) == 0 {
+		return nil, false, nil
 	}
 	return out, true, nil
 }
@@ -552,3 +870,6 @@ func hashPayload(payload []byte) string {
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
 }
+
+
+

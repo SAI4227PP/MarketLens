@@ -1,0 +1,92 @@
+import requests
+import time
+import csv
+from io import StringIO
+
+BASE = "https://www.nseindia.com"
+
+# NSE endpoints
+endpoints = {
+    "Quote": "/api/quote-equity?symbol=RELIANCE",
+    "Corporate Actions": "/api/corporates-corporateActions?symbol=RELIANCE",
+    "Board Meetings": "/api/corporate-board-meetings?symbol=RELIANCE",
+    "Market Status": "/api/marketStatus",
+    "All Indices": "/api/allIndices",
+    "NIFTY 50": "/api/equity-stockIndices?index=NIFTY%2050",
+    "Gainers": "/api/live-analysis-variations?index=gainers",
+    "Losers": "/api/live-analysis-variations?index=losers",
+    "Pre-open": "/api/market-data-pre-open?key=NIFTY",
+    "Option Chain": "/api/option-chain-equities?symbol=RELIANCE",
+    "Futures": "/api/liveEquity-derivatives?index=nse50_fut"
+}
+
+# CSV URL (ALL NSE STOCKS)
+CSV_URL = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+
+headers = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json",
+    "Referer": "https://www.nseindia.com/"
+}
+
+session = requests.Session()
+session.headers.update(headers)
+
+# Step 1: Get cookies
+print("Getting NSE cookies...")
+session.get(BASE)
+time.sleep(1)
+
+# Step 2: Check APIs
+working = 0
+total = len(endpoints)
+
+print("\nChecking endpoints...\n")
+
+for name, endpoint in endpoints.items():
+    url = BASE + endpoint
+    try:
+        res = session.get(url, timeout=10)
+        if res.status_code == 200:
+            print(f"✅ {name} → WORKING")
+            working += 1
+        else:
+            print(f"❌ {name} → FAILED ({res.status_code})")
+    except Exception as e:
+        print(f"❌ {name} → ERROR ({e})")
+
+    time.sleep(0.5)
+
+print("\n---------------------------")
+print(f"Working APIs: {working}/{total}")
+print("---------------------------")
+
+
+# Step 3: Fetch ALL NSE Stocks from CSV
+print("\nFetching full NSE stock list (CSV)...\n")
+
+try:
+    res = requests.get(CSV_URL)
+    
+    if res.status_code == 200:
+        csv_data = StringIO(res.text)
+        reader = csv.DictReader(csv_data)
+
+        stocks = []
+        for row in reader:
+            stocks.append({
+                "symbol": row["SYMBOL"],
+                "name": row["NAME OF COMPANY"],
+                "isin": row[" ISIN NUMBER"]
+            })
+
+        print(f"✅ Total NSE Stocks: {len(stocks)}")
+        print("\nSample stocks:")
+        for s in stocks[:10]:
+            print(s)
+
+    else:
+        print(f"❌ CSV Fetch Failed ({res.status_code})")
+
+except Exception as e:
+    print(f"❌ CSV Error: {e}")

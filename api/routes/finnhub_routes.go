@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,7 +31,7 @@ func getFinnhubRESTConnector() (*connectors.FinnhubConnector, error) {
 			APIToken:       token,
 			RedisAddr:      envOrDefault("FINNHUB_REDIS_ADDR", "localhost:6379"),
 			RedisTTL:       durationSecondsEnvOrDefault("FINNHUB_REDIS_TTL_SECONDS", 21600),
-			PostgresDSN:    envOrDefault("FINNHUB_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+			PostgresDSN:    envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			ClickHouseEndpoint:  envOrDefault("FINNHUB_CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
 			ClickHouseDatabase:  envOrDefault("FINNHUB_CLICKHOUSE_DATABASE", "market_data"),
 			ClickHouseRestTable: envOrDefault("FINNHUB_CLICKHOUSE_REST_TABLE", "rest_data"),
@@ -301,4 +302,16 @@ func intEnvOrDefault(key string, fallback int) int {
 
 func durationSecondsEnvOrDefault(key string, fallbackSeconds int) time.Duration {
 	return time.Duration(intEnvOrDefault(key, fallbackSeconds)) * time.Second
+}
+
+func float64EnvOrDefault(key string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(raw, 64)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
 }

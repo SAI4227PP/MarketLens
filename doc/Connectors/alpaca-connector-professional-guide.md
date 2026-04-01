@@ -98,7 +98,7 @@ Output contract fields:
 - `event_time` (provider timestamp parse with fallback)
 - `ingest_time` (system UTC millis)
 - `sequence` (atomic monotonic)
-- `price`, `size`, `bid`, `ask`
+- `price`, `size`, `bid`, `ask`, `bid_size`, `ask_size`
 - `quality`
 
 Derived mapping rules:
@@ -125,7 +125,7 @@ Ingest-run behavior:
 Routing convention:
 - `market.alpaca.trades` <- `t/c/x`
 - `market.alpaca.quotes` <- `q/l`
-- `market.alpaca.snapshot` <- snapshot poller (`FetchSnapshots`)
+- `market.alpaca.snapshots` <- snapshot poller (`FetchSnapshots`)
 - `market.alpaca.bars` <- `b/u/d`
 - `market.alpaca.meta` <- `s` and fallback
 - `market.alpaca.raw` <- pre-normalization connector output
@@ -142,6 +142,35 @@ Producer runtime characteristics:
 - hash partitioner for key-stable ordering per symbol
 - snappy compression
 - batch size and timeout tuned for throughput
+
+Processor subscription behavior:
+- `source=alpaca` processor subscription is scoped to:
+  - `trades`, `quotes`, `meta`, `snapshots`
+- this avoids binding to channels that Alpaca path does not publish in current runtime
+
+## 8.1 Runtime Bootstrap
+- API startup bootstraps market runtime via `startMarketRealtimeRuntime(...)`.
+- Runtime toggles:
+  - `MARKET_RUNTIME_ENABLED` (default `true`)
+  - `MARKET_RUNTIME_ALPACA_ENABLED` (default `true`)
+- credential resolution order for runtime bootstrap:
+  - environment: `ALPACA_API_KEY`, `ALPACA_API_SECRET`
+  - config file: `config/alpaca.yaml` -> `alpaca.api_key`, `alpaca.api_secret`
+  - legacy compatibility: `alpaca.key_env`, `alpaca.secret_env` (env-var name lookup first, then literal fallback)
+- startup skips Alpaca path only when credentials are still missing after all sources.
+- Kafka processor group id:
+  - `KAFKA_MARKET_PROCESSOR_ALPACA_GROUP_ID` (default `marketlens_stream_processor_alpaca`)
+- market session window controls (used by connector snapshot polling):
+  - `ALPACA_MARKET_START_TIME` (default `09:30`)
+  - `ALPACA_MARKET_END_TIME` (default `16:00`)
+  - `ALPACA_MARKET_TIMEZONE` (default `America/New_York`)
+  - `ALPACA_CYCLE_LOG_EVERY` (default `5`)
+  - YAML equivalents under `alpaca`:
+    - `market_start_time`
+    - `market_end_time`
+    - `market_timezone`
+- when outside configured window, connector logs:
+  - `alpaca market status market=closed reason=window now=<RFC3339> timezone=<tz> window=<start>-<end>`
 
 ## 9. Reliability Characteristics
 - reconnect on socket read failure with fixed delay
@@ -174,13 +203,13 @@ Connector
        +--> Ingestor
                |
                +--> Kafka topic (raw): market.alpaca.raw
-               +--> Kafka topic (normalized): market.alpaca.trades|quotes|bars|meta
+               +--> Kafka topic (normalized): market.alpaca.trades|quotes|snapshots|bars|meta
                `--> Kafka topic (invalid): market.alpaca.invalid
 
 Alpaca Snapshot Poller
        |
        v
-Kafka topic (snapshot): market.alpaca.snapshot
+Kafka topic (snapshot): market.alpaca.snapshots
        |
        v
 Kafka Market Processor
@@ -189,6 +218,7 @@ Kafka Market Processor
        |      |
        |      +--> WS clients (/v1/ws/market/stream)
        +--> Redis latest cache
-       +--> Postgres bars (prices_intraday/prices_daily)
+       +--> Postgres bars (intraday_candles/daily_candles)
        `--> ClickHouse stream sink
 ```
+

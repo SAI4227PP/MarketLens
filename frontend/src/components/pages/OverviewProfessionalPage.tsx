@@ -1,11 +1,12 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Topbar } from "@/components/layout/Topbar";
+import { IndianCanvasHeatmap } from "@/components/heatmap/IndianCanvasHeatmap";
 import { TradingViewHeatmap } from "@/components/tradingview/TradingViewHeatmap";
+import { useTheme } from "@/components/theme/ThemeProvider";
 
 type Sector = "Financial" | "Technology" | "Services";
-type HeatmapMarket = "US";
+type HeatmapMarket = "US" | "INDIA";
 type ChartRange = "1D" | "1M" | "3M" | "1Y" | "5Y" | "All";
 
 interface Quote {
@@ -93,12 +94,22 @@ const topStories = [
   "Bitcoin volatility cools while ETH/BTC spread stabilizes."
 ];
 
+const toneToClass: Record<Quote["iconTone"], string> = {
+  amber: "bg-[#f2b645]",
+  red: "bg-[#e55757]",
+  blue: "bg-[#4fa2e6]",
+  white: "bg-[#e9edf3]",
+  cyan: "bg-[#4ad1d8]",
+  orange: "bg-[#f18a4a]",
+  green: "bg-[#6dcf78]"
+};
+
 function fmt(num: number) {
   return num.toFixed(2);
 }
 
 function cls(value: number) {
-  return value >= 0 ? "pos" : "neg";
+  return value >= 0 ? "text-[#22c07f]" : "text-[#ff5d78]";
 }
 
 function linePath(points: number[], width: number, height: number, pad: number) {
@@ -117,6 +128,8 @@ function linePath(points: number[], width: number, height: number, pad: number) 
 }
 
 export function OverviewProfessionalPage() {
+  const { theme } = useTheme();
+  const isLight = theme === "light";
   const [sector, setSector] = useState<Sector>("Financial");
   const [heatmapMarket, setHeatmapMarket] = useState<HeatmapMarket>("US");
   const [range, setRange] = useState<ChartRange>("1Y");
@@ -131,23 +144,17 @@ export function OverviewProfessionalPage() {
   const chartArea = `${chartLine} L ${width - pad} ${height - pad} L ${pad} ${height - pad} Z`;
 
   return (
-    <div className="page-stack">
-      <Topbar
-        title="Overview Dashboard"
-        subtitle="Unified market board with sector pulse, heatmap, and stories"
-        right={<span className="badge"><span className="badge-dot live" /> Live Board</span>}
-      />
+    <div className="flex flex-col gap-3.5">
+      <div className={`rounded-2xl border p-3.5 ${isLight ? "border-[#d5deea] bg-[#f6f9ff] text-[#1f2937]" : "border-[#1c222b] bg-[#070a0f] text-[#e8eef7]"}`}>
+        <section className="mb-3 grid gap-3 xl:grid-cols-[1.1fr_2.3fr]">
+          <div className={`rounded-xl border p-2.5 ${isLight ? "border-[#d5deea] bg-white" : "border-[#242c38] bg-[#0f141c]"}`}>
+            <div className={`mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.75rem] ${isLight ? "text-[#0f172a]" : "text-[#f3f6fb]"}`}>Market Overview</div>
 
-      <div className="overview-pro">
-        <section className="overview-pro-row main">
-          <div className="overview-panel left">
-            <div className="overview-panel-title">Market Overview</div>
-
-            <div className="overview-tabs">
+            <div className="mb-2 flex gap-2">
               {(["Financial", "Technology", "Services"] as Sector[]).map((item) => (
                 <button
                   key={item}
-                  className={`overview-tab ${sector === item ? "active" : ""}`}
+                  className={`rounded-lg border px-2.5 py-1.5 ${sector === item ? (isLight ? "border-[#b7c7df] bg-[#dbeafe] text-[#0f172a]" : "border-[#3f4b5f] bg-[#2a3342] text-white") : (isLight ? "border-[#d0d9e8] bg-[#f7f9fc] text-[#475569]" : "border-[#2b3441] bg-[#161d28] text-[#c6d4e9]")}`}
                   onClick={() => setSector(item)}
                 >
                   {item}
@@ -155,8 +162,8 @@ export function OverviewProfessionalPage() {
               ))}
             </div>
 
-            <div className="overview-mini-chart">
-              <svg className="overview-line-chart" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+            <div className={`mb-2 overflow-hidden rounded-xl border px-2.5 pb-1.5 pt-2.5 ${isLight ? "border-[#d7dfeb] bg-gradient-to-b from-[#f8fbff] to-[#eef4ff]" : "border-[#27303d] bg-gradient-to-b from-[#0f151f] to-[#0c1118]"}`}>
+              <svg className="block h-[165px] w-full" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
                 <defs>
                   <linearGradient id="overview-chart-fill" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" stopColor="#2be0c6" stopOpacity="0.32" />
@@ -166,19 +173,19 @@ export function OverviewProfessionalPage() {
                 <path d={chartArea} fill="url(#overview-chart-fill)" />
                 <path d={chartLine} fill="none" stroke="#2be0c6" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
-              <div className="overview-chart-axis">
+              <div className={`flex justify-between px-0.5 pb-1 pt-0.5 text-[0.78rem] ${isLight ? "text-[#64748b]" : "text-[#9aa8be]"}`}>
                 {chartAxisLabels[range].map((label) => (
                   <span key={label}>{label}</span>
                 ))}
               </div>
             </div>
 
-            <div className="overview-range-tabs" role="tablist" aria-label="Chart range">
+            <div className="mb-2.5 flex gap-2.5" role="tablist" aria-label="Chart range">
               {chartRanges.map((item) => (
                 <button
                   key={item}
                   type="button"
-                  className={`overview-range-tab ${range === item ? "active" : ""}`}
+                  className={`rounded-md border px-2 py-1 text-[0.84rem] ${range === item ? (isLight ? "border-[#b7c7df] bg-[#dbeafe] text-[#0f172a]" : "border-[#3f4c61] bg-[#252f3e] text-[#f4f8ff]") : (isLight ? "border-transparent bg-transparent text-[#64748b]" : "border-transparent bg-transparent text-[#aab8cb]")}`}
                   onClick={() => setRange(item)}
                 >
                   {item}
@@ -186,33 +193,36 @@ export function OverviewProfessionalPage() {
               ))}
             </div>
 
-            <div className="overview-quote-list">
+            <div className={`overflow-hidden rounded-xl border ${isLight ? "border-[#d8e0eb]" : "border-[#252d39]"}`}>
               {quotes.map((q, index) => (
-                <div key={q.symbol} className={`overview-quote-row ${index === 0 ? "active" : ""}`}>
-                  <div className="overview-quote-left">
-                    <span className={`quote-icon tone-${q.iconTone}`}>{q.icon}</span>
+                <div
+                  key={q.symbol}
+                  className={`flex items-center justify-between gap-2 border-b px-2.5 py-[9px] ${isLight ? "border-[#e2e8f0]" : "border-[#222b36]"} ${index === 0 ? (isLight ? "bg-[#f8fafc]" : "bg-gradient-to-r from-[rgba(33,47,43,0.7)] to-[rgba(17,26,23,0.3)]") : ""}`}
+                >
+                  <div className="flex items-center gap-[9px]">
+                    <span className={`inline-flex h-[26px] w-[26px] items-center justify-center rounded-full border border-white/20 text-[0.7rem] font-bold tracking-[0.02em] text-[#0d121a] ${toneToClass[q.iconTone]}`}>{q.icon}</span>
                     <div>
-                      <div className="sym">{q.symbol}<span className="sym-dot">.</span></div>
-                      <div className="name">{q.name}</div>
+                      <div className={`font-bold ${isLight ? "text-[#0f172a]" : "text-[#f2f5fb]"}`}>{q.symbol}<span className={`ml-px ${isLight ? "text-[#64748b]" : "text-[#b4c2d5]"}`}>.</span></div>
+                      <div className={`text-[0.85rem] ${isLight ? "text-[#64748b]" : "text-[#8fa0b8]"}`}>{q.name}</div>
                     </div>
                   </div>
-                  <div className="quote-right">
-                    <div className="price">{fmt(q.price)}</div>
-                    <div className={`delta ${cls(q.change)}`}>{q.change >= 0 ? "+" : ""}{fmt(q.change)} {q.pct >= 0 ? "+" : ""}{fmt(q.pct)}%</div>
+                  <div className="text-right">
+                    <div className={`font-bold ${isLight ? "text-[#0f172a]" : "text-[#f3f6fb]"}`}>{fmt(q.price)}</div>
+                    <div className={`text-[0.85rem] ${cls(q.change)}`}>{q.change >= 0 ? "+" : ""}{fmt(q.change)} {q.pct >= 0 ? "+" : ""}{fmt(q.pct)}%</div>
                   </div>
                 </div>
               ))}
             </div>
           </div>
 
-          <div className="overview-panel right">
-            <div className="overview-panel-head">
-              <div className="overview-panel-title">Stock Heatmap</div>
-              <div className="overview-tabs slim">
-                {(["US"] as HeatmapMarket[]).map((m) => (
+          <div className={`rounded-xl border p-2.5 ${isLight ? "border-[#d5deea] bg-white" : "border-[#242c38] bg-[#0f141c]"}`}>
+            <div className={`mb-2 flex items-center justify-between gap-2.5 rounded-xl border px-2.5 py-2 ${isLight ? "border-[#d5deea] bg-[#f8fafc]" : "border-[#273446] bg-[#111a26]"}`}>
+              <div className={`font-['Space_Grotesk',sans-serif] text-[1.3rem] ${isLight ? "text-[#0f172a]" : "text-[#f3f6fb]"}`}>Stock Heatmap</div>
+              <div className="flex gap-2">
+                {(["US", "INDIA"] as HeatmapMarket[]).map((m) => (
                   <button
                     key={m}
-                    className={`overview-tab ${heatmapMarket === m ? "active" : ""}`}
+                    className={`rounded-lg border px-2.5 py-1.5 ${heatmapMarket === m ? (isLight ? "border-[#b7c7df] bg-[#dbeafe] text-[#0f172a]" : "border-[#5f7896] bg-gradient-to-b from-[#2d3e56] to-[#223144] text-white") : (isLight ? "border-[#d0d9e8] bg-[#f8fafc] text-[#475569]" : "border-[#334154] bg-gradient-to-b from-[#1a2330] to-[#131c28] text-[#c7d6ea]")}`}
                     onClick={() => setHeatmapMarket(m)}
                   >
                     {m}
@@ -221,47 +231,42 @@ export function OverviewProfessionalPage() {
               </div>
             </div>
 
-            <TradingViewHeatmap market={heatmapMarket} height={590} />
+            {heatmapMarket === "INDIA" ? <IndianCanvasHeatmap height={700} /> : <TradingViewHeatmap market="US" height={700} />}
           </div>
         </section>
 
-        <section className="overview-pro-row bottom">
-          <div className="overview-panel stories">
-            <div className="overview-panel-title">Top Stories</div>
-            <div className="stories-list">
+        <section className="grid gap-3 xl:grid-cols-[1.1fr_2.3fr]">
+          <div className={`rounded-xl border p-2.5 ${isLight ? "border-[#d5deea] bg-white" : "border-[#242c38] bg-[#0f141c]"}`}>
+            <div className={`mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.3rem] ${isLight ? "text-[#0f172a]" : "text-[#f3f6fb]"}`}>Top Stories</div>
+            <div className={`overflow-hidden rounded-xl border ${isLight ? "border-[#d8e0eb]" : "border-[#252d39]"}`}>
               {topStories.map((story) => (
-                <div key={story} className="story-row">{story}</div>
+                <div key={story} className={`border-b px-2.5 py-2.5 leading-[1.45] last:border-b-0 ${isLight ? "border-[#e2e8f0] text-[#475569]" : "border-[#222b36] text-[#c4d1e4]"}`}>{story}</div>
               ))}
             </div>
           </div>
 
-          <div className="overview-panel table">
-            <div className="overview-panel-title">{sector.toUpperCase()} Quotes</div>
-            <div className="overview-table-wrap">
-              <table className="overview-table">
+          <div className={`rounded-xl border p-2.5 ${isLight ? "border-[#d5deea] bg-white" : "border-[#242c38] bg-[#0f141c]"}`}>
+            <div className={`mb-2.5 font-['Space_Grotesk',sans-serif] text-[1.3rem] ${isLight ? "text-[#0f172a]" : "text-[#f3f6fb]"}`}>{sector.toUpperCase()} Quotes</div>
+            <div className={`overflow-auto rounded-xl border ${isLight ? "border-[#d8e0eb]" : "border-[#252d39]"}`}>
+              <table className="min-w-[760px] w-full border-collapse">
                 <thead>
                   <tr>
-                    <th>Name</th>
-                    <th>Value</th>
-                    <th>Change</th>
-                    <th>Chg%</th>
-                    <th>Open</th>
-                    <th>High</th>
-                    <th>Low</th>
-                    <th>Prev</th>
+                    {["Name", "Value", "Change", "Chg%", "Open", "High", "Low", "Prev"].map((head) => (
+                      <th key={head} className={`sticky top-0 px-2.5 py-[9px] text-left text-[0.86rem] ${isLight ? "bg-[#f1f5f9] text-[#64748b]" : "bg-[#141b25] text-[#90a0b7]"}`}>{head}</th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
                   {quotes.map((q) => (
                     <tr key={`tbl-${q.symbol}`}>
-                      <td>{q.symbol} {q.name}</td>
-                      <td>{fmt(q.price)}</td>
-                      <td className={cls(q.change)}>{q.change >= 0 ? "+" : ""}{fmt(q.change)}</td>
-                      <td className={cls(q.pct)}>{q.pct >= 0 ? "+" : ""}{fmt(q.pct)}%</td>
-                      <td>{fmt(q.open)}</td>
-                      <td>{fmt(q.high)}</td>
-                      <td>{fmt(q.low)}</td>
-                      <td>{fmt(q.prev)}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0] text-[#334155]" : "border-[#222b36] text-[#d3deef]"}`}>{q.symbol} {q.name}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0] text-[#334155]" : "border-[#222b36] text-[#d3deef]"}`}>{fmt(q.price)}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0]" : "border-[#222b36]"} ${cls(q.change)}`}>{q.change >= 0 ? "+" : ""}{fmt(q.change)}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0]" : "border-[#222b36]"} ${cls(q.pct)}`}>{q.pct >= 0 ? "+" : ""}{fmt(q.pct)}%</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0] text-[#334155]" : "border-[#222b36] text-[#d3deef]"}`}>{fmt(q.open)}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0] text-[#334155]" : "border-[#222b36] text-[#d3deef]"}`}>{fmt(q.high)}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0] text-[#334155]" : "border-[#222b36] text-[#d3deef]"}`}>{fmt(q.low)}</td>
+                      <td className={`border-b px-2.5 py-[9px] text-[0.86rem] ${isLight ? "border-[#e2e8f0] text-[#334155]" : "border-[#222b36] text-[#d3deef]"}`}>{fmt(q.prev)}</td>
                     </tr>
                   ))}
                 </tbody>

@@ -1,0 +1,464 @@
+import requests
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, timezone
+
+# ==============================
+# CONFIG
+# ==============================
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "testing"
+
+EXCHANGE_MAP = {
+    "Q": {
+        "exchange_id": "XNAS",
+        "mic": "XNAS",
+        "name": "NASDAQ",
+        "full_name": "Nasdaq Stock Market",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_NASDAQ",
+    },
+    "N": {
+        "exchange_id": "XNYS",
+        "mic": "XNYS",
+        "name": "NYSE",
+        "full_name": "New York Stock Exchange",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_NYSE",
+    },
+    "A": {
+        "exchange_id": "XASE",
+        "mic": "XASE",
+        "name": "NYSE_AMERICAN",
+        "full_name": "NYSE American",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_NYSE_AMERICAN",
+    },
+    "P": {
+        "exchange_id": "ARCX",
+        "mic": "ARCX",
+        "name": "NYSE_ARCA",
+        "full_name": "NYSE Arca",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_NYSE_ARCA",
+    },
+    "Z": {
+        "exchange_id": "BATS",
+        "mic": "BATS",
+        "name": "CBOE",
+        "full_name": "Cboe BZX Exchange",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_CBOE",
+    },
+    "V": {
+        "exchange_id": "IEXG",
+        "mic": "IEXG",
+        "name": "IEX",
+        "full_name": "Investors Exchange",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_IEX",
+    },
+    "M": {
+        "exchange_id": "XMEM",
+        "mic": "XMEM",
+        "name": "MEMX",
+        "full_name": "Members Exchange",
+        "country": "US",
+        "timezone": "America/New_York",
+        "currency": "USD",
+        "segment_id": "US_MEMX",
+    },
+}
+
+NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/nasdaqlisted.txt"
+OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/otherlisted.txt"
+
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+
+instruments_col = db["instruments"]
+identifiers_col = db["instrument_identifiers"]
+exchanges_col = db["exchanges"]
+segments_col = db["segments"]
+us_isin_col = db["us_isin"]
+
+NOW = datetime.now(timezone.utc)
+
+# ==============================
+# HELPERS
+# ==============================
+
+def fetch_data(url: str):
+    res = requests.get(
+        url,
+        timeout=30,
+        headers={"User-Agent": "Mozilla/5.0"}
+    )
+    res.raise_for_status()
+    return res.text.splitlines()
+
+
+def normalize_symbol(symbol: str) -> str:
+    return (symbol or "").strip().upper()
+
+
+def make_listing_instrument_id(exchange_id: str, symbol: str) -> str:
+    return f"{exchange_id}:{symbol}"
+
+
+def classify_asset(name: str, etf_flag: str):
+    name_upper = (name or "").upper()
+
+    if etf_flag == "Y":
+        return "ETF"
+
+    EXCLUDE = [
+        "RIGHT", "UNIT", "WARRANT",
+        "ADR", "ADS", "DEPOSITARY", "DEPOSITORY",
+        "AMERICAN DEPOSITARY", "AMERICAN DEPOSITORY",
+        "TRUST",
+        "PREFERRED", "PREF",
+        "NOTE", "NOTES", "DEBENTURE", "BOND",
+        "ACQUISITION",
+    ]
+
+    for word in EXCLUDE:
+        if word in name_upper:
+            return None
+
+    return "Equity"
+
+
+def load_us_isin_map():
+    mapping = {}
+    cursor = us_isin_col.find(
+        {"isin": {"$exists": True, "$ne": None}},
+        {"instrument_id": 1, "isin": 1}
+    )
+
+    for doc in cursor:
+        listing_instrument_id = doc.get("instrument_id")
+        isin = doc.get("isin")
+        if listing_instrument_id and isin:
+            mapping[listing_instrument_id] = isin
+
+    print(f"✅ Loaded us_isin mappings: {len(mapping)}")
+    return mapping
+
+
+# ==============================
+# EXCHANGES / SEGMENTS
+# ==============================
+
+def upsert_exchanges():
+    ops = []
+    seen = set()
+
+    for ex in EXCHANGE_MAP.values():
+        if ex["exchange_id"] in seen:
+            continue
+        seen.add(ex["exchange_id"])
+
+        doc = {
+            "exchange_id": ex["exchange_id"],
+            "mic": ex["mic"],
+            "name": ex["name"],
+            "full_name": ex["full_name"],
+            "country": ex["country"],
+            "timezone": ex["timezone"],
+            "currency": ex["currency"],
+            "segments": [ex["segment_id"]],
+            "weekmask": "Mon Tue Wed Thu Fri",
+            "session_format": "HHMM-HHMM",
+            "active": True,
+            "sessions": {
+                "regular": "0930-1600",
+                "pre": "0400-0930",
+                "post": "1600-2000"
+            }
+        }
+
+        ops.append(
+            UpdateOne(
+                {"exchange_id": doc["exchange_id"]},
+                {
+                    "$set": {**doc, "updated_at": NOW},
+                    "$setOnInsert": {"created_at": NOW}
+                },
+                upsert=True
+            )
+        )
+
+    if ops:
+        exchanges_col.bulk_write(ops, ordered=False)
+        print(f"✅ Exchanges Upserted: {len(ops)}")
+
+
+def upsert_segments():
+    ops = []
+    seen = set()
+
+    for ex in EXCHANGE_MAP.values():
+        segment_id = ex["segment_id"]
+        if segment_id in seen:
+            continue
+        seen.add(segment_id)
+
+        seg = {
+            "segment_id": segment_id,
+            "exchange": ex["exchange_id"],
+            "type": "equity"
+        }
+
+        ops.append(
+            UpdateOne(
+                {"segment_id": seg["segment_id"]},
+                {
+                    "$set": {**seg, "updated_at": NOW},
+                    "$setOnInsert": {"created_at": NOW}
+                },
+                upsert=True
+            )
+        )
+
+    if ops:
+        segments_col.bulk_write(ops, ordered=False)
+        print(f"✅ Segments Upserted: {len(ops)}")
+
+
+# ==============================
+# SOURCE FETCH
+# ==============================
+
+def fetch_nasdaq_listed():
+    lines = fetch_data(NASDAQ_LISTED_URL)
+    assets = []
+    ex = EXCHANGE_MAP["Q"]
+
+    for line in lines[1:]:
+        parts = line.split("|")
+        if not parts:
+            continue
+        if parts[0].startswith("File Creation Time"):
+            break
+        if len(parts) < 8:
+            continue
+
+        symbol = normalize_symbol(parts[0])
+        name = parts[1].strip()
+        etf_flag = parts[6].strip()
+
+        if not symbol or not name:
+            continue
+
+        asset_class = classify_asset(name, etf_flag)
+        if asset_class is None:
+            continue
+
+        listing_instrument_id = make_listing_instrument_id(ex["exchange_id"], symbol)
+
+        assets.append({
+            "listing_instrument_id": listing_instrument_id,
+            "symbol": symbol,
+            "name": name,
+            "asset_class": asset_class,
+            "security_type": asset_class,
+            "country": "US",
+            "market": "US",
+            "active": True,
+            "exchange": ex["exchange_id"],
+            "segment": ex["segment_id"],
+            "trading_symbol": f'{ex["segment_id"]}:{symbol}',
+        })
+
+    print(f"✅ NASDAQ Listed: {len(assets)}")
+    return assets
+
+
+def fetch_other_listed():
+    lines = fetch_data(OTHER_LISTED_URL)
+    assets = []
+
+    for line in lines[1:]:
+        parts = line.split("|")
+        if not parts:
+            continue
+        if parts[0].startswith("File Creation Time"):
+            break
+        if len(parts) < 8:
+            continue
+
+        act_symbol = normalize_symbol(parts[0])
+        name = parts[1].strip()
+        exchange_code = parts[2].strip()
+        cqs_symbol = normalize_symbol(parts[3])
+        etf_flag = parts[4].strip()
+        nasdaq_symbol = normalize_symbol(parts[7])
+
+        if exchange_code not in EXCHANGE_MAP:
+            continue
+
+        symbol = cqs_symbol or act_symbol or nasdaq_symbol
+        if not symbol or not name:
+            continue
+
+        asset_class = classify_asset(name, etf_flag)
+        if asset_class is None:
+            continue
+
+        ex = EXCHANGE_MAP[exchange_code]
+        listing_instrument_id = make_listing_instrument_id(ex["exchange_id"], symbol)
+
+        assets.append({
+            "listing_instrument_id": listing_instrument_id,
+            "symbol": symbol,
+            "name": name,
+            "asset_class": asset_class,
+            "security_type": asset_class,
+            "country": "US",
+            "market": "US",
+            "active": True,
+            "exchange": ex["exchange_id"],
+            "segment": ex["segment_id"],
+            "trading_symbol": f'{ex["segment_id"]}:{symbol}',
+        })
+
+    print(f"✅ OTHER Listed: {len(assets)}")
+    return assets
+
+
+# ==============================
+# MAIN
+# ==============================
+
+def main():
+    upsert_exchanges()
+    upsert_segments()
+
+    isin_map = load_us_isin_map()
+
+    all_data = fetch_nasdaq_listed() + fetch_other_listed()
+
+    instrument_map = {}
+    identifier_map = {}
+
+    for item in all_data:
+        listing_instrument_id = item["listing_instrument_id"]
+        canonical_instrument_id = isin_map.get(listing_instrument_id)
+
+        if not canonical_instrument_id:
+            continue
+
+        if canonical_instrument_id not in instrument_map:
+            instrument_map[canonical_instrument_id] = {
+                "_id": canonical_instrument_id,
+                "instrument_id": canonical_instrument_id,
+                "active": item["active"],
+                "asset_class": item["asset_class"],
+                "country": item["country"],
+                "market": item["market"],
+                "name": item["name"],
+                "security_type": item["security_type"],
+                "symbol": item["symbol"],
+                "created_at": NOW,
+                "updated_at": NOW,
+            }
+
+        if canonical_instrument_id not in identifier_map:
+            identifier_map[canonical_instrument_id] = {
+                "_id": canonical_instrument_id,
+                "instrument_id": canonical_instrument_id,
+                "isin": canonical_instrument_id,
+                "listings": [],
+                "name": item["name"],
+                "updated_at": NOW,
+            }
+
+        listing = {
+            "exchange": item["exchange"],
+            "segment": item["segment"],
+            "symbol": item["symbol"],
+            "trading_symbol": item["trading_symbol"],
+            "active": item["active"],
+        }
+
+        existing_listings = identifier_map[canonical_instrument_id]["listings"]
+        already_exists = any(
+            old["exchange"] == listing["exchange"] and old["symbol"] == listing["symbol"]
+            for old in existing_listings
+        )
+
+        if not already_exists:
+            existing_listings.append(listing)
+
+    instrument_ops = [
+        UpdateOne(
+            {"_id": doc["_id"]},
+            {
+                "$setOnInsert": {
+                    "_id": doc["_id"],
+                    "instrument_id": doc["instrument_id"],
+                    "created_at": doc["created_at"],
+                },
+                "$set": {
+                    "active": doc["active"],
+                    "asset_class": doc["asset_class"],
+                    "country": doc["country"],
+                    "market": doc["market"],
+                    "name": doc["name"],
+                    "security_type": doc["security_type"],
+                    "symbol": doc["symbol"],
+                    "updated_at": doc["updated_at"],
+                }
+            },
+            upsert=True
+        )
+        for doc in instrument_map.values()
+    ]
+
+    if instrument_ops:
+        instruments_col.bulk_write(instrument_ops, ordered=False)
+        print(f"✅ Instruments Written: {len(instrument_ops)}")
+
+    identifier_ops = [
+        UpdateOne(
+            {"_id": doc["_id"]},
+            {
+                "$set": {
+                    "instrument_id": doc["instrument_id"],
+                    "isin": doc["isin"],
+                    "listings": doc["listings"],
+                    "name": doc["name"],
+                    "updated_at": doc["updated_at"],
+                },
+                "$setOnInsert": {
+                    "created_at": NOW
+                }
+            },
+            upsert=True
+        )
+        for doc in identifier_map.values()
+    ]
+
+    if identifier_ops:
+        identifiers_col.bulk_write(identifier_ops, ordered=False)
+        print(f"✅ Instrument Identifiers Written: {len(identifier_ops)}")
+
+    print("🎉 DONE")
+
+
+if __name__ == "__main__":
+    print("🚀 Running US ISIN-based ingestion pipeline...")
+    main()

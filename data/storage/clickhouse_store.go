@@ -5,8 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -18,11 +22,15 @@ type ClickHouseRecordStore struct {
 	database  string
 	restTable string
 	client    *http.Client
+	username  string
+	password  string
 	tickReady sync.Map // table -> struct{}
 	tickInit  sync.Map // table -> *sync.Mutex
+	tickInitBlockedUntil sync.Map // table -> unix milli
 }
 
 type ClickHouseTick struct {
+	InstrumentID string  `json:"instrument_id"`
 	Symbol     string  `json:"symbol"`
 	Exchange   string  `json:"exchange"`
 	Source     string  `json:"source"`
@@ -35,10 +43,16 @@ type ClickHouseTick struct {
 	Size       float64 `json:"size"`
 	Bid        float64 `json:"bid"`
 	Ask        float64 `json:"ask"`
+	BidSize    float64 `json:"bid_size"`
+	AskSize    float64 `json:"ask_size"`
 	Quality    string  `json:"quality"`
 }
 
 func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseRecordStore {
+	return NewClickHouseRecordStoreWithAuth(endpoint, database, restTable, "", "")
+}
+
+func NewClickHouseRecordStoreWithAuth(endpoint, database, restTable, username, password string) *ClickHouseRecordStore {
 	if endpoint == "" {
 		endpoint = "http://localhost:8123"
 	}
@@ -48,11 +62,37 @@ func NewClickHouseRecordStore(endpoint, database, restTable string) *ClickHouseR
 	if restTable == "" {
 		restTable = "rest_data"
 	}
+	rawEndpoint := strings.TrimRight(endpoint, "/")
+	username = strings.TrimSpace(username)
+	password = strings.TrimSpace(password)
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USER"))
+	}
+	if username == "" {
+		username = strings.TrimSpace(os.Getenv("CLICKHOUSE_USERNAME"))
+	}
+	if password == "" {
+		password = strings.TrimSpace(os.Getenv("CLICKHOUSE_PASSWORD"))
+	}
+	if u, err := url.Parse(rawEndpoint); err == nil && u != nil {
+		if u.User != nil {
+			if username == "" {
+				username = u.User.Username()
+			}
+			if pw, ok := u.User.Password(); ok && password == "" {
+				password = pw
+			}
+			u.User = nil
+			rawEndpoint = strings.TrimRight(u.String(), "/")
+		}
+	}
 	return &ClickHouseRecordStore{
-		endpoint:  strings.TrimRight(endpoint, "/"),
+		endpoint:  rawEndpoint,
 		database:  database,
 		restTable: restTable,
 		client:    &http.Client{Timeout: 15 * time.Second},
+		username:  username,
+		password:  password,
 	}
 }
 
@@ -295,7 +335,7 @@ samples_state AggregateFunction(count, UInt64)
 PARTITION BY toDate(bucket)
 ORDER BY (exchange, symbol, bucket)
 SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.prices_daily (
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.daily_candles (
 instrument_id String CODEC(ZSTD(3)),
 exchange LowCardinality(String) CODEC(ZSTD(3)),
 currency LowCardinality(String) CODEC(ZSTD(3)),
@@ -314,7 +354,7 @@ ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 PARTITION BY toYYYYMM(d)
 ORDER BY (instrument_id, d, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.prices_intraday (
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.intraday_candles (
 instrument_id String CODEC(ZSTD(3)),
 exchange LowCardinality(String) CODEC(ZSTD(3)),
 currency LowCardinality(String) CODEC(ZSTD(3)),
@@ -421,15 +461,6 @@ earnings_momentum Float64 CODEC(ZSTD(3)),
 confidence Float64 CODEC(ZSTD(3)),
 earnings_edge Float64 CODEC(ZSTD(3)),
 earnings_drift Float64 CODEC(ZSTD(3)),
-ingested_at DateTime CODEC(Delta(4), ZSTD(3))
-) ENGINE = ReplacingMergeTree(ingested_at)
-ORDER BY (exchange, symbol)
-SETTINGS index_granularity = 8192`, c.database),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.latest_market_cap (
-exchange LowCardinality(String) CODEC(ZSTD(3)),
-currency LowCardinality(String) CODEC(ZSTD(3)),
-symbol String CODEC(ZSTD(3)),
-market_cap String CODEC(ZSTD(3)),
 ingested_at DateTime CODEC(Delta(4), ZSTD(3))
 ) ENGINE = ReplacingMergeTree(ingested_at)
 ORDER BY (exchange, symbol)
@@ -838,26 +869,7 @@ stddevSampState(price) AS price_std_state,
 countState() AS samples_state
 FROM %s.factor_timeseries
 GROUP BY exchange, currency, symbol, bucket`, c.database, c.database, c.database),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_prices_daily
-TO %s.prices_daily AS
-SELECT
-symbol AS instrument_id,
-exchange,
-currency,
-symbol,
-toDate(ts) AS d,
-toDecimal64(argMin(price, ts), 6) AS open,
-toDecimal64(max(price), 6) AS high,
-toDecimal64(min(price), 6) AS low,
-toDecimal64(argMax(price, ts), 6) AS close_price,
-CAST(NULL, 'Nullable(Decimal(18,6))') AS adjusted_close,
-toUInt64(0) AS volume,
-toUInt32(count()) AS trades_count,
-toDecimal64(avg(price), 6) AS vwap,
-now() AS ingested_at
-FROM %s.factor_timeseries
-WHERE price > 0
-GROUP BY exchange, currency, symbol, d`, c.database, c.database, c.database),
+		fmt.Sprintf(`DROP TABLE IF EXISTS %s.mv_daily_candles`, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_daily_returns
 TO %s.daily_returns AS
 SELECT
@@ -867,8 +879,8 @@ curr.symbol AS symbol,
 curr.d AS d,
 (curr.close_price / prev.close_price) - 1 AS r,
 now() AS ingested_at
-FROM %s.prices_daily AS curr
-ASOF LEFT JOIN %s.prices_daily AS prev
+FROM %s.daily_candles AS curr
+ASOF LEFT JOIN %s.daily_candles AS prev
 ON curr.exchange = prev.exchange AND curr.symbol = prev.symbol AND prev.d < curr.d
 WHERE prev.close_price > 0`, c.database, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_earnings_analytics
@@ -894,17 +906,6 @@ if(stddevSamp(surprise) > 0.0001, avg(surprise) / stddevSamp(surprise), 0) AS ea
 ) AS earnings_drift,
 now() AS ingested_at
 FROM %s.nasdaq_stock_earnings
-GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
-		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_latest_market_cap
-TO %s.latest_market_cap AS
-SELECT
-exchange,
-currency,
-symbol,
-argMax(market_cap, date) AS market_cap,
-now() AS ingested_at
-FROM %s.nasdaq_earnings_calendar
-WHERE market_cap != ''
 GROUP BY exchange, currency, symbol`, c.database, c.database, c.database),
 		fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_macro_features_daily
 TO %s.macro_features_daily AS
@@ -1784,12 +1785,20 @@ ADD INDEX IF NOT EXISTS idx_strategy_health_score decay_score TYPE minmax GRANUL
 ADD INDEX IF NOT EXISTS idx_strategy_health_updated updated_at TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nse
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_nasdaq
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
 MODIFY TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY`, c.database),
+		fmt.Sprintf(`ALTER TABLE IF EXISTS %s.ticks_other
+ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
 ADD INDEX IF NOT EXISTS idx_factor_name factor_name TYPE set(100) GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.factor_definitions
@@ -1849,9 +1858,9 @@ forward_return_5d,
 forward_return_21d
 ORDER BY (factor_name, date, factor_rank)
 )`, c.database),
-		fmt.Sprintf(`ALTER TABLE %s.prices_daily
+		fmt.Sprintf(`ALTER TABLE %s.daily_candles
 ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
-		fmt.Sprintf(`ALTER TABLE %s.prices_daily
+		fmt.Sprintf(`ALTER TABLE %s.daily_candles
 ADD INDEX IF NOT EXISTS idx_date d TYPE minmax GRANULARITY 4`, c.database),
 		fmt.Sprintf(`ALTER TABLE %s.daily_returns
 ADD INDEX IF NOT EXISTS idx_symbol symbol TYPE minmax GRANULARITY 4`, c.database),
@@ -1915,6 +1924,14 @@ ADD INDEX IF NOT EXISTS idx_identifier_sedol sedol TYPE tokenbf_v1(2048, 3, 0) G
 	for _, q := range optional {
 		_ = c.exec(ctx, q, nil)
 	}
+	for _, tickTable := range []string{"ticks", "ticks_nse", "ticks_nasdaq", "ticks_other"} {
+		if err := c.EnsureTickTable(ctx, tickTable); err != nil {
+			return err
+		}
+		if err := c.ensureCandleViewsFromTicks(ctx, tickTable); err != nil {
+			return err
+		}
+	}
 	_ = c.setupKafkaTickPipelineFromEnv(ctx)
 	return nil
 }
@@ -1925,6 +1942,8 @@ func (c *ClickHouseRecordStore) migrateFeatureStoreOrderKeyIfEnabled(ctx context
 	}
 	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
 		Endpoint:            c.endpoint,
+		Username:            c.username,
+		Password:            c.password,
 		RequestTimeout:      30 * time.Second,
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 4,
@@ -1998,6 +2017,20 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 	}
 
 	exchange, currency, symbol := normalizeRecordDimensions(record)
+	payloadValue := map[string]any{}
+	if len(record.Payload) > 0 {
+		var decoded any
+		if err := json.Unmarshal(record.Payload, &decoded); err == nil {
+			if obj, ok := decoded.(map[string]any); ok && obj != nil {
+				payloadValue = obj
+			} else {
+				// ClickHouse JSON column expects object-like payloads in this table.
+				payloadValue = map[string]any{"_value": decoded}
+			}
+		} else {
+			payloadValue = map[string]any{"_raw": string(record.Payload)}
+		}
+	}
 	row := map[string]any{
 		"provider":     record.Provider,
 		"category":     record.Category,
@@ -2005,9 +2038,10 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 		"exchange":     exchange,
 		"currency":     currency,
 		"symbol":       symbol,
-		"payload":      string(record.Payload),
+		"payload":      payloadValue,
 		"payload_hash": hashPayload(record.Payload),
-		"fetched_at":   record.Fetched.UTC().Format(time.RFC3339Nano),
+		"fetched_at":   record.Fetched.UTC().Format("2006-01-02 15:04:05"),
+		"updated_at":   time.Now().UTC().Format("2006-01-02 15:04:05"),
 	}
 
 	b, err := json.Marshal(row)
@@ -2020,6 +2054,10 @@ func (c *ClickHouseRecordStore) Save(ctx context.Context, record MarketDataRecor
 
 func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick ClickHouseTick) error {
 	tick.Symbol = strings.ToUpper(strings.TrimSpace(tick.Symbol))
+	tick.InstrumentID = strings.TrimSpace(tick.InstrumentID)
+	if tick.InstrumentID == "" {
+		tick.InstrumentID = tick.Symbol
+	}
 	tick.Exchange = strings.ToUpper(strings.TrimSpace(tick.Exchange))
 	tick.Source = strings.ToLower(strings.TrimSpace(tick.Source))
 	tick.Currency = strings.ToUpper(strings.TrimSpace(tick.Currency))
@@ -2029,8 +2067,40 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 	if tick.Currency == "" {
 		tick.Currency = defaultCurrencyFromSource(tick.Source)
 	}
+	if !isFiniteFloat64(tick.Price) || tick.Price < 0 {
+		tick.Price = 0
+	}
+	if !isFiniteFloat64(tick.Size) || tick.Size < 0 {
+		tick.Size = 0
+	}
+	if !isFiniteFloat64(tick.BidSize) || tick.BidSize < 0 {
+		tick.BidSize = 0
+	}
+	if !isFiniteFloat64(tick.AskSize) || tick.AskSize < 0 {
+		tick.AskSize = 0
+	}
+	// Keep bid/ask finite and positive to prevent legacy MV avgIf(...)->NaN->Decimal overflow.
+	if !isFiniteFloat64(tick.Bid) || tick.Bid <= 0 {
+		if tick.Price > 0 {
+			tick.Bid = tick.Price
+		} else {
+			tick.Bid = 0
+		}
+	}
+	if !isFiniteFloat64(tick.Ask) || tick.Ask <= 0 {
+		if tick.Bid > 0 {
+			tick.Ask = tick.Bid
+		} else if tick.Price > 0 {
+			tick.Ask = tick.Price
+		} else {
+			tick.Ask = 0
+		}
+	}
 	table = resolveTickTable(table, tick.Exchange)
 	if err := c.ensureTickTableOnce(ctx, table); err != nil {
+		if isClickHouseAuthError(err) || isTickInitCooldownError(err) {
+			return nil
+		}
 		return err
 	}
 	b, err := json.Marshal(tick)
@@ -2038,7 +2108,20 @@ func (c *ClickHouseRecordStore) SaveTick(ctx context.Context, table string, tick
 		return err
 	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", c.database, table)
-	return c.exec(ctx, query, append(b, '\n'))
+	if err := c.exec(ctx, query, append(b, '\n')); err != nil {
+		if isLegacyBidAskMVDecimalOverflow(err) {
+			if healErr := c.ensureCandleViewsFromTicks(ctx, table); healErr == nil {
+				if retryErr := c.exec(ctx, query, append(b, '\n')); retryErr == nil {
+					return nil
+				}
+			}
+		}
+		if isClickHouseAuthError(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func resolveTickTable(table, exchange string) string {
@@ -2154,6 +2237,15 @@ func normalizeRecordDimensions(record MarketDataRecord) (string, string, string)
 }
 
 func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table string) error {
+	if untilAny, ok := c.tickInitBlockedUntil.Load(table); ok {
+		if untilMs, okMs := untilAny.(int64); okMs && untilMs > 0 {
+			nowMs := time.Now().UTC().UnixMilli()
+			if nowMs < untilMs {
+				return &tickInitCooldownError{Table: table, UntilUnixMs: untilMs}
+			}
+			c.tickInitBlockedUntil.Delete(table)
+		}
+	}
 	if _, ok := c.tickReady.Load(table); ok {
 		return nil
 	}
@@ -2168,6 +2260,9 @@ func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table s
 	}
 
 	if err := c.EnsureTickTable(ctx, table); err != nil {
+		if isClickHouseAuthError(err) {
+			c.tickInitBlockedUntil.Store(table, time.Now().UTC().Add(5*time.Minute).UnixMilli())
+		}
 		return err
 	}
 
@@ -2177,6 +2272,7 @@ func (c *ClickHouseRecordStore) ensureTickTableOnce(ctx context.Context, table s
 
 func (c *ClickHouseRecordStore) EnsureTickTable(ctx context.Context, table string) error {
 	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+instrument_id String,
 symbol String,
 exchange LowCardinality(String),
 source LowCardinality(String),
@@ -2189,13 +2285,98 @@ price Float64,
 size Float64,
 bid Float64,
 ask Float64,
+bid_size Float64,
+ask_size Float64,
 quality String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(event_time, 1000)))
 ORDER BY (exchange, symbol, event_time, sequence)
 TTL toDateTime(intDiv(event_time, 1000)) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192`, c.database, table)
-	return c.exec(ctx, query, nil)
+	if err := c.exec(ctx, query, nil); err != nil {
+		return err
+	}
+	alters := []string{
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS instrument_id String AFTER symbol`, c.database, table),
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS bid_size Float64 AFTER ask`, c.database, table),
+		fmt.Sprintf(`ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS ask_size Float64 AFTER bid_size`, c.database, table),
+	}
+	for _, alter := range alters {
+		if err := c.exec(ctx, alter, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *ClickHouseRecordStore) ensureCandleViewsFromTicks(ctx context.Context, tickTable string) error {
+	sourceTable := strings.TrimSpace(tickTable)
+	if sourceTable == "" {
+		return nil
+	}
+	suffix := sanitizeTableSuffix(strings.ToLower(sourceTable))
+	dropIntraday := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_intraday_candles_1m", c.database, suffix)
+	if err := c.exec(ctx, dropIntraday, nil); err != nil {
+		return err
+	}
+	mvIntraday := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_intraday_candles_1m
+TO %s.intraday_candles AS
+SELECT
+	if(lengthUTF8(trim(BOTH ' ' FROM instrument_id)) = 0, symbol, instrument_id) AS instrument_id,
+	exchange,
+	currency,
+	symbol,
+	toStartOfMinute(toDateTime(intDiv(event_time, 1000))) AS bar_time,
+	'1m' AS interval,
+	toDecimal64(argMin(price, event_time), 6) AS open,
+	toDecimal64(max(price), 6) AS high,
+	toDecimal64(min(price), 6) AS low,
+	toDecimal64(argMax(price, event_time), 6) AS close,
+	toUInt64(sumIf(size, size > 0)) AS volume,
+	toUInt32(count()) AS trades_count,
+	toDecimal64(avgIf(price, price > 0), 6) AS vwap,
+	if(
+		isFinite(avgIf(bid, bid > 0)),
+		toDecimal64(avgIf(bid, bid > 0), 6),
+		CAST(NULL, 'Nullable(Decimal(18,6))')
+	) AS bid,
+	if(
+		isFinite(avgIf(ask, ask > 0)),
+		toDecimal64(avgIf(ask, ask > 0), 6),
+		CAST(NULL, 'Nullable(Decimal(18,6))')
+	) AS ask,
+	now() AS ingested_at
+FROM %s.%s
+WHERE price > 0
+GROUP BY instrument_id, exchange, currency, symbol, bar_time`, c.database, suffix, c.database, c.database, sourceTable)
+	if err := c.exec(ctx, mvIntraday, nil); err != nil {
+		return err
+	}
+	dropDaily := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_daily_candles", c.database, suffix)
+	if err := c.exec(ctx, dropDaily, nil); err != nil {
+		return err
+	}
+	mvDaily := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_daily_candles
+TO %s.daily_candles AS
+SELECT
+	if(lengthUTF8(trim(BOTH ' ' FROM instrument_id)) = 0, symbol, instrument_id) AS instrument_id,
+	exchange,
+	currency,
+	symbol,
+	toDate(toDateTime(intDiv(event_time, 1000))) AS d,
+	toDecimal64(argMin(price, event_time), 6) AS open,
+	toDecimal64(max(price), 6) AS high,
+	toDecimal64(min(price), 6) AS low,
+	toDecimal64(argMax(price, event_time), 6) AS close_price,
+	CAST(NULL, 'Nullable(Decimal(18,6))') AS adjusted_close,
+	toUInt64(sumIf(size, size > 0)) AS volume,
+	toUInt32(count()) AS trades_count,
+	toDecimal64(avgIf(price, price > 0), 6) AS vwap,
+	now() AS ingested_at
+FROM %s.%s
+WHERE price > 0
+GROUP BY instrument_id, exchange, currency, symbol, d`, c.database, suffix, c.database, c.database, sourceTable)
+	return c.exec(ctx, mvDaily, nil)
 }
 
 func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []byte) error {
@@ -2217,11 +2398,15 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.username) != "" {
+		req.SetBasicAuth(c.username, c.password)
+	}
 	if isGzipped {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
 	q := req.URL.Query()
 	q.Set("query", query)
+	q.Set("allow_experimental_json_type", "1")
 	req.URL.RawQuery = q.Encode()
 
 	resp, err := c.client.Do(req)
@@ -2230,7 +2415,13 @@ func (c *ClickHouseRecordStore) exec(ctx context.Context, query string, body []b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("clickhouse request failed status=%d query=%s", resp.StatusCode, query)
+		body, _ := io.ReadAll(resp.Body)
+		bodyText := strings.TrimSpace(string(body))
+		const maxBodyLen = 2048
+		if len(bodyText) > maxBodyLen {
+			bodyText = bodyText[:maxBodyLen]
+		}
+		return &clickHouseHTTPError{StatusCode: resp.StatusCode, Query: query, Body: bodyText}
 	}
 	return nil
 }
@@ -2247,8 +2438,9 @@ currency LowCardinality(String) CODEC(ZSTD(3)),
 symbol String CODEC(ZSTD(3)),
 payload JSON,
 payload_hash String CODEC(ZSTD(3)),
-fetched_at DateTime CODEC(Delta(4), ZSTD(3))
-) ENGINE = ReplacingMergeTree(fetched_at)
+fetched_at DateTime CODEC(Delta(4), ZSTD(3)),
+updated_at DateTime CODEC(Delta(4), ZSTD(3))
+) ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (provider, category, endpoint, exchange, symbol)
 SETTINGS index_granularity = 8192`, c.database, c.restTable)
 	if err := c.exec(ctx, jsonDDL, nil); err != nil {
@@ -2259,7 +2451,23 @@ SETTINGS index_granularity = 8192`, c.database, c.restTable)
 		return err
 	}
 	alterCurrency := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency LowCardinality(String) AFTER exchange", c.database, c.restTable)
-	return c.exec(ctx, alterCurrency, nil)
+	if err := c.exec(ctx, alterCurrency, nil); err != nil {
+		return err
+	}
+	alterUpdatedAt := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS updated_at DateTime AFTER fetched_at", c.database, c.restTable)
+	if err := c.exec(ctx, alterUpdatedAt, nil); err != nil {
+		return err
+	}
+	// Best-effort schema alignment for existing deployments that may still have legacy String types.
+	optional := []string{
+		fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN payload JSON", c.database, c.restTable),
+		fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN fetched_at DateTime", c.database, c.restTable),
+		fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN updated_at DateTime", c.database, c.restTable),
+	}
+	for _, q := range optional {
+		_ = c.exec(ctx, q, nil)
+	}
+	return nil
 }
 
 func (c *ClickHouseRecordStore) FetchFundamentalsProfile(ctx context.Context, symbol string) (map[string]any, bool, error) {
@@ -2272,6 +2480,8 @@ func (c *ClickHouseRecordStore) FetchFundamentalsProfile(ctx context.Context, sy
 	}
 	queryClient := NewClickHouseQueryClient(ClickHouseQueryClientConfig{
 		Endpoint:       c.endpoint,
+		Username:       c.username,
+		Password:       c.password,
 		RequestTimeout: 10 * time.Second,
 	})
 	query := fmt.Sprintf(`SELECT
@@ -2357,6 +2567,62 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	}
 }
 
+type clickHouseHTTPError struct {
+	StatusCode int
+	Query      string
+	Body       string
+}
+
+func (e *clickHouseHTTPError) Error() string {
+	if strings.TrimSpace(e.Body) == "" {
+		return fmt.Sprintf("clickhouse request failed status=%d query=%s", e.StatusCode, e.Query)
+	}
+	return fmt.Sprintf("clickhouse request failed status=%d query=%s body=%s", e.StatusCode, e.Query, e.Body)
+}
+
+func isClickHouseAuthError(err error) bool {
+	var httpErr *clickHouseHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+func isFiniteFloat64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func isLegacyBidAskMVDecimalOverflow(err error) bool {
+	var httpErr *clickHouseHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	body := strings.ToLower(strings.TrimSpace(httpErr.Body))
+	if body == "" {
+		return false
+	}
+	return strings.Contains(body, "decimal convert overflow") &&
+		strings.Contains(body, "cannot convert infinity or nan to decimal") &&
+		strings.Contains(body, "avgif(__table1.bid")
+}
+
+type tickInitCooldownError struct {
+	Table       string
+	UntilUnixMs int64
+}
+
+func (e *tickInitCooldownError) Error() string {
+	if e == nil {
+		return "clickhouse tick init cooldown active"
+	}
+	return fmt.Sprintf("clickhouse tick init cooldown active table=%s until=%s", strings.TrimSpace(e.Table), time.UnixMilli(e.UntilUnixMs).UTC().Format(time.RFC3339))
+}
+
+func isTickInitCooldownError(err error) bool {
+	var cdErr *tickInitCooldownError
+	return errors.As(err, &cdErr)
+}
+
 func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Context) error {
 	brokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
 	if brokers == "" {
@@ -2388,6 +2654,7 @@ func (c *ClickHouseRecordStore) setupKafkaTickPipelineFromEnv(ctx context.Contex
 	}
 
 	createKafkaTable := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.%s (
+instrument_id String,
 symbol String,
 exchange String,
 source String,
@@ -2400,6 +2667,8 @@ price Float64,
 size Float64,
 bid Float64,
 ask Float64,
+bid_size Float64,
+ask_size Float64,
 quality String
 ) ENGINE = Kafka
 SETTINGS
@@ -2412,12 +2681,24 @@ SETTINGS
 	if err := c.exec(ctx, createKafkaTable, nil); err != nil {
 		return err
 	}
+	alterKafkaInstrumentID := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS instrument_id String FIRST", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaInstrumentID, nil); err != nil {
+		return err
+	}
 	alterKafkaExchange := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS exchange String AFTER symbol", c.database, kafkaTable)
 	if err := c.exec(ctx, alterKafkaExchange, nil); err != nil {
 		return err
 	}
 	alterKafka := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS currency String AFTER source", c.database, kafkaTable)
 	if err := c.exec(ctx, alterKafka, nil); err != nil {
+		return err
+	}
+	alterKafkaBidSize := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS bid_size Float64 AFTER ask", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaBidSize, nil); err != nil {
+		return err
+	}
+	alterKafkaAskSize := fmt.Sprintf("ALTER TABLE %s.%s ADD COLUMN IF NOT EXISTS ask_size Float64 AFTER bid_size", c.database, kafkaTable)
+	if err := c.exec(ctx, alterKafkaAskSize, nil); err != nil {
 		return err
 	}
 
@@ -2433,7 +2714,7 @@ SETTINGS
 		mvNSE := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
-symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+instrument_id, symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, bid_size, ask_size, quality
 FROM %s.%s
 WHERE upperUTF8(exchange) IN ('NSE', 'BSE', 'XNSE', 'XBOM')`, c.database, kafkaTable, nseTable, c.database, nseTable, c.database, kafkaTable)
 		dropMvNSE := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, nseTable)
@@ -2443,10 +2724,13 @@ WHERE upperUTF8(exchange) IN ('NSE', 'BSE', 'XNSE', 'XBOM')`, c.database, kafkaT
 		if err := c.exec(ctx, mvNSE, nil); err != nil {
 			return err
 		}
+		if err := c.ensureCandleViewsFromTicks(ctx, nseTable); err != nil {
+			return err
+		}
 		mvUS := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
-symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+instrument_id, symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, bid_size, ask_size, quality
 FROM %s.%s
 WHERE upperUTF8(exchange) IN ('NASDAQ', 'NYSE', 'AMEX', 'ARCA', 'XNAS', 'XNYS', 'XASE', 'ARCX')`, c.database, kafkaTable, nasdaqTable, c.database, nasdaqTable, c.database, kafkaTable)
 		dropMvUS := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, nasdaqTable)
@@ -2456,17 +2740,23 @@ WHERE upperUTF8(exchange) IN ('NASDAQ', 'NYSE', 'AMEX', 'ARCA', 'XNAS', 'XNYS', 
 		if err := c.exec(ctx, mvUS, nil); err != nil {
 			return err
 		}
+		if err := c.ensureCandleViewsFromTicks(ctx, nasdaqTable); err != nil {
+			return err
+		}
 		mvOther := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
-symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, quality
+instrument_id, symbol, exchange, source, currency, event_type, event_time, ingest_time, sequence, price, size, bid, ask, bid_size, ask_size, quality
 FROM %s.%s
 WHERE upperUTF8(exchange) NOT IN ('NSE', 'BSE', 'XNSE', 'XBOM', 'NASDAQ', 'NYSE', 'AMEX', 'ARCA', 'XNAS', 'XNYS', 'XASE', 'ARCX')`, c.database, kafkaTable, otherTable, c.database, otherTable, c.database, kafkaTable)
 		dropMvOther := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, otherTable)
 		if err := c.exec(ctx, dropMvOther, nil); err != nil {
 			return err
 		}
-		return c.exec(ctx, mvOther, nil)
+		if err := c.exec(ctx, mvOther, nil); err != nil {
+			return err
+		}
+		return c.ensureCandleViewsFromTicks(ctx, otherTable)
 	}
 
 	if err := c.EnsureTickTable(ctx, targetTable); err != nil {
@@ -2475,6 +2765,7 @@ WHERE upperUTF8(exchange) NOT IN ('NSE', 'BSE', 'XNSE', 'XBOM', 'NASDAQ', 'NYSE'
 	createMV := fmt.Sprintf(`CREATE MATERIALIZED VIEW IF NOT EXISTS %s.mv_%s_to_%s
 TO %s.%s AS
 SELECT
+instrument_id,
 symbol,
 exchange,
 source,
@@ -2487,11 +2778,17 @@ price,
 size,
 bid,
 ask,
+bid_size,
+ask_size,
 quality
 FROM %s.%s`, c.database, kafkaTable, targetTable, c.database, targetTable, c.database, kafkaTable)
 	dropMv := fmt.Sprintf("DROP TABLE IF EXISTS %s.mv_%s_to_%s", c.database, kafkaTable, targetTable)
 	if err := c.exec(ctx, dropMv, nil); err != nil {
 		return err
 	}
-	return c.exec(ctx, createMV, nil)
+	if err := c.exec(ctx, createMV, nil); err != nil {
+		return err
+	}
+	return c.ensureCandleViewsFromTicks(ctx, targetTable)
 }
+

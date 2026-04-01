@@ -1,0 +1,302 @@
+import requests
+import boto3
+import time
+import hashlib
+import threading
+from pymongo import MongoClient
+from botocore.client import Config
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# ================= CONFIG =================
+
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "production"
+COLLECTION = "instruments"
+
+R2_ACCOUNT_ID = "7a2f9de559ccb68ba8ca0eab954ff17c"
+R2_ACCESS_KEY = "56d5df7a5552868d72805018578024f8"
+R2_SECRET_KEY = "1bde9d877435fd9daa21eec77e31ef74743f2b3b8a0a0ae7d1fd8dac1eb03278"
+R2_BUCKET = "logos"
+
+R2_ACCOUNT_ID = "7a2f9de559ccb68ba8ca0eab954ff17c"
+R2_BUCKET = "logos"
+R2_ACCESS_KEY = "56d5df7a5552868d72805018578024f8"
+R2_SECRET_KEY = "1bde9d877435fd9daa21eec77e31ef74743f2b3b8a0a0ae7d1fd8dac1eb03278"
+
+CLIENT_ID = "1idL738w7mnPlddEovV"
+
+R2_BASE_URL = f"https://{R2_BUCKET}.{R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+BATCH_SIZE = 30
+MAX_WORKERS = 4
+RETRIES = 3
+BASE_RATE = 0.5
+
+PROGRESS_FILE = "progress.txt"
+
+# ==========================================
+
+mongo = MongoClient(MONGO_URI)
+collection = mongo[DB_NAME][COLLECTION]
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
+    aws_access_key_id=R2_ACCESS_KEY,
+    aws_secret_access_key=R2_SECRET_KEY,
+    config=Config(signature_version="s3v4"),
+)
+
+session = requests.Session()
+
+# ==========================================
+# RATE LIMIT
+
+dynamic_rate = BASE_RATE
+last_request_time = 0
+rate_lock = threading.Lock()
+
+def adjust_rate(on_429=False):
+    global dynamic_rate
+    with rate_lock:
+        if on_429:
+            dynamic_rate = max(0.2, dynamic_rate * 0.7)
+        else:
+            dynamic_rate = min(BASE_RATE, dynamic_rate * 1.05)
+
+def rate_limited():
+    global last_request_time
+    with rate_lock:
+        now = time.time()
+        wait = max(0, (1 / dynamic_rate) - (now - last_request_time))
+        if wait > 0:
+            time.sleep(wait)
+        last_request_time = time.time()
+
+# ==========================================
+# PROGRESS
+
+def get_last_processed():
+    try:
+        with open(PROGRESS_FILE, "r") as f:
+            return f.read().strip()
+    except:
+        return None
+
+def save_last_processed(isin):
+    with open(PROGRESS_FILE, "w") as f:
+        f.write(isin)
+
+# ==========================================
+
+def get_hash(content):
+    return hashlib.sha256(content).hexdigest()
+
+# ==========================================
+
+def fetch_logo(isin, theme="light", fmt="svg"):
+    url = f"https://cdn.brandfetch.io/isin/{isin}/w/400/h/400?c={CLIENT_ID}&theme={theme}&format={fmt}"
+
+    for attempt in range(RETRIES):
+        try:
+            rate_limited()
+            res = session.get(url, timeout=8)
+
+            if res.status_code == 200:
+                adjust_rate(False)
+                return res.content, res.headers.get("Content-Type", "")
+
+            elif res.status_code == 429:
+                print(f"⏳ 429 → slowing down ({isin})")
+                adjust_rate(True)
+                time.sleep(2 * (attempt + 1))
+
+            else:
+                print(f"⚠️ {isin} → {res.status_code}")
+
+        except Exception as e:
+            print(f"❌ Error {isin}: {e}")
+            time.sleep(0.5)
+
+    return None, None
+
+# ==========================================
+
+def upload_to_r2(content, key, content_type):
+    s3.put_object(
+        Bucket=R2_BUCKET,
+        Key=key,
+        Body=content,
+        ContentType=content_type,
+        CacheControl="public, max-age=31536000, immutable"
+    )
+
+    url = f"{R2_BASE_URL}/{key}"
+    print(f"✅ Uploaded → {url}")
+    return url
+
+def r2_exists(key):
+    try:
+        s3.head_object(Bucket=R2_BUCKET, Key=key)
+        return True
+    except:
+        return False
+
+# ==========================================
+
+def logo_exists(instrument_id):
+    for fmt in ["svg", "png"]:
+        if not (
+            r2_exists(f"{instrument_id}/symbol_shared.{fmt}") or
+            (r2_exists(f"{instrument_id}/symbol_light.{fmt}") and
+             r2_exists(f"{instrument_id}/symbol_dark.{fmt}"))
+        ):
+            return False
+    return True
+
+# ==========================================
+
+def process_instrument(inst):
+    instrument_id = inst.get("instrument_id")
+
+    if not instrument_id:
+        return False
+
+    print(f"🔄 Processing: {instrument_id}")
+
+    try:
+        for fmt in ["svg", "png"]:
+            light_key = f"{instrument_id}/symbol_light.{fmt}"
+            dark_key = f"{instrument_id}/symbol_dark.{fmt}"
+            shared_key = f"{instrument_id}/symbol_shared.{fmt}"
+
+            if r2_exists(shared_key):
+                continue
+            if r2_exists(light_key) and r2_exists(dark_key):
+                continue
+
+            theme_data = {}
+
+            for theme in ["light", "dark"]:
+                content, content_type = fetch_logo(instrument_id, theme, fmt)
+
+                if not content:
+                    theme_data[theme] = None
+                    continue
+
+                theme_data[theme] = {
+                    "content": content,
+                    "hash": get_hash(content),
+                    "content_type": content_type or f"image/{fmt}"
+                }
+
+            light = theme_data.get("light")
+            dark = theme_data.get("dark")
+
+            if light and dark and light["hash"] == dark["hash"]:
+                if not r2_exists(shared_key):
+                    upload_to_r2(light["content"], shared_key, light["content_type"])
+            else:
+                for theme in ["light", "dark"]:
+                    data = theme_data.get(theme)
+                    if not data:
+                        continue
+
+                    key = f"{instrument_id}/symbol_{theme}.{fmt}"
+
+                    if not r2_exists(key):
+                        upload_to_r2(data["content"], key, data["content_type"])
+
+        return True
+
+    except Exception as e:
+        print(f"❌ Error {instrument_id}: {e}")
+        return False
+
+# ==========================================
+
+def process_batch(batch):
+    success = 0
+    failed = 0
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [executor.submit(process_instrument, inst) for inst in batch]
+
+        for f in as_completed(futures):
+            if f.result():
+                success += 1
+            else:
+                failed += 1
+
+    return success, failed
+
+# ==========================================
+
+def calculate_coverage():
+    total = collection.count_documents({"instrument_id": {"$exists": True}})
+    done = 0
+
+    for inst in collection.find({}, {"instrument_id": 1}):
+        if logo_exists(inst["instrument_id"]):
+            done += 1
+
+    percent = (done / total * 100) if total else 0
+    return total, done, round(percent, 2)
+
+# ==========================================
+
+def run():
+    print("📡 Fetching instruments from DB...")
+
+    total_all = collection.count_documents({"instrument_id": {"$exists": True}})
+    print(f"📊 Total instruments: {total_all}")
+
+    last = get_last_processed()
+
+    if last:
+        print(f"⏳ Resume from: {last}")
+    else:
+        print("🚀 Starting fresh")
+
+    total, done, percent = calculate_coverage()
+    print(f"📊 Coverage: {done}/{total} ({percent}%)\n")
+
+    cursor = collection.find({}, {"instrument_id": 1}).sort("_id", 1)
+
+    batch = []
+    started = False if last else True
+
+    for inst in cursor:
+        isin = inst["instrument_id"]
+
+        if not started:
+            if isin == last:
+                started = True
+            continue
+
+        if logo_exists(isin):
+            print(f"⏭️ Skipped: {isin}")
+            save_last_processed(isin)
+            continue
+
+        batch.append(inst)
+
+        if len(batch) == BATCH_SIZE:
+            print(f"📦 Processing batch ({BATCH_SIZE})...\n")
+
+            s, f = process_batch(batch)
+
+            save_last_processed(batch[-1]["instrument_id"])
+
+            print(f"📦 Done → Success: {s}, Failed: {f}")
+            print(f"⚡ Rate: {round(dynamic_rate,2)} req/sec\n")
+
+            break
+
+    print("🎉 Run completed\n")
+
+# ==========================================
+
+if __name__ == "__main__":
+    run()

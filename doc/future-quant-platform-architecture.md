@@ -46,8 +46,8 @@ Purpose:
 - standardize market data dimensions (`exchange`, `currency`, `symbol`)
 
 Current tables/components:
-- `prices_intraday`
-- `prices_daily`
+- `intraday_candles`
+- `daily_candles`
 - `daily_returns`
 - universal master: `instruments`, `instrument_identifiers`, `fundamentals`
 - bar ingest from normalized market events
@@ -136,16 +136,16 @@ Ingestor
   - raw events -> Kafka `market.<source>.raw`
   - normalized events -> Kafka `market.<source>.trades|quotes|bars|meta`
   - normalization rejects -> Kafka `market.<source>.invalid`
-  - snapshot poller -> Kafka `market.<source>.snapshot`
+  - snapshot poller -> Kafka `market.<source>.snapshots`
                 |
                 v
 Kafka Market Processor
-  - consumes trades/quotes/bars/meta/snapshot
+  - consumes trades/quotes/bars/meta/snapshots
   - decode/validation/sink failures -> `market.<source>.invalid`
                 |
                 +--> MarketStateEngine -> WS clients (`/v1/ws/market/stream`)
                 +--> Redis latest cache
-                +--> Postgres bars (`prices_intraday`, `prices_daily`)
+                +--> Postgres bars (`intraday_candles`, `daily_candles`)
                 `--> ClickHouse stream sink
                 |
                 v
@@ -174,7 +174,7 @@ ClickHouse Query Serving
 - Raw:
   - `rest_data`
 - Market normalized:
-  - `prices_intraday` + `prices_daily` + `daily_returns`, universal master (`instruments`, `instrument_identifiers`, `fundamentals`)
+  - `intraday_candles` + `daily_candles` + `daily_returns`, universal master (`instruments`, `instrument_identifiers`, `fundamentals`)
 - Features:
   - `factor_timeseries`, `asset_factors_daily`, `macro_features_daily`, `macro_signals_daily`
 - Factors/ranks:
@@ -205,7 +205,7 @@ Data Sources (Alpaca websocket, NSE poll, SEC, Economic, REST connectors)
 L0 Raw Data (`rest_data`, Kafka `market.<source>.raw`)
                 |
                 v
-L1 Normalized Market Data (Kafka normalized channels, prices_intraday, prices_daily, daily_returns, instruments, instrument_identifiers, fundamentals)
+L1 Normalized Market Data (Kafka normalized channels, intraday_candles, daily_candles, daily_returns, instruments, instrument_identifiers, fundamentals)
                 |
                 v
 L2 Feature Engineering (factor_timeseries, macro_features, asset_factors)
@@ -374,8 +374,8 @@ Purpose:
 - transform raw payloads into standardized market records
 
 Current implementation:
-- `prices_intraday`
-- `prices_daily`
+- `intraday_candles`
+- `daily_candles`
 - `daily_returns`
 - universal master: `instruments`, `instrument_identifiers`, `fundamentals`
 
@@ -455,7 +455,7 @@ Risk tasks:
                     |
                     v
          NORMALIZED MARKET DATA
-  prices_intraday | prices_daily | daily_returns
+  intraday_candles | daily_candles | daily_returns
                     |
                     v
           FEATURE ENGINEERING
@@ -650,4 +650,5 @@ Required controls:
 ### 12.9 Outcome
 
 With this layer, MarketLens moves from "manual strategy authoring + evaluation" to "automated strategy discovery + evaluation + registry-driven promotion", which is the core capability of a modern quant research platform.
+
 

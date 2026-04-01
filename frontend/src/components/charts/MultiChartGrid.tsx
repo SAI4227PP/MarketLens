@@ -41,8 +41,8 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
   const pieData = data.slice(0, 5).map((item) => ({ name: item.name, value: Math.abs(item.value) + 1 }));
 
   return (
-    <div className="grid">
-      <div className="col-6 panel">
+    <div className="grid grid-cols-12 gap-3.5">
+      <div className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-6">
         <h3>Area Trend</h3>
         <div style={{ width: "100%", height: 220 }}>
           <ResponsiveContainer>
@@ -57,7 +57,7 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
         </div>
       </div>
 
-      <div className="col-6 panel">
+      <div className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-6">
         <h3>Line Signal</h3>
         <div style={{ width: "100%", height: 220 }}>
           <ResponsiveContainer>
@@ -72,7 +72,7 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
         </div>
       </div>
 
-      <div className="col-4 panel">
+      <div className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-4">
         <h3>Bar Volume</h3>
         <div style={{ width: "100%", height: 220 }}>
           <ResponsiveContainer>
@@ -87,7 +87,7 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
         </div>
       </div>
 
-      <div className="col-4 panel">
+      <div className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-4">
         <h3>Pie Distribution</h3>
         <div style={{ width: "100%", height: 220 }}>
           <ResponsiveContainer>
@@ -104,7 +104,7 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
         </div>
       </div>
 
-      <div className="col-4 panel">
+      <div className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow) lg:col-span-4">
         <h3>Radar Profile</h3>
         <div style={{ width: "100%", height: 220 }}>
           <ResponsiveContainer>
@@ -118,7 +118,7 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
         </div>
       </div>
 
-      <div className="col-12 panel">
+      <div className="col-span-12 rounded-2xl border border-(--border) bg-(--panel) p-3.5 shadow-(--shadow)">
         <h3>Scatter Correlation</h3>
         <div style={{ width: "100%", height: 220 }}>
           <ResponsiveContainer>
@@ -135,3 +135,4 @@ export function MultiChartGrid({ data }: MultiChartGridProps) {
     </div>
   );
 }
+

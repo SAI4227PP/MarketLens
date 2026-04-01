@@ -1,17 +1,22 @@
 alpaca:
-  endpoint: "wss://stream.data.alpaca.markets/v2/iex"
+  stream_endpoint: "wss://stream.data.alpaca.markets/v2/iex"
   rest_endpoint: "https://data.alpaca.markets"
-  trading_endpoint: "https://api.alpaca.markets"
-  key_env: "ALPACA_API_KEY"
-  secret_env: "ALPACA_API_SECRET"
+  trading_rest_endpoint: "https://api.alpaca.markets"
+  key_env: "PKT5BQXWB2PMLPJHLYY2GRX2DD"
+  secret_env: "BrHBAt9sMwALRZqXSEWaHWxVuaCrLuXk4VEoEyYXmjXu"
   clickhouse_endpoint: "http://localhost:8123"
   clickhouse_database: "market_stream"
   clickhouse_ticks_table: "ticks"
-  max_symbols: 50
+  stream_channels:
+    - "trades"
+    - "quotes"
+  rest_requests_per_sec: 3
+  realtime_symbols: 30
+  snapshot_poll_interval: "15s"
+  universe_refresh_interval: "10m"
+  max_symbols: 10703
   symbol_mode: "all"
   symbols: []
+  include_symbols: []
   universe_filters:
-    exchanges: []
-    asset_classes:
-      - "us_equity"
     exclude_symbols: []

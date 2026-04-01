@@ -1,0 +1,492 @@
+import json
+import websocket
+import uuid
+import re
+from collections import defaultdict
+from datetime import datetime, timezone
+
+# ==============================
+# CONFIG
+# ==============================
+
+WS_URL = "wss://data.tradingview.com/socket.io/websocket"
+
+QUOTE_FIELDS = [
+    # identity
+    "short_name",
+    "pro_name",
+    "description",
+    "short_description",
+    "local_description",
+    "type",
+    "typespecs",
+    "exchange",
+    "listed_exchange",
+    "source_id",
+    "source2",
+    "provider_id",
+    "language",
+    "country_code",
+    "timezone",
+    "is_tradable",
+    "update_mode",
+
+    # currency / formatting
+    "currency",
+    "currency_code",
+    "currency_id",
+    "fundamental_currency_code",
+    "pricescale",
+    "minmov",
+    "minmove2",
+    "fractional",
+    "variable_tick_size",
+    "pointvalue",
+    "measure",
+
+    # identifiers
+    "isin",
+    "isin-displayed",
+    "cusip",
+    "figi",
+    "cfi_code",
+
+    # classification / company info
+    "sector",
+    "industry",
+    "ceo",
+    "founded",
+    "web_site_url",
+    "business_description",
+    "logo",
+    "logoid",
+
+    # earnings / financials / stats
+    "market_cap_calc",
+    "market_cap_basic",
+    "enterprise_value_current",
+    "total_revenue",
+    "earnings_per_share_basic_ttm",
+    "earnings_per_share_fq",
+    "earnings_per_share_forecast_next_fq",
+    "last_annual_eps",
+    "price_earnings",
+    "price_earnings_current",
+    "price_earnings_ttm",
+    "dividends_yield",
+    "dps_common_stock_prim_issue_fy",
+    "beta_1_year",
+    "net_margin_fy",
+    "recommendation_mark",
+    "total_shares_outstanding_current",
+    "total_shares_outstanding_calculated",
+    "average_volume",
+
+    # dates / ipo / earnings
+    "ipo_offer_date",
+    "earnings_release_date",
+    "earnings_release_next_date",
+    "has_ipo_data",
+    "has_ipo_details_visible",
+    "earnings_availability",
+    "financials_availability",
+    "dividends_availability",
+
+    # price stats
+    "all_time_high",
+    "all_time_high_day",
+    "all_time_low",
+    "all_time_low_day",
+    "price_52_week_high",
+    "price_52_week_low",
+    "price_percent_change_52_week",
+
+    # live quote
+    "rtc",
+    "rtc_time",
+    "rch",
+    "rchp",
+    "bid",
+    "bid_size",
+    "ask",
+    "ask_size",
+    "trade_loaded",
+
+    # misc
+    "session-display",
+    "subsession_id",
+    "subsessions",
+    "visible-plots-set",
+    "allowed_adjustment",
+]
+
+# ==============================
+# HELPERS
+# ==============================
+
+def extract_symbol(tv_url: str) -> str:
+    match = re.search(r"symbols\/([A-Z0-9_]+)-([A-Z0-9._-]+)", tv_url)
+    if not match:
+        raise ValueError("Invalid TradingView URL")
+    return f"{match.group(1)}:{match.group(2)}"
+
+
+def tv_frame_text(payload: str) -> str:
+    return f"~m~{len(payload)}~m~{payload}"
+
+
+def tv_frame_json(payload: dict) -> str:
+    body = json.dumps(payload, separators=(",", ":"))
+    return tv_frame_text(body)
+
+
+def parse_tv_frames(raw: str):
+    frames = []
+    i = 0
+    while i < len(raw):
+        if not raw.startswith("~m~", i):
+            break
+        i += 3
+        j = raw.find("~m~", i)
+        if j == -1:
+            break
+        try:
+            length = int(raw[i:j])
+        except ValueError:
+            break
+        i = j + 3
+        payload = raw[i:i + length]
+        frames.append(payload)
+        i += length
+    return frames
+
+
+def ts_to_iso(ts):
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def safe_get(d, *keys, default=None):
+    cur = d
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
+def normalize_symbol_key(tv_symbol_key: str) -> str:
+    """
+    Example:
+      '={"session":"extended","symbol":"NASDAQ:AAPL"}' -> 'NASDAQ:AAPL'
+      'NASDAQ:AAPL' -> 'NASDAQ:AAPL'
+    """
+    if not tv_symbol_key:
+        return tv_symbol_key
+
+    if tv_symbol_key.startswith('={'):
+        try:
+            obj = json.loads(tv_symbol_key[1:])
+            return obj.get("symbol", tv_symbol_key)
+        except Exception:
+            return tv_symbol_key
+
+    return tv_symbol_key
+
+
+def map_quote_to_clean(raw_values: dict, requested_symbol: str) -> dict:
+    figi_exchange = safe_get(raw_values, "figi", "exchange-level")
+    figi_country = safe_get(raw_values, "figi", "country-composite")
+
+    logo_obj = raw_values.get("logo") if isinstance(raw_values.get("logo"), dict) else {}
+    logo_id = raw_values.get("logoid") or logo_obj.get("logoid")
+
+    earnings_next_ts = raw_values.get("earnings_release_next_date")
+    earnings_last_ts = raw_values.get("earnings_release_date")
+    ipo_ts = raw_values.get("ipo_offer_date")
+
+    cleaned = {
+        "instrument_id": raw_values.get("pro_name") or requested_symbol,
+        "symbol": raw_values.get("short_name"),
+        "name": raw_values.get("description") or raw_values.get("short_description") or raw_values.get("local_description"),
+        "type": raw_values.get("type"),
+        "typespecs": raw_values.get("typespecs", []),
+
+        "listing_exchange": raw_values.get("listed_exchange"),
+        "quote_exchange": raw_values.get("exchange"),
+        "source_id": raw_values.get("source_id"),
+        "source_name": safe_get(raw_values, "source2", "name"),
+        "source_description": safe_get(raw_values, "source2", "description"),
+        "source_url": safe_get(raw_values, "source2", "url"),
+        "provider_id": raw_values.get("provider_id"),
+
+        "country_code": raw_values.get("country_code"),
+        "language": raw_values.get("language"),
+        "timezone": raw_values.get("timezone"),
+        "currency": raw_values.get("currency") or raw_values.get("currency_code"),
+        "currency_code": raw_values.get("currency_code"),
+        "currency_id": raw_values.get("currency_id"),
+        "fundamental_currency_code": raw_values.get("fundamental_currency_code"),
+
+        "isin": raw_values.get("isin") or raw_values.get("isin-displayed"),
+        "isin_displayed": raw_values.get("isin-displayed") or raw_values.get("isin"),
+        "cusip": raw_values.get("cusip"),
+        "figi_exchange_level": figi_exchange,
+        "figi_country_composite": figi_country,
+        "cfi_code": raw_values.get("cfi_code"),
+
+        "sector": raw_values.get("sector"),
+        "industry": raw_values.get("industry"),
+        "ceo": raw_values.get("ceo"),
+        "founded": raw_values.get("founded"),
+        "website": raw_values.get("web_site_url"),
+        "business_description": raw_values.get("business_description"),
+
+        "logo_id": logo_id,
+        "logo_style": logo_obj.get("style"),
+
+        "market_cap": raw_values.get("market_cap_calc") or raw_values.get("market_cap_basic"),
+        "market_cap_calc": raw_values.get("market_cap_calc"),
+        "market_cap_basic": raw_values.get("market_cap_basic"),
+        "enterprise_value": raw_values.get("enterprise_value_current"),
+        "total_revenue": raw_values.get("total_revenue"),
+        "eps_basic_ttm": raw_values.get("earnings_per_share_basic_ttm"),
+        "eps_fq": raw_values.get("earnings_per_share_fq"),
+        "eps_forecast_next_fq": raw_values.get("earnings_per_share_forecast_next_fq"),
+        "last_annual_eps": raw_values.get("last_annual_eps"),
+        "pe_ratio": raw_values.get("price_earnings") or raw_values.get("price_earnings_ttm"),
+        "pe_ratio_current": raw_values.get("price_earnings_current"),
+        "pe_ratio_ttm": raw_values.get("price_earnings_ttm"),
+        "dividend_yield": raw_values.get("dividends_yield"),
+        "dps_common_stock_fy": raw_values.get("dps_common_stock_prim_issue_fy"),
+        "beta_1y": raw_values.get("beta_1_year"),
+        "net_margin_fy": raw_values.get("net_margin_fy"),
+        "recommendation_mark": raw_values.get("recommendation_mark"),
+        "shares_outstanding_current": raw_values.get("total_shares_outstanding_current"),
+        "shares_outstanding_calculated": raw_values.get("total_shares_outstanding_calculated"),
+        "average_volume": raw_values.get("average_volume"),
+
+        "ipo_date_ts": ipo_ts,
+        "ipo_date": ts_to_iso(ipo_ts),
+        "earnings_release_date_ts": earnings_last_ts,
+        "earnings_release_date": ts_to_iso(earnings_last_ts),
+        "earnings_release_next_date_ts": earnings_next_ts,
+        "earnings_release_next_date": ts_to_iso(earnings_next_ts),
+
+        "has_ipo_data": raw_values.get("has_ipo_data"),
+        "has_ipo_details_visible": raw_values.get("has_ipo_details_visible"),
+        "earnings_availability": raw_values.get("earnings_availability"),
+        "financials_availability": raw_values.get("financials_availability"),
+        "dividends_availability": raw_values.get("dividends_availability"),
+
+        "all_time_high": raw_values.get("all_time_high"),
+        "all_time_high_day_ts": raw_values.get("all_time_high_day"),
+        "all_time_high_day": ts_to_iso(raw_values.get("all_time_high_day")),
+        "all_time_low": raw_values.get("all_time_low"),
+        "all_time_low_day_ts": raw_values.get("all_time_low_day"),
+        "all_time_low_day": ts_to_iso(raw_values.get("all_time_low_day")),
+        "week_52_high": raw_values.get("price_52_week_high"),
+        "week_52_low": raw_values.get("price_52_week_low"),
+        "week_52_change_percent": raw_values.get("price_percent_change_52_week"),
+
+        "last_price": raw_values.get("rtc"),
+        "last_price_time_ts": raw_values.get("rtc_time"),
+        "last_price_time": ts_to_iso(raw_values.get("rtc_time")),
+        "change": raw_values.get("rch"),
+        "change_percent": raw_values.get("rchp"),
+        "bid": raw_values.get("bid"),
+        "bid_size": raw_values.get("bid_size"),
+        "ask": raw_values.get("ask"),
+        "ask_size": raw_values.get("ask_size"),
+        "trade_loaded": raw_values.get("trade_loaded"),
+
+        "is_tradable": raw_values.get("is_tradable"),
+        "update_mode": raw_values.get("update_mode"),
+        "session_display": raw_values.get("session-display"),
+        "subsession_id": raw_values.get("subsession_id"),
+        "subsessions": raw_values.get("subsessions"),
+        "visible_plots_set": raw_values.get("visible-plots-set"),
+        "allowed_adjustment": raw_values.get("allowed_adjustment"),
+
+        "price_scale": raw_values.get("pricescale"),
+        "min_move": raw_values.get("minmov"),
+        "min_move2": raw_values.get("minmove2"),
+        "fractional": raw_values.get("fractional"),
+        "variable_tick_size": raw_values.get("variable_tick_size"),
+        "point_value": raw_values.get("pointvalue"),
+        "measure": raw_values.get("measure"),
+    }
+
+    return cleaned
+
+
+def parse_candles_from_timescale(msg: dict):
+    candles = []
+    try:
+        payload = msg["p"][1]
+        for series_data in payload.values():
+            if not isinstance(series_data, dict):
+                continue
+            bars = series_data.get("s", [])
+            for bar in bars:
+                values = bar.get("v", [])
+                if len(values) >= 6:
+                    candles.append({
+                        "timestamp": int(values[0]),
+                        "time": ts_to_iso(values[0]),
+                        "open": values[1],
+                        "high": values[2],
+                        "low": values[3],
+                        "close": values[4],
+                        "volume": values[5],
+                        "index": bar.get("i"),
+                    })
+    except Exception:
+        pass
+    return candles
+
+
+def parse_candles_from_du(msg: dict):
+    candles = []
+    try:
+        payload = msg["p"][1]
+        for series_name, series_data in payload.items():
+            if not isinstance(series_data, dict):
+                continue
+            bars = series_data.get("s", [])
+            for bar in bars:
+                values = bar.get("v", [])
+                if len(values) >= 6:
+                    candles.append({
+                        "timestamp": int(values[0]),
+                        "time": ts_to_iso(values[0]),
+                        "open": values[1],
+                        "high": values[2],
+                        "low": values[3],
+                        "close": values[4],
+                        "volume": values[5],
+                        "index": bar.get("i"),
+                        "series": series_name,
+                    })
+    except Exception:
+        pass
+    return candles
+
+
+# ==============================
+# MAIN
+# ==============================
+
+def run(tv_url: str):
+    requested_symbol = extract_symbol(tv_url)
+    print(f"🎯 Symbol: {requested_symbol}")
+
+    ws = websocket.create_connection(
+        WS_URL,
+        header=[
+            "Origin: https://www.tradingview.com",
+            "User-Agent: Mozilla/5.0",
+        ],
+        timeout=30,
+    )
+
+    qs = "qs_" + uuid.uuid4().hex[:12]
+    cs = "cs_" + uuid.uuid4().hex[:12]
+
+    raw_store = defaultdict(dict)
+    mapped_store = {}
+    candles = []
+
+    # quote session
+    ws.send(tv_frame_json({"m": "quote_create_session", "p": [qs]}))
+    ws.send(tv_frame_json({"m": "quote_set_fields", "p": [qs] + QUOTE_FIELDS}))
+    ws.send(tv_frame_json({"m": "quote_add_symbols", "p": [qs, requested_symbol]}))
+    ws.send(tv_frame_json({"m": "quote_fast_symbols", "p": [qs, requested_symbol]}))
+
+    # chart session
+    ws.send(tv_frame_json({"m": "chart_create_session", "p": [cs, ""]}))
+    ws.send(tv_frame_json({"m": "resolve_symbol", "p": [cs, "symbol_1", json.dumps({"symbol": requested_symbol, "session": "extended"})]}))
+    ws.send(tv_frame_json({"m": "create_series", "p": [cs, "s1", "s1", "symbol_1", "1", 100]}))
+
+    print("🚀 Streaming started...\n")
+
+    got_quote_completed = False
+    got_initial_chart = False
+
+    while True:
+        raw = ws.recv()
+
+        for payload in parse_tv_frames(raw):
+            if payload.startswith("~h~"):
+                ws.send(tv_frame_text(payload))
+                continue
+
+            try:
+                msg = json.loads(payload)
+            except Exception:
+                continue
+
+            m = msg.get("m")
+
+            if m == "qsd":
+                d = msg["p"][1]
+                incoming_key = d.get("n")
+                symbol_key = normalize_symbol_key(incoming_key)
+                values = d.get("v", {})
+
+                raw_store[symbol_key].update(values)
+                mapped_store[symbol_key] = map_quote_to_clean(raw_store[symbol_key], requested_symbol)
+
+                print(f"\n📊 RAW {symbol_key}")
+                print(json.dumps(raw_store[symbol_key], indent=2))
+
+                print(f"\n🧭 MAPPED {symbol_key}")
+                print(json.dumps(mapped_store[symbol_key], indent=2))
+
+            elif m == "du":
+                new_candles = parse_candles_from_du(msg)
+                if new_candles:
+                    candles.extend(new_candles)
+                    got_initial_chart = True
+                    print("\n📈 DU CANDLES")
+                    print(json.dumps(new_candles[:3], indent=2))
+
+            elif m == "timescale_update":
+                new_candles = parse_candles_from_timescale(msg)
+                if new_candles:
+                    candles.extend(new_candles)
+                    got_initial_chart = True
+                    print("\n📉 TIMESCALE CANDLES")
+                    print(json.dumps(new_candles[:3], indent=2))
+
+            elif m == "quote_completed":
+                completed_key = normalize_symbol_key(msg["p"][1])
+                got_quote_completed = completed_key == requested_symbol
+                print("\n✅ COMPLETE DATA")
+                print(json.dumps(mapped_store.get(requested_symbol, {}), indent=2))
+
+                if got_quote_completed and got_initial_chart:
+                    result = {
+                        "symbol": requested_symbol,
+                        "mapped_quote": mapped_store.get(requested_symbol, {}),
+                        "raw_quote": raw_store.get(requested_symbol, {}),
+                        "candles_1m": candles,
+                    }
+
+                    print("\n🎯 FINAL RESULT")
+                    print(json.dumps(result, indent=2))
+                    ws.close()
+                    return result
+
+
+# ==============================
+# RUN
+# ==============================
+
+if __name__ == "__main__":
+    url = "https://www.tradingview.com/symbols/NASDAQ-AAPL/"
+    run(url)
