@@ -4,9 +4,8 @@ import {
   decodeAppWSInboundFrame,
   encodeAppWSRequestFrame
 } from "@/lib/ws/protocol";
-import { deriveWsBase } from "@/lib/ws/base";
+import { buildAppCommandWsUrl } from "@/lib/ws/base";
 
-const APP_WS_URL = `${deriveWsBase()}/v1/ws/app`;
 const APP_WS_CONNECT_TIMEOUT_MS = 6000;
 const APP_WS_CONNECT_ATTEMPTS = 3;
 const APP_WS_RETRY_BASE_MS = 250;
@@ -30,11 +29,15 @@ type StreamHandler = (data: unknown) => void;
 export interface AppWSStreamSubscriptionOptions {
   stream?: string;
   provider?: string;
+  topic?: string;
+  index?: string;
 }
 
 type NormalizedStreamOptions = {
   stream: string;
   provider?: string;
+  topic?: string;
+  index?: string;
 };
 
 type StreamGroup = {
@@ -48,11 +51,13 @@ type StreamGroup = {
 function normalizeStreamOptions(options: AppWSStreamSubscriptionOptions): NormalizedStreamOptions {
   const stream = (options.stream ?? "ticks").trim().toLowerCase() || "ticks";
   const provider = options.provider?.trim().toLowerCase() || undefined;
-  return { stream, provider };
+  const topic = options.topic?.trim() || undefined;
+  const index = options.index?.trim() || undefined;
+  return { stream, provider, topic, index };
 }
 
 function streamGroupKey(options: NormalizedStreamOptions): string {
-  return `${options.stream}|${options.provider ?? ""}`;
+  return `${options.stream}|${options.provider ?? ""}|${options.topic ?? ""}|${options.index ?? ""}`;
 }
 
 class AppSocketClient {
@@ -70,6 +75,7 @@ class AppSocketClient {
   private invalidFrameCount = 0;
   private keepAlive = false;
   private idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeConnectUrl: string | null = null;
   private streamGroupsByKey = new Map<string, StreamGroup>();
   private streamGroupKeyBySubscriptionId = new Map<string, string>();
 
@@ -133,7 +139,7 @@ class AppSocketClient {
       if (this.hasActiveStreams()) return;
       if (this.pending.size > 0) return;
       this.keepAlive = false;
-      this.resetConnection();
+      this.resetConnection(false);
     }, APP_WS_IDLE_CLOSE_MS);
   }
 
@@ -166,7 +172,13 @@ class AppSocketClient {
     }
   }
 
-  private resetConnection() {
+  private resolveConnectUrl(): string {
+    if (this.activeConnectUrl) return this.activeConnectUrl;
+    this.activeConnectUrl = buildAppCommandWsUrl();
+    return this.activeConnectUrl;
+  }
+
+  private resetConnection(keepUrl = true) {
     this.stopHeartbeat();
     this.clearReconnectTimer();
     this.clearIdleCloseTimer();
@@ -175,6 +187,9 @@ class AppSocketClient {
     this.socket = null;
     this.connectingSocket = null;
     this.connectPromise = null;
+    if (!keepUrl) {
+      this.activeConnectUrl = null;
+    }
     for (const group of this.streamGroupsByKey.values()) {
       group.active = false;
     }
@@ -214,7 +229,7 @@ class AppSocketClient {
 
   private async connectOnce(): Promise<WebSocket> {
     return new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(APP_WS_URL);
+      const ws = new WebSocket(this.resolveConnectUrl());
       this.connectingSocket = ws;
 
       let settled = false;
@@ -441,7 +456,9 @@ class AppSocketClient {
           {
             subscription_id: group.subscriptionId,
             stream: group.options.stream,
-            ...(group.options.provider ? { provider: group.options.provider } : {})
+            ...(group.options.provider ? { provider: group.options.provider } : {}),
+            ...(group.options.topic ? { topic: group.options.topic } : {}),
+            ...(group.options.index ? { index: group.options.index } : {})
           },
           8000,
           false,
@@ -487,7 +504,9 @@ class AppSocketClient {
           {
             subscription_id: group.subscriptionId,
             stream: group.options.stream,
-            ...(group.options.provider ? { provider: group.options.provider } : {})
+            ...(group.options.provider ? { provider: group.options.provider } : {}),
+            ...(group.options.topic ? { topic: group.options.topic } : {}),
+            ...(group.options.index ? { index: group.options.index } : {})
           },
           10000,
           true,
@@ -543,7 +562,13 @@ class AppSocketClient {
   }
 }
 
-const appSocketClient = new AppSocketClient();
+type AppWSGlobal = typeof globalThis & {
+  __marketlensAppSocketClient__?: AppSocketClient;
+};
+
+const appWSGlobal = globalThis as AppWSGlobal;
+const appSocketClient = appWSGlobal.__marketlensAppSocketClient__ ?? new AppSocketClient();
+appWSGlobal.__marketlensAppSocketClient__ = appSocketClient;
 
 export async function appSocketRequest<T>(
   command: string,
@@ -560,3 +585,17 @@ export async function appSocketSubscribeMarketStream(
 ): Promise<() => void> {
   return appSocketClient.subscribeMarketStream(options, onData);
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+

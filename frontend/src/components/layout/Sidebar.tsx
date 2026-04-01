@@ -317,6 +317,7 @@ interface SearchItem {
   symbol: string;
   desc: string;
   instrumentId?: string;
+  exchange?: string;
 }
 
 function isActive(pathname: string, href: string) {
@@ -337,7 +338,8 @@ function mapSearchResultToItem(row: SearchSymbolResult): SearchItem {
     symbol: symbol || name,
     name,
     desc: descParts.length > 0 ? descParts.join(" | ") : "No metadata",
-    instrumentId: instrumentId || undefined
+    instrumentId: instrumentId || undefined,
+    exchange: exchange || undefined
   };
 }
 
@@ -732,6 +734,17 @@ export function Sidebar() {
                           const symbol = stock.symbol.trim().toUpperCase();
                           if (symbol) {
                             const encodedSymbol = encodeURIComponent(symbol);
+                            const exchange = String(stock.exchange ?? "").trim().toUpperCase();
+                            if (typeof window !== "undefined") {
+                              try {
+                                if (exchange) {
+                                  sessionStorage.setItem(`ml:exchange:${symbol}`, exchange);
+                                  sessionStorage.setItem("ml:lastExchange", exchange);
+                                }
+                              } catch {
+                                // ignore storage write errors
+                              }
+                            }
                             setSearchOpen(false);
                             startTransition(() => {
                               router.push(`/stocks/${encodedSymbol}`);
@@ -1416,4 +1429,8 @@ export function Sidebar() {
     </header>
   );
 }
+
+
+
+
 
