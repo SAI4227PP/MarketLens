@@ -25,14 +25,14 @@ Connectors/Engines
 +-------------------------------+
 | ClickHouseRecordStore         |
 | - Save()      -> rest_data    |
-| - SaveTick()  -> prices_intraday |
+| - SaveTick()  -> intraday_candles |
 | - Setup()     -> DDL + MVs    |
 +-------------------------------+
       |
       +---- direct HTTP INSERT (JSONEachRow)
       |
       +---- optional Kafka pipeline (env-driven)
-              ticks_kafka -> MV/aggregator -> prices_intraday
+              ticks_kafka -> MV/aggregator -> intraday_candles
 ```
 
 Query path:
@@ -72,9 +72,10 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
   - Persists normalized REST records with inferred `exchange/currency` when missing.
 - `(*ClickHouseRecordStore).SaveTick(ctx, table, tick)`
   - Legacy raw-event insert path (compatibility mode).
+  - Tick payload includes `price`, `size`, `bid`, `ask`, `bid_size`, `ask_size`, and quality metadata.
 - Canonical bar storage:
-  - `prices_intraday` for aggregated 1s/5s/1m/5m/15m/1h bars
-  - `prices_daily` for daily OHLCV bars
+  - `intraday_candles` for aggregated 1s/5s/1m/5m/15m/1h bars
+  - `daily_candles` for daily OHLCV bars
 - `(*ClickHouseRecordStore).setupKafkaTickPipelineFromEnv(ctx)`
   - Configures Kafka ingestion path (legacy raw-event pipeline).
 - `(*ClickHouseRecordStore).exec(ctx, query, body)`
@@ -92,7 +93,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `(*ClickHouseStream).Setup(ctx)`
   - Calls store setup + table ensure.
 - `(*ClickHouseStream).Publish(ctx, evt)`
-  - Legacy raw-event publish path; canonical bar queries read from `prices_intraday`/`prices_daily`.
+  - Legacy raw-event publish path; canonical bar queries read from `intraday_candles`/`daily_candles`.
 
 ---
 
@@ -101,9 +102,10 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 ### 4.1 Raw/Operational
 - `rest_data`: full REST payload archive with dimensions.
 - Legacy raw-event tables (`ticks*`) may still exist for compatibility.
+  - Tick schemas include `bid_size` and `ask_size` columns for quote depth sizing.
 - Canonical market bars:
-  - `prices_intraday`
-  - `prices_daily`
+  - `intraday_candles`
+  - `daily_candles`
 
 ### 4.2 Security Master / Fundamentals
 - `exchanges`
@@ -127,7 +129,7 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `feature_store` (feature repository; partitioned by `(toYYYYMM(date), exchange)`)
 
 ### 4.4 Market/Return/Macro
-- `prices_daily`
+- `daily_candles`
 - `daily_returns`
 - `macro_data`
 - `macro_features_daily`
@@ -139,7 +141,6 @@ API Route -> Engine -> ClickHouseQueryClient -> ClickHouse HTTP API
 - `nasdaq_stock_earnings`
 - `nasdaq_earnings_estimate`
 - `earnings_analytics`
-- `latest_market_cap`
 - `alpha_strategies` (strategy registry metadata and scores)
 - `strategy_returns` (daily strategy performance timeseries: return/drawdown/equity)
 - `strategy_genomes` (genetic lineage store: weights, parents, generation, mutation rate)
@@ -155,14 +156,13 @@ factor_timeseries
    |- mv_factor_agg_1m  -> factor_agg_1m
    |- mv_factor_agg_5m  -> factor_agg_5m
    |- mv_factor_agg_1h  -> factor_agg_1h
-   `- mv_prices_daily   -> prices_daily
+   `- mv_daily_candles   -> daily_candles
                           `- mv_daily_returns -> daily_returns
 
 nasdaq_stock_earnings
    `- mv_earnings_analytics -> earnings_analytics
 
 nasdaq_earnings_calendar
-   `- mv_latest_market_cap -> latest_market_cap
 
 macro_data
    |- mv_macro_features_daily -> macro_features_daily
@@ -250,7 +250,7 @@ Note:
 
 ## 10. Future Upgrades
 - Add retention policies by table category.
-- Add rollup compaction strategy for high-frequency `prices_intraday` partitions.
+- Add rollup compaction strategy for high-frequency `intraday_candles` partitions.
 - Add query observability dashboards per engine.
 - Add explicit SLOs per endpoint and enforce with alerting.
 
@@ -363,4 +363,5 @@ These support:
 - alpha selection pipelines
 - portfolio candidate generation
 - risk-aware universe pruning
+
 

@@ -6,6 +6,8 @@ import (
 	"marketlens/data/connectors"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -23,7 +25,7 @@ func getCoinGeckoRESTConnector() (*connectors.CoinGeckoConnector, error) {
 			APIKey:       os.Getenv("COINGECKO_API_KEY"),
 			RedisAddr:    envOrDefault("COINGECKO_REDIS_ADDR", "localhost:6379"),
 			RedisTTL:     durationSecondsEnvOrDefault("COINGECKO_REDIS_TTL_SECONDS", 21600),
-			PostgresDSN:  envOrDefault("COINGECKO_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+			PostgresDSN:  envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
 			ClickHouseEndpoint:  envOrDefault("COINGECKO_CLICKHOUSE_ENDPOINT", "http://localhost:8123"),
 			ClickHouseDatabase:  envOrDefault("COINGECKO_CLICKHOUSE_DATABASE", "market_data"),
 			ClickHouseRestTable: envOrDefault("COINGECKO_CLICKHOUSE_REST_TABLE", "rest_data"),
@@ -64,8 +66,8 @@ func CoinGeckoCoinsMarketsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	vsCurrency := r.URL.Query().Get("vs_currency")
 	order := r.URL.Query().Get("order")
-	perPage := intEnvOrDefaultFromRaw(r.URL.Query().Get("per_page"), 50)
-	page := intEnvOrDefaultFromRaw(r.URL.Query().Get("page"), 1)
+	perPage := queryBoundedPositiveInt(r.URL.Query().Get("per_page"), 50, 1, 250)
+	page := queryPositiveInt(r.URL.Query().Get("page"), 1)
 	sparkline := r.URL.Query().Get("sparkline") == "true"
 	pcp := r.URL.Query().Get("price_change_percentage")
 
@@ -109,8 +111,8 @@ func CoinGeckoExchangesHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
 	}
-	perPage := intEnvOrDefaultFromRaw(r.URL.Query().Get("per_page"), 50)
-	page := intEnvOrDefaultFromRaw(r.URL.Query().Get("page"), 1)
+	perPage := queryBoundedPositiveInt(r.URL.Query().Get("per_page"), 50, 1, 250)
+	page := queryPositiveInt(r.URL.Query().Get("page"), 1)
 	withCoinGeckoConnector(w, r, func(ctx context.Context, c *connectors.CoinGeckoConnector) (any, error) {
 		return c.FetchExchanges(ctx, perPage, page)
 	})
@@ -128,7 +130,7 @@ func CoinGeckoTickersHandler(w http.ResponseWriter, r *http.Request) {
 
 	exchangeIDs := r.URL.Query().Get("exchange_ids")
 	includeExchangeLogo := r.URL.Query().Get("include_exchange_logo")
-	page := intEnvOrDefaultFromRaw(r.URL.Query().Get("page"), 1)
+	page := queryPositiveInt(r.URL.Query().Get("page"), 1)
 	order := r.URL.Query().Get("order")
 	depth := r.URL.Query().Get("depth")
 
@@ -190,10 +192,33 @@ func CoinGeckoStatusUpdatesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	category := r.URL.Query().Get("category")
 	projectType := r.URL.Query().Get("project_type")
-	perPage := intEnvOrDefaultFromRaw(r.URL.Query().Get("per_page"), 50)
-	page := intEnvOrDefaultFromRaw(r.URL.Query().Get("page"), 1)
+	perPage := queryBoundedPositiveInt(r.URL.Query().Get("per_page"), 50, 1, 250)
+	page := queryPositiveInt(r.URL.Query().Get("page"), 1)
 
 	withCoinGeckoConnector(w, r, func(ctx context.Context, c *connectors.CoinGeckoConnector) (any, error) {
 		return c.FetchStatusUpdates(ctx, category, projectType, perPage, page)
 	})
+}
+
+func queryPositiveInt(raw string, fallback int) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func queryBoundedPositiveInt(raw string, fallback, min, max int) int {
+	n := queryPositiveInt(raw, fallback)
+	if min > 0 && n < min {
+		return min
+	}
+	if max > 0 && n > max {
+		return max
+	}
+	return n
 }

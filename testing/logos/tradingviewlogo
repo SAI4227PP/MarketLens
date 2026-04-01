@@ -1,0 +1,664 @@
+import os
+import re
+import json
+import time
+import uuid
+import random
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import boto3
+import requests
+import websocket
+from pymongo import MongoClient
+from botocore.exceptions import ClientError
+
+# =========================================
+# CONFIG
+# =========================================
+
+MONGO_URI = os.getenv("MONGO_URI", "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0")
+DB_NAME = os.getenv("DB_NAME", "production")
+SOURCE_COLLECTION = os.getenv("SOURCE_COLLECTION", "instrument_identifiers")
+
+R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "7a2f9de559ccb68ba8ca0eab954ff17c")
+R2_BUCKET = os.getenv("R2_BUCKET", "logos")
+R2_ACCESS_KEY = os.getenv("R2_ACCESS_KEY", "56d5df7a5552868d72805018578024f8")
+R2_SECRET_KEY = os.getenv("R2_SECRET_KEY", "1bde9d877435fd9daa21eec77e31ef74743f2b3b8a0a0ae7d1fd8dac1eb03278")
+
+
+REQUEST_TIMEOUT = 20
+WS_TIMEOUT_SECONDS = 20
+
+# keep conservative to reduce blocking
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))
+BASE_BACKOFF = 1.5
+MAX_BACKOFF = 30
+MIN_REQUEST_GAP = float(os.getenv("MIN_REQUEST_GAP", "1.5"))
+
+# batch size for one run
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "100"))
+
+# skip if already present in R2
+ONLY_MISSING_IN_R2 = os.getenv("ONLY_MISSING_IN_R2", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+TV_LOCALE_LANG = os.getenv("TV_LOCALE_LANG", "en")
+TV_LOCALE_COUNTRY = os.getenv("TV_LOCALE_COUNTRY", "IN")
+
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Connection": "keep-alive",
+}
+
+WS_URL = "wss://data.tradingview.com/socket.io/websocket"
+
+EXCHANGE_MAP = {
+    "XNSE": "NSE",
+    "XBOM": "BSE",
+    "XNAS": "NASDAQ",
+    "XNYS": "NYSE",
+    "XASE": "AMEX",
+    "ARCX": "NYSEARCA",
+    "BATS": "BATS",
+    "IEXG": "IEX",
+}
+
+LISTING_PRIORITY = ["XNSE", "XBOM", "XNAS", "XNYS", "XASE", "ARCX", "BATS", "IEXG"]
+
+QUOTE_FIELDS = [
+    "short_name",
+    "pro_name",
+    "description",
+    "short_description",
+    "local_description",
+    "type",
+    "typespecs",
+    "exchange",
+    "listed_exchange",
+    "source_id",
+    "source2",
+    "provider_id",
+    "language",
+    "country_code",
+    "timezone",
+    "is_tradable",
+    "update_mode",
+    "currency",
+    "currency_code",
+    "currency_id",
+    "logo",
+    "logoid",
+    "source-logoid",
+]
+
+# =========================================
+# CLIENTS
+# =========================================
+
+mongo_client = MongoClient(MONGO_URI)
+db = mongo_client[DB_NAME]
+collection = db[SOURCE_COLLECTION]
+
+r2 = boto3.client(
+    "s3",
+    endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
+    aws_access_key_id=R2_ACCESS_KEY,
+    aws_secret_access_key=R2_SECRET_KEY,
+)
+
+# =========================================
+# GLOBAL STATE
+# =========================================
+
+session_local = threading.local()
+rate_lock = threading.Lock()
+stats_lock = threading.Lock()
+
+next_allowed_request_ts = 0.0
+global_cooldown_until = 0.0
+
+stats = {
+    "total_docs": 0,
+    "docs_with_listings": 0,
+    "total_listing_rows": 0,
+    "unique_candidates": 0,
+    "duplicates_removed": 0,
+    "missing_symbol_or_exchange": 0,
+    "already_in_r2": 0,
+    "uploaded": 0,
+    "logo_missing": 0,
+    "failed": 0,
+    "websocket_ok": 0,
+}
+
+# =========================================
+# HELPERS
+# =========================================
+
+def safe_stat_inc(key, value=1):
+    with stats_lock:
+        stats[key] += value
+
+def sanitize_for_filename(value: str) -> str:
+    if not value:
+        return "unknown"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value)
+
+def parse_retry_after(value):
+    if not value:
+        return None
+    value = str(value).strip()
+    if value.isdigit():
+        return int(value)
+    return None
+
+def jitter(base=0.3, spread=0.8):
+    return base + random.random() * spread
+
+def wait_for_global_slot():
+    global next_allowed_request_ts, global_cooldown_until
+
+    while True:
+        sleep_for = 0.0
+        with rate_lock:
+            now = time.time()
+            if global_cooldown_until > now:
+                sleep_for = global_cooldown_until - now
+            elif next_allowed_request_ts > now:
+                sleep_for = next_allowed_request_ts - now
+            else:
+                next_allowed_request_ts = now + MIN_REQUEST_GAP
+                return
+
+        if sleep_for > 0:
+            time.sleep(min(sleep_for, 5))
+
+def apply_global_cooldown(seconds):
+    global global_cooldown_until
+    with rate_lock:
+        until = time.time() + max(0, seconds)
+        if until > global_cooldown_until:
+            global_cooldown_until = until
+
+def compute_backoff(attempt, retry_after=None):
+    if retry_after is not None:
+        return min(float(retry_after) + jitter(), MAX_BACKOFF)
+    delay = min(BASE_BACKOFF * (2 ** attempt), MAX_BACKOFF)
+    return delay + jitter()
+
+def get_session():
+    if not hasattr(session_local, "session"):
+        s = requests.Session()
+        s.headers.update(HTTP_HEADERS)
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=MAX_WORKERS * 2,
+            pool_maxsize=MAX_WORKERS * 2,
+            max_retries=0,
+        )
+        s.mount("http://", adapter)
+        s.mount("https://", adapter)
+        session_local.session = s
+    return session_local.session
+
+def normalize_tv_exchange(ex):
+    e = (ex or "").upper().strip()
+    alias = {
+        "NSE_EQ": "NSE",
+        "BSE_EQ": "BSE",
+        "XNSE": "NSE",
+        "XBOM": "BSE",
+        "XNAS": "NASDAQ",
+        "XNYS": "NYSE",
+        "XASE": "AMEX",
+        "ARCX": "NYSEARCA",
+        "BATS": "BATS",
+        "IEXG": "IEX",
+    }
+    return alias.get(e, e)
+
+def build_tv_symbol(exchange_code: str, symbol: str) -> str | None:
+    ex = normalize_tv_exchange(exchange_code)
+    sym = (symbol or "").strip().upper()
+    if not ex or not sym:
+        return None
+    return f"{ex}:{sym}"
+
+def build_logo_url_from_logoid(logoid: str, size: str = "big") -> str | None:
+    if not logoid:
+        return None
+    return f"https://s3-symbol-logo.tradingview.com/{logoid}--{size}.svg"
+
+# =========================================
+# MONGO CANDIDATES
+# =========================================
+
+def pick_best_listing(doc):
+    listings = doc.get("listings", [])
+    if not isinstance(listings, list) or not listings:
+        return None
+
+    valid = []
+    for item in listings:
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("symbol")
+        exchange = item.get("exchange")
+        if symbol and exchange:
+            valid.append(item)
+
+    if not valid:
+        return None
+
+    active_valid = [x for x in valid if x.get("active") is True]
+    pool = active_valid if active_valid else valid
+
+    for exch in LISTING_PRIORITY:
+        for item in pool:
+            if item.get("exchange") == exch:
+                return item
+
+    return pool[0]
+
+def build_candidates_from_docs(docs):
+    seen = set()
+    candidates = []
+
+    docs_with_listings = 0
+    total_listing_rows = 0
+    missing = 0
+
+    for doc in docs:
+        listings = doc.get("listings", [])
+        if isinstance(listings, list) and listings:
+            docs_with_listings += 1
+            total_listing_rows += len(listings)
+
+        best = pick_best_listing(doc)
+        if not best:
+            missing += 1
+            continue
+
+        instrument_id = str(doc.get("instrument_id") or doc.get("_id") or "")
+        symbol = best.get("symbol")
+        exchange_code = best.get("exchange")
+
+        if not instrument_id or not symbol or not exchange_code:
+            missing += 1
+            continue
+
+        dedupe_key = (instrument_id, symbol, exchange_code)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        candidates.append({
+            "instrument_id": instrument_id,
+            "symbol": symbol,
+            "exchange_code": exchange_code,
+        })
+
+    with stats_lock:
+        stats["total_docs"] = len(docs)
+        stats["docs_with_listings"] = docs_with_listings
+        stats["total_listing_rows"] = total_listing_rows
+        stats["unique_candidates"] = len(candidates)
+        stats["duplicates_removed"] = max(0, len(docs) - missing - len(candidates))
+        stats["missing_symbol_or_exchange"] = missing
+
+    return candidates
+
+# =========================================
+# TRADINGVIEW WEBSOCKET FRAMING
+# =========================================
+
+def tv_frame_text(payload: str) -> str:
+    return f"~m~{len(payload)}~m~{payload}"
+
+def tv_frame_json(payload: dict) -> str:
+    body = json.dumps(payload, separators=(",", ":"))
+    return tv_frame_text(body)
+
+def parse_tv_frames(raw: str):
+    frames = []
+    i = 0
+    n = len(raw)
+
+    while i < n:
+        start = raw.find("~m~", i)
+        if start == -1:
+            break
+
+        len_start = start + 3
+        len_end = raw.find("~m~", len_start)
+        if len_end == -1:
+            i = len_start
+            continue
+
+        length_text = raw[len_start:len_end]
+        try:
+            payload_len = int(length_text)
+        except ValueError:
+            i = len_start
+            continue
+
+        payload_start = len_end + 3
+        payload_end = payload_start + payload_len
+        if payload_end > n:
+            i = payload_start
+            continue
+
+        frames.append(raw[payload_start:payload_end])
+        i = payload_end
+
+    return frames
+
+def tv_extract_logoid_from_messages(messages, target_symbol):
+    for msg in messages:
+        if not msg.startswith("{"):
+            continue
+
+        try:
+            obj = json.loads(msg)
+        except Exception:
+            continue
+
+        if obj.get("m") != "qsd":
+            continue
+
+        payload = obj.get("p", [])
+        if len(payload) < 2 or not isinstance(payload[1], dict):
+            continue
+
+        data = payload[1]
+        if data.get("n") != target_symbol:
+            continue
+
+        if data.get("s") != "ok":
+            continue
+
+        v = data.get("v", {})
+        if not isinstance(v, dict):
+            continue
+
+        logo = v.get("logo")
+        if isinstance(logo, dict):
+            logoid = logo.get("logoid")
+            if logoid:
+                return logoid
+
+        logoid = v.get("logoid")
+        if logoid:
+            return logoid
+
+    return None
+
+def fetch_logoid_via_websocket(tv_symbol: str):
+    for attempt in range(MAX_RETRIES):
+        wait_for_global_slot()
+        time.sleep(random.uniform(0.5, 1.2))
+
+        qs = "qs_" + uuid.uuid4().hex[:12]
+
+        try:
+            ws = websocket.create_connection(
+                WS_URL,
+                header=[
+                    "Origin: https://www.tradingview.com",
+                    "User-Agent: Mozilla/5.0",
+                ],
+                timeout=WS_TIMEOUT_SECONDS,
+            )
+
+            try:
+                payload = {"m": "set_auth_token", "p": ["unauthorized_user_token"]}
+                ws.send(tv_frame_json(payload))
+
+                payload = {"m": "set_locale", "p": [TV_LOCALE_LANG, TV_LOCALE_COUNTRY]}
+                ws.send(tv_frame_json(payload))
+
+                payload = {"m": "set_data_quality", "p": ["low"]}
+                ws.send(tv_frame_json(payload))
+
+                payload = {"m": "quote_create_session", "p": [qs]}
+                ws.send(tv_frame_json(payload))
+
+                payload = {"m": "quote_set_fields", "p": [qs] + QUOTE_FIELDS}
+                ws.send(tv_frame_json(payload))
+
+                payload = {"m": "quote_add_symbols", "p": [qs, tv_symbol]}
+                ws.send(tv_frame_json(payload))
+
+                payload = {"m": "quote_fast_symbols", "p": [qs, tv_symbol]}
+                ws.send(tv_frame_json(payload))
+
+                started_at = time.time()
+
+                while True:
+                    if time.time() - started_at > WS_TIMEOUT_SECONDS:
+                        break
+
+                    raw = ws.recv()
+                    for frame in parse_tv_frames(raw):
+                        if frame.startswith("~h~"):
+                            ws.send(tv_frame_text(frame))
+                            continue
+
+                        logoid = tv_extract_logoid_from_messages([frame], tv_symbol)
+                        if logoid:
+                            safe_stat_inc("websocket_ok")
+                            return logoid
+
+                return None
+
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+        except Exception as e:
+            delay = compute_backoff(attempt)
+            apply_global_cooldown(delay)
+            print(f"⚠️ websocket error {tv_symbol} -> {type(e).__name__}, cooldown {delay:.1f}s")
+            time.sleep(delay)
+
+    return None
+
+# =========================================
+# R2
+# =========================================
+
+def make_r2_key(instrument_id, symbol):
+    safe_instrument_id = sanitize_for_filename(instrument_id)
+    safe_symbol = sanitize_for_filename(symbol)
+    return f"{safe_instrument_id}/{safe_symbol}.svg"
+
+def r2_object_exists(key):
+    try:
+        r2.head_object(Bucket=R2_BUCKET, Key=key)
+        return True
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise
+
+def upload_svg_to_r2(key, svg_bytes):
+    r2.put_object(
+        Bucket=R2_BUCKET,
+        Key=key,
+        Body=svg_bytes,
+        ContentType="image/svg+xml",
+        CacheControl="public, max-age=31536000, immutable",
+    )
+
+# =========================================
+# LOGO DOWNLOAD
+# =========================================
+
+def http_get(url):
+    session = get_session()
+
+    for attempt in range(MAX_RETRIES):
+        wait_for_global_slot()
+        time.sleep(random.uniform(0.4, 1.0))
+
+        try:
+            response = session.get(url, timeout=REQUEST_TIMEOUT)
+            status = response.status_code
+
+            if status == 200:
+                return response, "ok"
+
+            if status == 404:
+                return None, "not_found"
+
+            if status in (403, 429):
+                retry_after = parse_retry_after(response.headers.get("Retry-After"))
+                delay = compute_backoff(attempt, retry_after)
+                apply_global_cooldown(delay)
+                print(f"⚠️ blocked {status} {url} -> cooldown {delay:.1f}s")
+                time.sleep(delay)
+                continue
+
+            if 400 <= status < 500:
+                return None, f"http_error_{status}"
+
+            if 500 <= status < 600:
+                delay = compute_backoff(attempt)
+                apply_global_cooldown(delay / 2)
+                print(f"⚠️ server error {status} {url} -> retry {delay:.1f}s")
+                time.sleep(delay)
+                continue
+
+        except Exception as e:
+            delay = compute_backoff(attempt)
+            print(f"⚠️ download error {url} -> {type(e).__name__}, retry {delay:.1f}s")
+            time.sleep(delay)
+
+    return None, "max_retries_exceeded"
+
+def download_svg(svg_url):
+    response, status = http_get(svg_url)
+    if not response:
+        raise RuntimeError(f"svg_download_failed:{status}")
+
+    content_type = (response.headers.get("Content-Type") or "").lower()
+    body = response.content
+
+    if b"<svg" not in body[:5000].lower() and "svg" not in content_type:
+        raise ValueError("downloaded content is not svg")
+
+    return body
+
+# =========================================
+# PROCESSOR
+# =========================================
+
+def process_one(row):
+    instrument_id = row["instrument_id"]
+    symbol = row["symbol"]
+    exchange_code = row["exchange_code"]
+
+    key = make_r2_key(instrument_id, symbol)
+
+    if ONLY_MISSING_IN_R2 and r2_object_exists(key):
+        safe_stat_inc("already_in_r2")
+        return f"⏭️ exists -> {key}"
+
+    tv_symbol = build_tv_symbol(exchange_code, symbol)
+    if not tv_symbol:
+        safe_stat_inc("failed")
+        return f"⚠️ {instrument_id} -> unsupported_exchange"
+
+    logoid = fetch_logoid_via_websocket(tv_symbol)
+    if not logoid:
+        safe_stat_inc("logo_missing")
+        return f"⚠️ {instrument_id} -> logo_missing"
+
+    logo_url = build_logo_url_from_logoid(logoid)
+    if not logo_url:
+        safe_stat_inc("logo_missing")
+        return f"⚠️ {instrument_id} -> bad_logo_url"
+
+    try:
+        svg_bytes = download_svg(logo_url)
+        upload_svg_to_r2(key, svg_bytes)
+        safe_stat_inc("uploaded")
+        return f"✅ uploaded -> {key} | tv_symbol={tv_symbol} | logoid={logoid}"
+    except Exception as e:
+        safe_stat_inc("failed")
+        return f"❌ {instrument_id} -> upload_failed: {e}"
+
+# =========================================
+# MAIN
+# =========================================
+
+def main():
+    print("🚀 Starting batch processing...")
+
+    last_id = None
+    batch_number = 0
+
+    while True:
+        query = {}
+        if last_id:
+            query["_id"] = {"$gt": last_id}
+
+        docs = list(collection.find(
+            query,
+            {
+                "instrument_id": 1,
+                "listings": 1,
+            }
+        ).sort("_id", 1).limit(MAX_SYMBOLS))
+
+        if not docs:
+            print("✅ ALL RECORDS COMPLETED")
+            break
+
+        batch_number += 1
+        print(f"\n🚀 Processing Batch #{batch_number} ({len(docs)} docs)")
+
+        candidates = build_candidates_from_docs(docs)
+
+        if not candidates:
+            print("⚠️ No valid candidates in this batch")
+            last_id = docs[-1]["_id"]
+            continue
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = [executor.submit(process_one, row) for row in candidates]
+
+            for future in as_completed(futures):
+                try:
+                    print(future.result())
+                except Exception as e:
+                    safe_stat_inc("failed")
+                    print(f"❌ worker_failed -> {type(e).__name__}: {e}")
+
+        last_id = docs[-1]["_id"]
+
+        print("\n=============== BATCH SUMMARY ===============")
+        print(f"Batch Number                 : {batch_number}")
+        print(f"Processed Docs               : {len(docs)}")
+        print(f"Uploaded                     : {stats['uploaded']}")
+        print(f"Already in R2                : {stats['already_in_r2']}")
+        print(f"Logo missing                 : {stats['logo_missing']}")
+        print(f"Websocket success            : {stats['websocket_ok']}")
+        print(f"Failed                       : {stats['failed']}")
+        print("=============================================\n")
+
+    print("\n=============== FINAL SUMMARY ===============")
+    print(f"Total Uploaded               : {stats['uploaded']}")
+    print(f"Already in R2                : {stats['already_in_r2']}")
+    print(f"Logo missing                 : {stats['logo_missing']}")
+    print(f"Websocket success            : {stats['websocket_ok']}")
+    print(f"Failed                       : {stats['failed']}")
+    print("=============================================")
+
+if __name__ == "__main__":
+    main()

@@ -1259,9 +1259,9 @@ SELECT
     avg((((p5.close_price - p0.close_price) / p0.close_price) * 100.0) * sign(e.surprise_percent)) AS directional_drift_5d,
     count() AS drift_samples
 FROM earnings e
-INNER JOIN %s.prices_daily p0
+INNER JOIN %s.daily_candles p0
     ON p0.symbol = e.symbol AND p0.d = e.report_date
-INNER JOIN %s.prices_daily p5
+INNER JOIN %s.daily_candles p5
     ON p5.symbol = e.symbol AND p5.d = addDays(e.report_date, 5)
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase)
 	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
@@ -1299,9 +1299,9 @@ func (n *NasdaqEarningsEngine) getMarketPostEarningsDrift5D(ctx context.Context,
 )
 SELECT avg(((p5.close_price - p0.close_price) / p0.close_price) * 100.0) AS market_drift_5d
 FROM earnings_dates e
-INNER JOIN %s.prices_daily p0
+INNER JOIN %s.daily_candles p0
     ON p0.symbol = 'SPY' AND p0.d = e.report_date
-INNER JOIN %s.prices_daily p5
+INNER JOIN %s.daily_candles p5
     ON p5.symbol = 'SPY' AND p5.d = addDays(e.report_date, 5)
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase, n.cfg.ClickHouseDatabase)
 	rows, err := n.clickhouseQueryJSONEachRow(ctx, query, map[string]string{"symbol": symbol})
@@ -1595,15 +1595,21 @@ FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symb
 }
 
 func (n *NasdaqEarningsEngine) fetchLatestMarketCapFromClickHouse(ctx context.Context, symbol string) string {
-	mvRows, mvErr := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
+	// Primary source: fundamentals table (canonical market cap source).
+	fundRows, fundErr := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
 market_cap
-FROM %s.latest_market_cap
-WHERE symbol = {symbol:String}
+FROM %s.fundamentals
+WHERE (upper(ticker) = upper({symbol:String})
+   OR upper(instrument_id) = upper({symbol:String})
+   OR upper(arrayElement(splitByChar(':', instrument_id), 2)) = upper({symbol:String}))
+  AND market_cap > 0
+ORDER BY updated_at DESC
 LIMIT 1
 FORMAT JSONEachRow`, n.cfg.ClickHouseDatabase), map[string]string{"symbol": symbol})
-	if mvErr == nil && len(mvRows) > 0 {
-		return asString(mvRows[0]["market_cap"])
+	if fundErr == nil && len(fundRows) > 0 {
+		return asString(fundRows[0]["market_cap"])
 	}
+
 	rows, err := n.clickhouseQueryJSONEachRow(ctx, fmt.Sprintf(`SELECT
 market_cap
 FROM %s.nasdaq_earnings_calendar
@@ -2254,3 +2260,4 @@ func syntheticEPSBand(epsAvg *float64, stdSurprise float64) (*float64, *float64)
 	high := *epsAvg + band
 	return &low, &high
 }
+

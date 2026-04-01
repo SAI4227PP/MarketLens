@@ -35,12 +35,13 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     <html lang="en">
       <body>
         <ThemeProvider>
-          <div className="app-shell">
+          <div className="block min-h-screen">
             <Sidebar />
-            <main className="content">{children}</main>
+            <main className="p-5">{children}</main>
           </div>
         </ThemeProvider>
       </body>
     </html>
   );
 }
+

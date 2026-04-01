@@ -1,0 +1,347 @@
+import requests
+import csv
+from io import StringIO
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, timezone
+
+# ==============================
+# CONFIG
+# ==============================
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "production"
+
+NSE_URL = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+BSE_FILE = "testing/igenstion/ind/Equity.csv"
+
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+
+instruments_col = db["instruments"]
+identifiers_col = db["instrument_identifiers"]
+exchanges_col = db["exchanges"]
+segments_col = db["segments"]
+
+NOW = datetime.now(timezone.utc)
+
+# ==============================
+# EXCHANGES (TradingView-grade)
+# ==============================
+
+def upsert_exchanges():
+    exchanges = [
+        {
+            "exchange_id": "XNSE",
+            "mic": "XNSE",
+            "name": "NSE",
+            "full_name": "National Stock Exchange of India",
+            "country": "IN",
+            "timezone": "Asia/Kolkata",
+            "currency": "INR",
+            "segments": ["EQ", "FO"],
+            "weekmask": "Mon Tue Wed Thu Fri",
+            "session_format": "HHMM-HHMM",
+            "active": True,
+            "sessions": {
+                "regular": "0915-1530",
+                "pre": "0900-0915",
+                "post": None
+            }
+        },
+        {
+            "exchange_id": "XBOM",
+            "mic": "XBOM",
+            "name": "BSE",
+            "full_name": "Bombay Stock Exchange",
+            "country": "IN",
+            "timezone": "Asia/Kolkata",
+            "currency": "INR",
+            "segments": ["EQ"],
+            "weekmask": "Mon Tue Wed Thu Fri",
+            "session_format": "HHMM-HHMM",
+            "active": True,
+            "sessions": {
+                "regular": "0915-1530",
+                "pre": "0900-0915",
+                "post": None
+            }
+        }
+    ]
+
+    ops = []
+    for ex in exchanges:
+        ops.append(
+            UpdateOne(
+                {"exchange_id": ex["exchange_id"]},
+                {
+                    "$set": {**ex, "updated_at": NOW},
+                    "$setOnInsert": {"created_at": NOW}
+                },
+                upsert=True
+            )
+        )
+
+    if ops:
+        exchanges_col.bulk_write(ops)
+        print(f"✅ Exchanges Upserted: {len(ops)}")
+
+
+# ==============================
+# SEGMENTS
+# ==============================
+
+def upsert_segments():
+    segments = [
+        {"segment_id": "NSE_EQ", "exchange": "XNSE", "type": "equity"},
+        {"segment_id": "BSE_EQ", "exchange": "XBOM", "type": "equity"}
+    ]
+
+    ops = []
+    for seg in segments:
+        ops.append(
+            UpdateOne(
+                {"segment_id": seg["segment_id"]},
+                {
+                    "$set": {**seg, "updated_at": NOW},
+                    "$setOnInsert": {"created_at": NOW}
+                },
+                upsert=True
+            )
+        )
+
+    if ops:
+        segments_col.bulk_write(ops)
+        print(f"✅ Segments Upserted: {len(ops)}")
+
+
+# ==============================
+# FETCH NSE
+# ==============================
+
+def fetch_nse():
+    headers = {"User-Agent": "Mozilla/5.0"}
+    res = requests.get(NSE_URL, headers=headers, timeout=15)
+    res.raise_for_status()
+
+    reader = csv.DictReader(StringIO(res.text))
+    stocks = []
+
+    for row in reader:
+        row = {k.strip(): v for k, v in row.items()}
+
+        symbol = str(row.get("SYMBOL", "")).strip().upper()
+        series = str(row.get("SERIES", "")).strip().upper()
+        isin = row.get("ISIN NUMBER")
+        name = str(row.get("NAME OF COMPANY", "")).strip()
+
+        if not isin or str(isin).lower() == "nan":
+            continue
+
+        isin = str(isin).strip().upper()
+
+        if series == "EQ" and not symbol.endswith("-RE"):
+            if isin.startswith("INF"):  # skip ETF
+                continue
+
+            stocks.append((isin, name, symbol, True, "XNSE", None, None, "Equity"))
+
+    print(f"✅ NSE Equity Stocks: {len(stocks)}")
+    return stocks
+
+
+# ==============================
+# FETCH BSE
+# ==============================
+
+def fetch_bse():
+    stocks = []
+
+    with open(BSE_FILE, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader)
+
+        for row in reader:
+            row = row[:9]
+            if len(row) < 9:
+                continue
+
+            security_code = row[0].strip()
+            issuer_name = row[1].strip()
+            symbol = row[2].strip().upper()
+            security_name = row[3].strip()
+            status = row[4].strip().upper()
+            group = row[5].strip().upper()
+            isin = row[7].strip().upper()
+
+            if group == "R":
+                continue
+            if not isin or not symbol:
+                continue
+            if isin.startswith("INF"):
+                continue
+
+            name = security_name if security_name else issuer_name
+            active = status == "ACTIVE"
+
+            stocks.append((isin, name, symbol, active, "XBOM", security_code, group, "Equity"))
+
+    print(f"✅ BSE Equity Stocks: {len(stocks)}")
+    return stocks
+
+
+# ==============================
+# FETCH ETF
+# ==============================
+
+def fetch_etf():
+    BASE = "https://www.nseindia.com"
+    URL = BASE + "/api/etf"
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+        "Referer": BASE
+    })
+
+    session.get(BASE)
+
+    res = session.get(URL)
+    res.raise_for_status()
+
+    data = res.json()
+    etf_list = data.get("data", [])
+
+    stocks = []
+
+    for item in etf_list:
+        symbol = str(item.get("symbol", "")).strip().upper()
+        meta = item.get("meta", {})
+        name = str(meta.get("companyName", "")).strip()
+        isin = meta.get("isin")
+
+        if not isin or not symbol:
+            continue
+
+        isin = str(isin).strip().upper()
+
+        if not isin.startswith("INF"):
+            continue
+
+        stocks.append((isin, name, symbol, True, "XNSE", None, None, "ETF"))
+
+    print(f"✅ ETF Stocks: {len(stocks)}")
+    return stocks
+
+
+# ==============================
+# MAIN PIPELINE
+# ==============================
+
+def main():
+    upsert_exchanges()
+    upsert_segments()
+
+    nse_data = fetch_nse()
+    bse_data = fetch_bse()
+    etf_data = fetch_etf()
+
+    print(f"📊 NSE: {len(nse_data)}")
+    print(f"📊 BSE: {len(bse_data)}")
+    print(f"📊 ETF: {len(etf_data)}")
+
+    all_data = nse_data + bse_data + etf_data
+
+    instrument_ops = []
+    identifier_map = {}
+
+    for isin, name, symbol, active, exchange, bse_code, group, asset_class in all_data:
+
+        instrument_ops.append(
+            UpdateOne(
+                {"_id": isin},
+                {
+                    "$setOnInsert": {
+                        "_id": isin,
+                        "instrument_id": isin,
+                        "name": name,
+                        "country": "IN",
+                        "market": "IN",
+                        "created_at": NOW
+                    },
+                    "$set": {
+                        "updated_at": NOW,
+                        "symbol": symbol,
+                        "active": active,
+                        "asset_class": asset_class,
+                        "security_type": "ETF" if asset_class == "ETF" else "Equity"
+                    }
+                },
+                upsert=True
+            )
+        )
+
+        if isin not in identifier_map:
+            identifier_map[isin] = {
+                "_id": isin,
+                "instrument_id": isin,
+                "name": name,
+                "isin": isin,
+                "listings": [],
+                "updated_at": NOW
+            }
+
+        segment = "NSE_EQ" if exchange == "XNSE" else "BSE_EQ"
+        trading_symbol = f"{segment}:{symbol}"
+
+        listing = {
+            "exchange": exchange,
+            "segment": segment,
+            "symbol": symbol,
+            "trading_symbol": trading_symbol,
+            "active": active
+        }
+
+        if bse_code:
+            listing["bse_code"] = bse_code
+        if group:
+            listing["group"] = group
+
+        found = False
+        for i, l in enumerate(identifier_map[isin]["listings"]):
+            if l["exchange"] == exchange:
+                identifier_map[isin]["listings"][i] = listing
+                found = True
+                break
+
+        if not found:
+            identifier_map[isin]["listings"].append(listing)
+
+    print(f"📊 Unique ISIN: {len(identifier_map)}")
+
+    if instrument_ops:
+        instruments_col.bulk_write(instrument_ops)
+        print(f"✅ Instruments Written: {len(instrument_ops)}")
+
+    identifier_ops = [
+        UpdateOne({"_id": doc["_id"]}, {"$set": doc}, upsert=True)
+        for doc in identifier_map.values()
+    ]
+
+    if identifier_ops:
+        identifiers_col.bulk_write(identifier_ops)
+        print(f"✅ Identifiers Written: {len(identifier_ops)}")
+
+    total_listings = sum(len(doc["listings"]) for doc in identifier_map.values())
+    print(f"📊 Total Listings: {total_listings}")
+
+    print("🎉 DONE")
+
+
+# ==============================
+# RUN
+# ==============================
+
+if __name__ == "__main__":
+    print("🚀 Running TradingView-grade ingestion pipeline...")
+    main()

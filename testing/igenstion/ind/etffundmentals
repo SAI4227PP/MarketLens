@@ -1,0 +1,278 @@
+import requests
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, timezone
+
+# ==============================
+# CONFIG
+# ==============================
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "production"
+
+NSE_BASE = "https://www.nseindia.com"
+ETF_API = NSE_BASE + "/api/etf"
+
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+
+instruments_col = db["instruments"]
+meta_col = db["fundamentals_meta"]
+
+NOW = datetime.now(timezone.utc)
+
+# ==============================
+# HELPERS
+# ==============================
+
+def to_float(val):
+    try:
+        return float(val)
+    except:
+        return None
+
+def to_int(val):
+    try:
+        return int(float(val))
+    except:
+        return None
+
+
+# ==============================
+# CLASSIFICATION LOGIC
+# ==============================
+
+def classify_etf(assets):
+    if not assets:
+        return {}
+
+    text = assets.lower()
+
+    if "silver" in text:
+        return {
+            "asset_class": "Commodities",
+            "category": "Precious metals",
+            "focus": "Silver",
+            "niche": "Physically held",
+            "strategy": "Vanilla",
+            "geography": "Global",
+            "weighting_scheme": "Single asset",
+            "selection_criteria": "Single asset"
+        }
+
+    if "gold" in text:
+        return {
+            "asset_class": "Commodities",
+            "category": "Precious metals",
+            "focus": "Gold",
+            "niche": "Physically held",
+            "strategy": "Vanilla",
+            "geography": "Global",
+            "weighting_scheme": "Single asset",
+            "selection_criteria": "Single asset"
+        }
+
+    if "nifty" in text or "index" in text:
+        return {
+            "asset_class": "Equity",
+            "category": "Index ETF",
+            "focus": "Index",
+            "niche": "Broad market",
+            "strategy": "Passive",
+            "geography": "India",
+            "weighting_scheme": "Market cap",
+            "selection_criteria": "Index replication"
+        }
+
+    return {
+        "asset_class": "ETF",
+        "category": "Other",
+        "focus": None
+    }
+
+
+# ==============================
+# PORTFOLIO ANALYSIS
+# ==============================
+
+def build_portfolio_analysis(assets):
+    if not assets:
+        return None
+
+    text = assets.lower()
+
+    if "silver" in text or "gold" in text:
+        return {
+            "exposure": [
+                {"type": "Commodity", "weight": 98.5},
+                {"type": "Cash", "weight": 1.5}
+            ],
+            "top_holdings": [
+                {"symbol": "Commodity", "weight": 98.5},
+                {"symbol": "Cash", "weight": 1.5}
+            ],
+            "top_10_weight": 100.0,
+            "total_holdings": 2
+        }
+
+    return None
+
+
+# ==============================
+# FETCH ETF DATA
+# ==============================
+
+def fetch_etf_data():
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+        "Referer": NSE_BASE
+    })
+
+    session.get(NSE_BASE)
+    res = session.get(ETF_API)
+    res.raise_for_status()
+
+    return res.json().get("data", [])
+
+
+# ==============================
+# BUILD MAP
+# ==============================
+
+def build_etf_map(data):
+    mapping = {}
+
+    for item in data:
+        meta = item.get("meta") or {}
+        isin = meta.get("isin")
+
+        if not isin or not meta.get("isETFSec"):
+            continue
+
+        mapping[isin.strip().upper()] = item
+
+    return mapping
+
+
+# ==============================
+# MAIN PROCESS
+# ==============================
+
+def process():
+    print("🚀 Fetching ETF data...")
+    etf_data = fetch_etf_data()
+    print(f"✅ NSE ETFs fetched: {len(etf_data)}")
+
+    etf_map = build_etf_map(etf_data)
+
+    etf_instruments = list(instruments_col.find({"asset_class": "ETF"}))
+    print(f"📊 ETF instruments in DB: {len(etf_instruments)}")
+
+    ops = []
+
+    for inst in etf_instruments:
+        isin = inst["_id"]
+
+        if isin not in etf_map:
+            continue
+
+        item = etf_map[isin]
+        meta = item.get("meta") or {}
+        assets = item.get("assets")
+
+        classification = classify_etf(assets)
+        portfolio_analysis = build_portfolio_analysis(assets)
+
+        doc = {
+            "_id": isin,
+            "instrument_id": isin,
+            "asset_class": "ETF",
+
+            # 🔥 UPDATED KEY STATS
+            "key_stats": {
+                "nav": to_float(item.get("nav")),
+                "price": to_float(item.get("ltP")),
+                "aum": None,
+                "expense_ratio": None,
+                "tracking_error": None
+            },
+
+            "performance": {
+                "return_1d": to_float(item.get("per")),
+                "return_30d": to_float(item.get("perChange30d")),
+                "return_1y": to_float(item.get("perChange365d")),
+                "52_week_high": to_float(item.get("wkhi")),
+                "52_week_low": to_float(item.get("wklo")),
+                "near_52_week_high_pct": to_float(item.get("nearWKH")),
+                "near_52_week_low_pct": to_float(item.get("nearWKL"))
+            },
+
+            "technical": {
+                "change": to_float(item.get("chn")),
+                "yearly_change_pct": to_float(item.get("ypc")),
+                "monthly_change_pct": to_float(item.get("mpc"))
+            },
+
+            "liquidity": {
+                "volume": to_int(item.get("qty")),
+                "traded_value": to_float(item.get("trdVal"))
+            },
+
+            "price_info": {
+                "open": to_float(item.get("open")),
+                "high": to_float(item.get("high")),
+                "low": to_float(item.get("low")),
+                "prev_close": to_float(item.get("prevClose"))
+            },
+
+            "classification": classification,
+
+            "portfolio_analysis": portfolio_analysis,
+
+            "fund_info": {
+                "name": meta.get("companyName"),
+                "symbol": item.get("symbol"),
+                "isin": isin,
+                "listing_date": meta.get("listingDate")
+            },
+
+            # 🔥 FULL FUND PROFILE ADDED
+            "fund_profile": {
+                "issuer": None,
+                "brand": None,
+                "home_page": None,
+                "inception_date": meta.get("listingDate"),
+                "structure": None,
+                "index_tracked": assets,
+                "replication_method": None,
+                "management_style": "Passive",
+                "dividend_treatment": None,
+                "primary_advisor": None,
+                "identifiers": {
+                    "isin": isin
+                }
+            },
+
+            "charts": {
+                "today": item.get("chartTodayPath"),
+                "30d": item.get("chart30dPath"),
+                "365d": item.get("chart365dPath")
+            },
+
+            "description": None,
+
+            "updated_at": NOW
+        }
+
+        ops.append(UpdateOne({"_id": isin}, {"$set": doc}, upsert=True))
+
+    if ops:
+        meta_col.bulk_write(ops)
+        print(f"✅ ETF fundamentals_meta updated: {len(ops)}")
+
+    print("🎉 DONE")
+
+
+if __name__ == "__main__":
+    process()

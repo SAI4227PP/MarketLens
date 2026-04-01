@@ -1,0 +1,195 @@
+import requests
+from pymongo import MongoClient, UpdateOne
+from datetime import datetime, timezone
+
+# ==============================
+# CONFIG
+# ==============================
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "production"
+
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+
+instruments_col = db["instruments"]
+identifiers_col = db["instrument_identifiers"]
+exchanges_col = db["exchanges"]
+segments_col = db["segments"]
+
+NOW = datetime.now(timezone.utc)
+
+SYMBOLS_URL = "https://api.bitget.com/api/v2/spot/public/symbols"
+
+# ==============================
+# EXCHANGE (BITGET)
+# ==============================
+
+def upsert_crypto_exchange():
+    exchange = {
+        "exchange_id": "BITGET",
+        "mic": "BITGET",
+        "name": "Bitget",
+        "full_name": "Bitget Crypto Exchange",
+        "country": "GLOBAL",
+        "timezone": "UTC",
+        "currency": "USDT",
+        "segments": ["SPOT"],
+        "weekmask": "Mon Tue Wed Thu Fri Sat Sun",
+        "session_format": "HHMM-HHMM",
+        "active": True,
+        "sessions": {
+            "regular": "0000-2359",
+            "pre": None,
+            "post": None
+        }
+    }
+
+    exchanges_col.update_one(
+        {"exchange_id": "BITGET"},
+        {
+            "$set": {**exchange, "updated_at": NOW},
+            "$setOnInsert": {"created_at": NOW}
+        },
+        upsert=True
+    )
+
+    print("✅ Bitget Exchange Upserted")
+
+
+# ==============================
+# SEGMENT
+# ==============================
+
+def upsert_crypto_segment():
+    segments_col.update_one(
+        {"segment_id": "SPOT"},
+        {
+            "$set": {
+                "segment_id": "SPOT",
+                "exchange": "BITGET",
+                "type": "crypto",
+                "updated_at": NOW
+            },
+            "$setOnInsert": {"created_at": NOW}
+        },
+        upsert=True
+    )
+
+    print("✅ Crypto Segment Upserted")
+
+
+# ==============================
+# FETCH BITGET
+# ==============================
+
+def fetch_bitget_symbols():
+    res = requests.get(SYMBOLS_URL, timeout=10)
+    data = res.json()
+
+    if data.get("code") != "00000":
+        print("❌ API Error:", data)
+        return []
+
+    return data["data"]
+
+
+# ==============================
+# MAIN PIPELINE
+# ==============================
+
+def main():
+    upsert_crypto_exchange()
+    upsert_crypto_segment()
+
+    symbols = fetch_bitget_symbols()
+
+    instrument_ops = []
+    identifier_map = {}
+
+    for s in symbols:
+        if s.get("status") != "online":
+            continue
+
+        if s.get("quoteCoin") != "USDT":
+            continue
+
+        base = s["baseCoin"]
+        symbol = s["symbol"]
+
+        # =====================
+        # INSTRUMENT
+        # =====================
+        instrument_ops.append(
+            UpdateOne(
+                {"_id": base},
+                {
+                    "$setOnInsert": {
+                        "_id": base,
+                        "instrument_id": base,
+                        "name": base,  # can improve later
+                        "country": "GLOBAL",
+                        "market": "GLOBAL",
+                        "created_at": NOW
+                    },
+                    "$set": {
+                        "updated_at": NOW,
+                        "symbol": base,
+                        "active": True,
+                        "asset_class": "Crypto",
+                        "security_type": "Crypto"
+                    }
+                },
+                upsert=True
+            )
+        )
+
+        # =====================
+        # IDENTIFIER
+        # =====================
+        if base not in identifier_map:
+            identifier_map[base] = {
+                "_id": base,
+                "instrument_id": base,
+                "name": base,
+                "listings": [],
+                "updated_at": NOW
+            }
+
+        listing = {
+            "exchange": "BITGET",
+            "segment": "SPOT",
+            "symbol": symbol,
+            "trading_symbol": f"SPOT:{symbol}",
+            "active": True
+        }
+
+        identifier_map[base]["listings"].append(listing)
+
+    # =====================
+    # WRITE DB
+    # =====================
+
+    if instrument_ops:
+        instruments_col.bulk_write(instrument_ops)
+        print(f"✅ Instruments Written: {len(instrument_ops)}")
+
+    identifier_ops = [
+        UpdateOne({"_id": doc["_id"]}, {"$set": doc}, upsert=True)
+        for doc in identifier_map.values()
+    ]
+
+    if identifier_ops:
+        identifiers_col.bulk_write(identifier_ops)
+        print(f"✅ Identifiers Written: {len(identifier_ops)}")
+
+    print(f"🔥 Total Coins: {len(identifier_map)}")
+    print("🎉 CRYPTO INGESTION DONE")
+
+
+# ==============================
+# RUN
+# ==============================
+
+if __name__ == "__main__":
+    main()

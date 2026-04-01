@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"marketlens/api/automationstate"
 	factorlibengine "marketlens/data/engines/factorlib"
 	featurestoreengine "marketlens/data/engines/featurestore"
+	"net/http"
 	"marketlens/data/storage"
 	"os"
 	"strconv"
@@ -236,4 +238,23 @@ func intEnvOrDefault(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func FeatureAutomationStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		automationWriteJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+
+	automationWriteJSON(w, http.StatusOK, map[string]any{
+		"source": "in-process",
+		"status": automationstate.Get(),
+	})
+}
+
+func automationWriteJSON(w http.ResponseWriter, code int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(payload)
 }

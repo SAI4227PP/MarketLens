@@ -20,6 +20,7 @@ type securityMasterRow struct {
 	InstrumentID   string
 	Symbol         string
 	Exchange       string
+	AssetClass     string
 	Currency       string
 	ExchangeTicker string
 }
@@ -39,11 +40,13 @@ func loadSecurityMasterUniverse(ctx context.Context, postgresDSN string, exchang
 		return nil, fmt.Errorf("at least one exchange is required for security master universe")
 	}
 	aliases := expandUniverseExchangeAliases(filterExchanges)
-	if cached, ok := loadSecurityMasterUniverseRedisCache(ctx, postgresDSN, aliases, maxSymbols); ok {
-		return cached, nil
-	}
-	if cached, ok := loadSecurityMasterUniverseCache(postgresDSN, aliases, maxSymbols); ok {
-		return cached, nil
+	if !securityMasterBypassCache() {
+		if cached, ok := loadSecurityMasterUniverseRedisCache(ctx, postgresDSN, aliases, maxSymbols); ok {
+			return cached, nil
+		}
+		if cached, ok := loadSecurityMasterUniverseCache(postgresDSN, aliases, maxSymbols); ok {
+			return cached, nil
+		}
 	}
 
 	poolCfg, err := pgxpool.ParseConfig(dsn)
@@ -71,29 +74,45 @@ const q = `
 SELECT
     upper(trim(coalesce(i.instrument_id, ''))) AS instrument_id,
     upper(trim(coalesce(i.symbol, ''))) AS symbol,
-    upper(trim(coalesce(i.exchange_id, i.exchange, ex.exchange_id, ex.mic, ex.name, ''))) AS exchange,
-    upper(trim(coalesce(f.currency, ''))) AS currency,
-    upper(trim(coalesce(ii.exchange_ticker, ii.bse_code, ''))) AS exchange_ticker
+    upper(trim(coalesce(il.listing_exchange, ex.exchange_id, ex.mic, ex.name, i.market, ''))) AS exchange,
+    upper(trim(coalesce(i.asset_class, ''))) AS asset_class,
+    upper(trim(coalesce(ex.currency, ''))) AS currency,
+    upper(trim(coalesce(il.listing_symbol, i.symbol, ''))) AS exchange_ticker
 FROM instruments i
 LEFT JOIN instrument_identifiers ii
     ON ii.instrument_id = i.instrument_id
-LEFT JOIN fundamentals f
-    ON f.instrument_id = i.instrument_id
+LEFT JOIN LATERAL (
+    SELECT
+        upper(trim(coalesce(li->>'exchange', ''))) AS listing_exchange,
+        upper(trim(coalesce(li->>'symbol', li->>'trading_symbol', ''))) AS listing_symbol
+    FROM jsonb_array_elements(coalesce(ii.listings, '[]'::jsonb)) AS li
+    ORDER BY
+        CASE
+            WHEN upper(trim(coalesce(li->>'exchange', ''))) = ANY($1) THEN 0
+            WHEN upper(trim(coalesce(li->>'segment', ''))) = ANY($1) THEN 1
+            ELSE 2
+        END,
+        CASE
+            WHEN lower(trim(coalesce(li->>'active', 'true'))) IN ('true', '1', 'yes', 'y') THEN 0
+            ELSE 1
+        END
+    LIMIT 1
+) il ON TRUE
 LEFT JOIN exchanges ex
-    ON upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
-    OR upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.mic, '')))
-    OR upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = upper(trim(coalesce(ex.name, '')))
+    ON upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.exchange_id, '')))
+    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.mic, '')))
+    OR upper(trim(coalesce(il.listing_exchange, i.market, ''))) = upper(trim(coalesce(ex.name, '')))
 WHERE
     i.active = TRUE
     AND (
-        upper(trim(coalesce(i.exchange_id, i.exchange, ''))) = ANY($1)
+        upper(trim(coalesce(il.listing_exchange, ''))) = ANY($1)
+        OR upper(trim(coalesce(i.market, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.exchange_id, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.mic, ''))) = ANY($1)
         OR upper(trim(coalesce(ex.name, ''))) = ANY($1)
     )
     AND trim(coalesce(i.symbol, '')) <> ''
 ORDER BY
-    coalesce(f.market_cap, 0) DESC,
     i.updated_at DESC,
     symbol ASC
 LIMIT $2`
@@ -111,7 +130,7 @@ LIMIT $2`
 	out := make([]securityMasterRow, 0, capHint)
 	for rows.Next() {
 		var row securityMasterRow
-		if err := rows.Scan(&row.InstrumentID, &row.Symbol, &row.Exchange, &row.Currency, &row.ExchangeTicker); err != nil {
+		if err := rows.Scan(&row.InstrumentID, &row.Symbol, &row.Exchange, &row.AssetClass, &row.Currency, &row.ExchangeTicker); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -142,30 +161,31 @@ func normalizeUniverseExchanges(exchanges []string) []string {
 }
 
 func subscriptionSymbolForProvider(row securityMasterRow) string {
+	return subscriptionSymbolForSource(row, "")
+}
+
+func subscriptionSymbolForSource(row securityMasterRow, source string) string {
+	src := strings.ToLower(strings.TrimSpace(source))
 	exchange := strings.ToUpper(strings.TrimSpace(row.Exchange))
 	base := strings.ToUpper(strings.TrimSpace(row.Symbol))
 	ticker := strings.ToUpper(strings.TrimSpace(row.ExchangeTicker))
 
+	if src == "alpaca" {
+		// Alpaca subscriptions expect canonical US symbols (for example AAPL, BRK.B).
+		if normalized := normalizeProviderTickerSymbol(base); normalized != "" {
+			return normalized
+		}
+		return normalizeProviderTickerSymbol(ticker)
+	}
+
 	switch exchange {
-	case "NSE", "BSE":
-		if ticker != "" {
-			if parts := strings.Split(ticker, ":"); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-				return strings.ToUpper(strings.TrimSpace(parts[1]))
-			}
-			return ticker
-		}
-		return base
+	case "NSE", "BSE", "XNSE", "XBOM":
+		return normalizeProviderTickerSymbol(base)
 	default:
-		if base == "" {
-			if ticker == "" {
-				return ""
-			}
-			if parts := strings.Split(ticker, ":"); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-				return strings.ToUpper(strings.TrimSpace(parts[1]))
-			}
-			return ticker
+		if normalized := normalizeProviderTickerSymbol(base); normalized != "" {
+			return normalized
 		}
-		return base
+		return normalizeProviderTickerSymbol(ticker)
 	}
 }
 
@@ -190,15 +210,37 @@ func expandUniverseExchangeAliases(exchanges []string) []string {
 		case "NASDAQ", "XNAS":
 			add("NASDAQ")
 			add("XNAS")
+			add("NASDAQ GLOBAL SELECT")
+			add("NASDAQ GLOBAL MARKET")
+			add("NASDAQ CAPITAL MARKET")
 		case "NYSE", "XNYS":
 			add("NYSE")
 			add("XNYS")
+			add("NEW YORK STOCK EXCHANGE")
 		case "AMEX", "XASE":
 			add("AMEX")
 			add("XASE")
+			add("NYSE MKT")
+			add("NYSEMKT")
 		case "ARCA", "ARCX":
 			add("ARCA")
 			add("ARCX")
+			add("NYSE ARCA")
+			add("NYSE_ARCA")
+		case "BATS", "BZX":
+			add("BATS")
+			add("BZX")
+			add("CBOE")
+			add("CBOE BZX")
+			add("CBOE BZX EXCHANGE")
+		case "IEX", "IEXG":
+			add("IEX")
+			add("IEXG")
+			add("INVESTORS EXCHANGE")
+		case "MEMX", "XMEM":
+			add("MEMX")
+			add("XMEM")
+			add("MEMBERS EXCHANGE")
 		case "NSE":
 			add("NSE")
 			add("XNSE")
@@ -210,6 +252,20 @@ func expandUniverseExchangeAliases(exchanges []string) []string {
 		}
 	}
 	return out
+}
+
+func normalizeProviderTickerSymbol(raw string) string {
+	v := strings.ToUpper(strings.TrimSpace(raw))
+	if v == "" {
+		return ""
+	}
+	if parts := strings.SplitN(v, ":", 2); len(parts) == 2 {
+		v = strings.TrimSpace(parts[1])
+	}
+	if parts := strings.Fields(v); len(parts) > 0 {
+		v = strings.TrimSpace(parts[0])
+	}
+	return v
 }
 
 func securityMasterCacheTTL() time.Duration {
@@ -236,7 +292,21 @@ func securityMasterCachePath(postgresDSN string, aliases []string, maxSymbols in
 }
 
 func securityMasterCacheBaseKey(postgresDSN string, aliases []string, maxSymbols int) string {
-	return strings.TrimSpace(postgresDSN) + "|" + strings.Join(aliases, ",") + "|" + strconv.Itoa(maxSymbols)
+	version := strings.TrimSpace(os.Getenv("SECURITY_MASTER_CACHE_VERSION"))
+	if version == "" {
+		version = "v2"
+	}
+	return version + "|" + strings.TrimSpace(postgresDSN) + "|" + strings.Join(aliases, ",") + "|" + strconv.Itoa(maxSymbols)
+}
+
+func securityMasterBypassCache() bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("SECURITY_MASTER_BYPASS_CACHE")))
+	switch raw {
+	case "1", "true", "yes", "y", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 func securityMasterRedisKey(postgresDSN string, aliases []string, maxSymbols int) string {

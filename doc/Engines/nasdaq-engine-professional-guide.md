@@ -178,7 +178,7 @@ Sample response:
 - `earningsEdge` uses a guarded denominator (`stdSurprise > 0.0001`) and is clamped to `[-10, 10]`
 - `earningsDrift = meanSurprise * confidence`
 - for ClickHouse-served estimate payloads, `marketCapitalization` is populated from:
-- `latest_market_cap` materialized table (primary path)
+- `fundamentals.market_cap` (primary market-cap source)
 - fallback query to latest row in `nasdaq_earnings_calendar`
 - top-level `earningsEdge`
 - top-level `earningsDrift`
@@ -314,6 +314,28 @@ After `persist(...)`, engine writes structured rows to:
 - `nasdaq_earnings_estimate`
   - includes `confidence_score` (nullable)
 
+## 6.3 NSE Calendar Kafka + Redis Downstream
+NSE calendar engine also publishes strict per-event Kafka messages (one message per event):
+- `market.nse.calendar_announcements` (schema id `1010`)
+- `market.nse.calendar_actions` (schema id `1011`)
+
+Kafka payload contract highlights:
+- `message_type = calendar_event`
+- `op in {insert, update, delete}`
+- partition key: `symbol` when available, fallback `event_id`
+- stream-specific strict fields:
+  - announcements omit action-only fields (`ex_date`, `record_date`, `value`, `currency`, `ratio`, `face_value`)
+  - actions omit announcement-only fields (`announcement_text`, `attachment_url`, `event_subtype`)
+
+Downstream runtime integration:
+- `KafkaMarketProcessor` consumes both calendar channels for NSE runtime
+- Redis downstream cache keys:
+  - `market.price.latest:calendar:nse:calendar_announcements`
+  - `market.price.latest:calendar:nse:calendar_actions`
+- Redis pub/sub channels:
+  - `market.price.latest:calendar:nse:calendar_announcements:updates`
+  - `market.price.latest:calendar:nse:calendar_actions:updates`
+
 ## 7. ClickHouse Schema
 Defined in `ClickHouseRecordStore.Setup`:
 - `nasdaq_earnings_calendar`
@@ -322,10 +344,9 @@ Defined in `ClickHouseRecordStore.Setup`:
 - `nasdaq_earnings_estimate`
 - `earnings_analytics` (precomputed per-symbol earnings analytics)
 - `mv_earnings_analytics` (materialized view into `earnings_analytics`)
-- `prices_daily` (symbol daily close series)
-- `mv_prices_daily` (materialized view from `factor_timeseries`)
-- `latest_market_cap` (precomputed latest market cap per symbol)
-- `mv_latest_market_cap` (materialized view into `latest_market_cap`)
+- `daily_candles` (symbol daily close series)
+- `mv_daily_candles` (materialized view from `factor_timeseries`)
+- `fundamentals.market_cap` (latest by `updated_at`)
 
 Schema characteristics:
 - `ReplacingMergeTree(ingested_at)`
@@ -354,7 +375,7 @@ Analytics read strategy:
 - `NASDAQ_TIMEOUT_SECONDS`
 - `NASDAQ_REDIS_ADDR`
 - `NASDAQ_REDIS_TTL_SECONDS`
-- `NASDAQ_POSTGRES_DSN`
+- `MARKET_DATA_POSTGRES_DSN`
 - `NASDAQ_CLICKHOUSE_ENDPOINT`
 - `NASDAQ_CLICKHOUSE_DATABASE`
 - `NASDAQ_CLICKHOUSE_REST_TABLE`
@@ -363,14 +384,14 @@ Analytics read strategy:
 - `NSE_CALENDAR_USER_AGENT`
 - `NSE_CALENDAR_REDIS_ADDR`
 - `NSE_CALENDAR_REDIS_TTL_SECONDS`
-- `NSE_CALENDAR_POSTGRES_DSN`
+- `MARKET_DATA_POSTGRES_DSN`
 - `NSE_CALENDAR_CLICKHOUSE_ENDPOINT`
 - `NSE_CALENDAR_CLICKHOUSE_DATABASE`
 - `NSE_CALENDAR_CLICKHOUSE_REST_TABLE`
 - `NSE_CALENDAR_TIMEOUT_SECONDS`
 - `NSE_CALENDAR_REQUEST_INTERVAL_SECONDS`
 - `NSE_CALENDAR_CACHE_TTL_SECONDS`
-- shared infrastructure fallback:
+- shared infrastructure:
 - `MARKET_DATA_POSTGRES_DSN`
 - `MARKET_DATA_CLICKHOUSE_DATABASE`
 
@@ -386,3 +407,4 @@ Analytics read strategy:
 - ClickHouse structured insert success rate
 - Composite store write success per backend
 - range query hit ratio from ClickHouse vs Nasdaq fetch fallback
+

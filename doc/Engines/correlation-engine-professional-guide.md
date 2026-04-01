@@ -133,7 +133,7 @@ GET /v1/correlation/rolling?source=feature&feature_name=quality_score&symbols=NA
 ```
 
 ## Notes
-- Uses `prices_daily` and ClickHouse `corrStable(...)`.
+- Uses `daily_candles` and ClickHouse `corrStable(...)`.
 - Correlations are computed from **daily returns** (`close / lag(close) - 1`), not raw prices.
 - Correlations are computed on overlapping dates only (`JOIN ... ON d`).
 - Matrix is symmetric and diagonal is initialized to `1.0`.

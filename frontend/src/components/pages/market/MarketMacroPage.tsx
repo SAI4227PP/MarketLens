@@ -26,18 +26,18 @@ export function MarketMacroPage() {
   };
 
   return (
-    <div className="page-stack">
+    <div className="flex flex-col gap-3.5">
       <Topbar title="Macro Console" subtitle="Regime intelligence layer for tactical and strategic positioning" />
       <Panel title="Macro Regime">
-        <div className="control-row">
-          <select className="select" value={market} onChange={(e) => setMarket(e.target.value)}>
+        <div className="mb-2.5 flex flex-wrap gap-2">
+          <select className="rounded-lg border border-(--border) bg-white px-2.5 py-2" value={market} onChange={(e) => setMarket(e.target.value)}>
             <option value="NASDAQ">NASDAQ</option>
             <option value="NSE">NSE</option>
             <option value="BSE">BSE</option>
             <option value="CRYPTO">CRYPTO</option>
           </select>
-          <button className="button" onClick={load} disabled={loading}>{loading ? "Running" : "Load Regime"}</button>
-          {error ? <span className="badge">{error}</span> : null}
+          <button className="rounded-lg bg-(--primary) px-3 py-2 text-white transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60" onClick={load} disabled={loading}>{loading ? "Running" : "Load Regime"}</button>
+          {error ? <span className="inline-flex items-center rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">{error}</span> : null}
         </div>
         <JsonPreview data={payload} />
       </Panel>

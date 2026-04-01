@@ -35,7 +35,7 @@ func NormalizeAlpaca(in connectors.MarketEvent, maxStalenessMs int64) (connector
 		if out.Bid <= 0 || out.Ask <= 0 || out.Bid >= out.Ask {
 			return connectors.MarketEvent{}, ErrInvalidEvent
 		}
-	case "t", "b", "u", "d", "s", "x", "c":
+	case "t", "b", "u", "d", "s", "x", "c", "system", "snapshot":
 		// Accepted channels for current Alpaca connector mapping.
 	default:
 		return connectors.MarketEvent{}, ErrInvalidEvent
@@ -51,7 +51,6 @@ func normalizeCommon(in connectors.MarketEvent, maxStalenessMs int64) (connector
 
 	requiresPrice := map[string]bool{
 		"t": true, // trades
-		"q": true, // quotes (normalized to mid-price)
 		"b": true, // bars
 		"u": true, // updated bars
 		"d": true, // daily bars
@@ -69,6 +68,28 @@ func normalizeCommon(in connectors.MarketEvent, maxStalenessMs int64) (connector
 	}
 	if hasBid && hasAsk && in.Bid >= in.Ask {
 		return connectors.MarketEvent{}, ErrInvalidEvent
+	}
+
+	// Quotes and snapshots can be bid/ask-driven in current Alpaca flow.
+	switch in.EventType {
+	case "q", "l":
+		if !(in.Bid > 0 && in.Ask > 0 && in.Ask > in.Bid) {
+			return connectors.MarketEvent{}, ErrInvalidEvent
+		}
+		// Keep downstream compatibility for consumers expecting quote price.
+		if in.Price <= 0 {
+			in.Price = (in.Bid + in.Ask) / 2.0
+		}
+	case "snapshot":
+		if in.Price <= 0 {
+			if !(in.Bid > 0 && in.Ask > 0 && in.Ask > in.Bid) {
+				return connectors.MarketEvent{}, ErrInvalidEvent
+			}
+			// Normalize bid/ask-only snapshots to a derived midpoint.
+			in.Price = (in.Bid + in.Ask) / 2.0
+		} else if hasBid && hasAsk && in.Ask <= in.Bid {
+			return connectors.MarketEvent{}, ErrInvalidEvent
+		}
 	}
 
 	now := time.Now().UTC().UnixMilli()
