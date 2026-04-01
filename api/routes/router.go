@@ -1,10 +1,6 @@
 package routes
 
-import (
-	"net/http"
-	"os"
-	"strings"
-)
+import "net/http"
 
 func NewMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -14,10 +10,6 @@ func NewMux() *http.ServeMux {
 
 func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", HealthHandler)
-	mux.HandleFunc("/v1/ws/app", AppCommandWebSocketHandler)
-	if publicWSAppOnlyEnabled() {
-		return
-	}
 	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWebSocketHandler)
 	mux.HandleFunc("/v1/ws/market/metrics", MarketStreamMetricsHandler)
 
@@ -144,19 +136,8 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/research/strategy-health", StrategyHealthHandler)
 }
 
-func publicWSAppOnlyEnabled() bool {
-	raw := strings.TrimSpace(strings.ToLower(os.Getenv("PUBLIC_WS_APP_ONLY")))
-	switch raw {
-	case "1", "true", "yes", "y", "on":
-		return true
-	default:
-		return false
-	}
-}
-
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }
-
 

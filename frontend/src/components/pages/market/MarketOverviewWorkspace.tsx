@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
-import { appSocketRequest } from "@/lib/ws/appSocketClient";
+import { endpoints } from "@/lib/api/endpoints";
 
 type FinancialQuote = {
   key: string;
@@ -144,17 +144,13 @@ export function MarketOverviewWorkspace() {
     setQuotesError(null);
 
     try {
-      const payload = (await appSocketRequest<InstrumentsIntradayResponse>(
-        "instruments_intraday",
-        {
-          country: "IN",
-          exchange: "NSE",
-          active_only: "true",
-          limit: QUOTES_PAGE_SIZE,
-          offset: quotesOffset
-        },
-        { timeoutMs: 10000 }
-      )) as InstrumentsIntradayResponse;
+      const payload = (await endpoints.instrumentsIntraday({
+        country: "IN",
+        exchange: "NSE",
+        active_only: "true",
+        limit: QUOTES_PAGE_SIZE,
+        offset: quotesOffset
+      })) as InstrumentsIntradayResponse;
 
       const nextResults = payload.results ?? [];
       const nextQuotes = nextResults.map((item): FinancialQuote => {
@@ -231,14 +227,10 @@ export function MarketOverviewWorkspace() {
     setStoriesError(null);
 
     try {
-      const payload = (await appSocketRequest<CalendarEventsResponse>(
-        "calendar_all",
-        {
-          limit: STORIES_PAGE_SIZE,
-          offset: storiesOffset
-        },
-        { timeoutMs: 10000 }
-      )) as CalendarEventsResponse;
+      const payload = (await endpoints.calendarAll({
+        limit: STORIES_PAGE_SIZE,
+        offset: storiesOffset
+      })) as CalendarEventsResponse;
       const nextEvents = payload.events ?? [];
 
       setStories((prev) => {
@@ -428,9 +420,4 @@ export function MarketOverviewWorkspace() {
     </div>
   );
 }
-
-
-
-
-
 

@@ -5,7 +5,6 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { endpoints } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/client";
-import { appSocketRequest } from "@/lib/ws/appSocketClient";
 import type { SearchSymbolResult } from "@/lib/types/api";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { useTheme } from "@/components/theme/ThemeProvider";
@@ -354,7 +353,6 @@ export function Sidebar() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [, startTransition] = useTransition();
   const suppressRemoteUntilRef = useRef(0);
-  const searchRequestSeqRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [communityOpen, setCommunityOpen] = useState(false);
@@ -395,44 +393,30 @@ export function Sidebar() {
       return;
     }
 
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
-      const requestSeq = searchRequestSeqRef.current + 1;
-      searchRequestSeqRef.current = requestSeq;
       setLoading(true);
       setSearchError(null);
-
       try {
-        const data = await appSocketRequest<{ results?: SearchSymbolResult[] }>(
-          "search_symbols",
-          { q, limit: 20 },
-          { timeoutMs: 5000 }
-        );
-        if (searchRequestSeqRef.current !== requestSeq) return;
-        const rows = Array.isArray(data?.results) ? data.results.map(mapSearchResultToItem) : [];
+        const data = await endpoints.searchSuggest(q, 20, controller.signal);
+        if (controller.signal.aborted) return;
+        const rows = Array.isArray(data.results) ? data.results.map(mapSearchResultToItem) : [];
         setResults(rows);
-      } catch {
-        if (searchRequestSeqRef.current !== requestSeq) return;
-        try {
-          const data = await endpoints.searchSuggest(q, 20);
-          if (searchRequestSeqRef.current !== requestSeq) return;
-          const rows = Array.isArray(data.results) ? data.results.map(mapSearchResultToItem) : [];
-          setResults(rows);
-        } catch (err) {
-          if (searchRequestSeqRef.current !== requestSeq) return;
-          if (err instanceof ApiError && err.status >= 500) {
-            suppressRemoteUntilRef.current = Date.now() + 30000;
-          }
-          setSearchError("Search backend unavailable, showing local results");
-          setResults(fallbackFiltered);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (err instanceof ApiError && err.status >= 500) {
+          suppressRemoteUntilRef.current = Date.now() + 30000;
         }
+        setSearchError("Search backend unavailable, showing local results");
+        setResults(fallbackFiltered);
       } finally {
-        if (searchRequestSeqRef.current === requestSeq) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       }
     }, 250);
-
-    return () => {
+  return () => {
+      controller.abort();
       clearTimeout(timer);
     };
   }, [fallbackFiltered, query, searchOpen]);
@@ -1416,4 +1400,3 @@ export function Sidebar() {
     </header>
   );
 }
-

@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildMarketStreamWsUrl } from "@/lib/ws/base";
 
-const NSE_HEATMAP_WS = buildMarketStreamWsUrl("nse", "heatmap");
+const NSE_HEATMAP_WS =
+  "wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap";
 
 export type ColorBucket =
   | "deep_green"
