@@ -36,6 +36,13 @@ export default async function StockPage({ params, searchParams }: StockPageProps
   const normalized = decoded.toUpperCase();
   const qp = (await searchParams) ?? {};
   const initialInstrumentId = String(qp.instrument_id ?? "").trim();
-  return <StockFundamentalsPage symbol={normalized} initialInstrumentId={initialInstrumentId} />;
+  return (
+    <StockFundamentalsPage
+      symbol={normalized}
+      initialInstrumentId={initialInstrumentId}
+      activeTab="overview"
+    />
+  );
 }
+
 

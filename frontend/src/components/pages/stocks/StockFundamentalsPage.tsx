@@ -1,19 +1,53 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
-import { endpoints } from "@/lib/api/endpoints";
-import { ApiError } from "@/lib/api/client";
 import type { SearchSymbolResult } from "@/lib/types/api";
+import { subscribeJsonSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
 import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/format";
 
 interface StockFundamentalsPageProps {
   symbol: string;
   initialInstrumentId?: string;
+  activeTab?: string;
 }
 
 type ChartRange = "1D" | "5D" | "1M" | "6M" | "YTD" | "1Y" | "5Y" | "10Y" | "All";
+type StockFundamentalsTabKey =
+  | "overview"
+  | "financials"
+  | "news"
+  | "documents"
+  | "community"
+  | "technicals"
+  | "forecasts"
+  | "seasonals"
+  | "options"
+  | "bonds"
+  | "etfs";
 
+const stockFundamentalsTabs: Array<{ key: StockFundamentalsTabKey; label: string }> = [
+  { key: "overview", label: "Overview" },
+  { key: "financials", label: "Financials" },
+  { key: "news", label: "News" },
+  { key: "documents", label: "Documents" },
+  { key: "community", label: "Community" },
+  { key: "technicals", label: "Technicals" },
+  { key: "forecasts", label: "Forecasts" },
+  { key: "seasonals", label: "Seasonals" },
+  { key: "options", label: "Options" },
+  { key: "bonds", label: "Bonds" },
+  { key: "etfs", label: "ETFs" }
+];
+
+function normalizeStockTab(value: string | undefined): StockFundamentalsTabKey {
+  const normalized = String(value ?? "")
+    .trim()
+    .toLowerCase();
+  const match = stockFundamentalsTabs.find((tab) => tab.key === normalized);
+  return match?.key ?? "overview";
+}
 const chartRanges: ChartRange[] = ["1D", "5D", "1M", "6M", "YTD", "1Y", "5Y", "10Y", "All"];
 
 interface CalendarAnnouncement {
@@ -420,7 +454,7 @@ function SymbolLogo({ symbol, theme, size = 48, instrument_id }: { symbol: strin
   );
 }
 
-export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFundamentalsPageProps) {
+export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }: StockFundamentalsPageProps) {
   const { theme } = useTheme();
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const [profile, setProfile] = useState<unknown>(null);
@@ -438,6 +472,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [range, setRange] = useState<ChartRange>("1D");
+  const activeTabKey = useMemo(() => normalizeStockTab(activeTab), [activeTab]);
 
   useEffect(() => {
     setShowProductsDropdown(false);
@@ -464,166 +499,101 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
       return;
     }
 
-    let cancelled = false;
-    const load = async () => {
-      setLoading(true);
-      setError("");
-      setInstrumentPrice(null);
-      setRelatedStocks([]);
-      setRelatedBy("");
-      setRelatedValue("");
-      try {
-        let instrumentId = initialInstrumentId?.trim() ?? "";
-        let profileData: unknown = null;
+    setLoading(true);
+    setError("");
+    setInstrumentPrice(null);
+    setRelatedStocks([]);
+    setRelatedBy("");
+    setRelatedValue("");
 
-        if (instrumentId) {
-          try {
-            profileData = await endpoints.secCompanyProfile(instrumentId);
-          } catch (err) {
-            if (err instanceof ApiError && err.status === 404) {
-              instrumentId = "";
-            } else {
-              throw err;
-            }
-          }
-        }
+    const query = new URLSearchParams();
+    query.set("symbol", normalized);
+    query.set("tab", activeTabKey);
+    if (typeof window !== "undefined") {
+      const fromPath = String(window.location.pathname ?? "").trim();
+      if (fromPath) query.set("from", fromPath);
+    }
+    if ((initialInstrumentId ?? "").trim()) {
+      query.set("instrument_id", (initialInstrumentId ?? "").trim());
+    }
 
-        if (!instrumentId) {
-          const searchData = await endpoints.searchSymbols(normalized, 20);
-          const candidates = resolveInstrumentCandidates(searchData.results ?? [], normalized);
-          if (candidates.length === 0) {
-            throw new Error(`No instrument_id found for ${normalized}`);
-          }
-
-          for (const candidate of candidates) {
-            try {
-              profileData = await endpoints.secCompanyProfile(candidate);
-              instrumentId = candidate;
-              break;
-            } catch (err) {
-              if (err instanceof ApiError && err.status === 404) continue;
-              throw err;
-            }
-          }
-        }
-
-        if (!instrumentId) {
-          throw new Error(`No fundamentals data found for ${normalized} across available listings.`);
-        }
-
-        const fetchOptionalPages = async (
-          fetchPage: (page: number) => Promise<unknown>,
-          selectRows: (payload: unknown) => Record<string, unknown>[]
-        ): Promise<Record<string, unknown>[]> => {
-          try {
-            return await fetchAllPages(fetchPage, selectRows);
-          } catch (err) {
-            if (err instanceof ApiError && err.status === 404) {
-              return [];
-            }
-            throw err;
-          }
-        };
-
-        const profileRow = asRecord(profileData) ?? {};
-        const nestedProfile = asRecord(profileRow.profile) ?? {};
-        const isETF = pickString(profileRow, ["asset_class"]).toUpperCase() === "ETF" ||
-          pickString(nestedProfile, ["asset_class"]).toUpperCase() === "ETF";
-
-        let financialData: Record<string, unknown>[] = [];
-        let ratioData: Record<string, unknown>[] = [];
-        let earningsData: Record<string, unknown>[] = [];
-
-        if (!isETF) {
-          [financialData, ratioData, earningsData] = await Promise.all([
-            fetchOptionalPages(
-              (page) => endpoints.secFinancials(instrumentId, page, 100),
-              (payload) => {
-                const rec = asRecord(payload);
-                return asRows(rec?.records ?? rec?.data);
-              }
-            ),
-            fetchOptionalPages(
-              (page) => endpoints.secRatios(instrumentId, page, 100),
-              (payload) => {
-                const rec = asRecord(payload);
-                return asRows(rec?.data);
-              }
-            ),
-            fetchOptionalPages(
-              (page) => endpoints.secEarnings(instrumentId, page, 100),
-              (payload) => {
-                const rec = asRecord(payload);
-                return asRows(rec?.data);
-              }
-            )
-          ]);
-        }
-
-        let announcementCards: NewsCard[] = [];
-        try {
-          const announcementsPayload = await endpoints.calendarAnnouncements({ limit: 40 });
-          announcementCards = extractAnnouncements(announcementsPayload, normalized);
-        } catch {
-          announcementCards = [];
-        }
-
-        let priceData: unknown = null;
-        try {
-          priceData = await endpoints.instrumentsPrice(instrumentId, {
-            active_only: "true"
-          });
-        } catch {
-          priceData = null;
-        }
-
-        let relatedData: unknown = null;
-        try {
-          relatedData = await endpoints.instrumentsRelated(instrumentId, {
-            limit: 8,
-            active_only: "true"
-          });
-        } catch {
-          relatedData = null;
-        }
-
-        const listingProducts = buildExchangeProductsFromListings(profileData, instrumentId, normalized);
-
-        const related = extractRelatedStocks(relatedData);
-        const filteredRelated = related.cards
-          .filter((item) => item.symbol !== normalized)
-          .slice(0, 8);
-
-        if (cancelled) return;
-        setResolvedInstrumentId(instrumentId);
-        setProfile(profileData);
-        setExchangeProducts(listingProducts);
-        setFinancials(financialData);
-        setRatios(ratioData);
-        setEarnings(earningsData);
-        setNewsItems(announcementCards);
-        setInstrumentPrice(priceData);
-        setRelatedStocks(filteredRelated);
-        setRelatedBy(related.relatedBy);
-        setRelatedValue(related.relatedValue);
-      } catch (err) {
-        if (cancelled) return;
-        setExchangeProducts([]);
-        if (err instanceof ApiError && err.status === 404) {
-          setError(`No fundamentals data found for ${normalized}. Try a different exchange listing or symbol.`);
-        } else {
-          setError(err instanceof Error ? err.message : "Failed to fetch fundamentals");
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
+    const normalizeSocketStateError = (state: AppSocketState) => {
+      if (state === "error") {
+        setError((prev) => prev || "Fundamentals websocket connection failed.");
       }
     };
 
-    void load();
+    const unsubscribe = subscribeJsonSocket<{ type?: string; data?: unknown }>(
+      `/v1/ws/stocks/fundamentals?${query.toString()}`,
+      {
+        onState: normalizeSocketStateError,
+        onMessage: (message) => {
+          const type = String(message?.type ?? "").trim().toLowerCase();
+          const data = asRecord(message?.data) ?? {};
+
+          if (type === "stockfundamental_loading") {
+            setLoading(true);
+            return;
+          }
+
+          if (type === "stockfundamental_error") {
+            const details = pickString(data, ["message"]) || `No fundamentals data found for ${normalized}.`;
+            setError(details);
+            setExchangeProducts([]);
+            setLoading(false);
+            return;
+          }
+
+          if (type !== "stockfundamental_snapshot") {
+            return;
+          }
+
+          const rawRelated = asRows(data.related_stocks).map((row) => ({
+            instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
+            symbol: pickString(row, ["symbol"]).toUpperCase(),
+            name: pickString(row, ["name"]) || pickString(row, ["symbol"]).toUpperCase(),
+            exchange: pickString(row, ["exchange", "market"]),
+            value: pickNumber(row, ["value", "last_price", "price"]),
+            changePct: pickNumber(row, ["changePct", "change_pct", "pct", "percent_change"])
+          })).filter((item) => item.symbol.length > 0);
+
+          const rawNews = asRows(data.news_items).map((row, idx) => ({
+            id: pickString(row, ["id"]) || `news-${idx}`,
+            title: pickString(row, ["title"]),
+            source: pickString(row, ["source"]) || "MarketLens",
+            dateText: pickString(row, ["dateText", "date", "time"]) || "recent"
+          })).filter((item) => item.title.length > 0);
+
+          const rawProducts = asRows(data.exchange_products).map((row) => ({
+            instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
+            symbol: pickString(row, ["symbol"]).toUpperCase(),
+            isin: pickString(row, ["isin"]),
+            exchange: pickString(row, ["exchange"]),
+            source: pickString(row, ["source"]) || pickString(row, ["exchange"]),
+            currency: pickString(row, ["currency"]).toUpperCase()
+          })).filter((item) => item.instrumentId && item.exchange);
+
+          setResolvedInstrumentId(pickString(data, ["instrument_id"]));
+          setProfile(data.profile ?? null);
+          setExchangeProducts(rawProducts);
+          setFinancials(asRows(data.financials));
+          setRatios(asRows(data.ratios));
+          setEarnings(asRows(data.earnings));
+          setNewsItems(rawNews);
+          setInstrumentPrice(data.instrument_price ?? null);
+          setRelatedStocks(rawRelated.slice(0, 8));
+          setRelatedBy(pickString(data, ["related_by"]));
+          setRelatedValue(pickString(data, ["related_value"]));
+          setError("");
+          setLoading(false);
+        }
+      }
+    );
+
     return () => {
-      cancelled = true;
+      unsubscribe();
     };
-  }, [symbol, initialInstrumentId]);
+  }, [symbol, initialInstrumentId, activeTabKey]);
 
   const profileRec = asRecord(profile) ?? {};
   const profileInfo = asRecord(profileRec.profile) ?? {};
@@ -860,6 +830,8 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   }).join(" ");
   const badgeClasses = absChange >= 0 ? "text-[#009f8f]" : "text-[#d14d60]";
   const chartStroke = absChange >= 0 ? "#009f8f" : "#d14d60";
+  const encodedSymbol = encodeURIComponent(symbol);
+  const activeInstrumentIdForLinks = (resolvedInstrumentId || (initialInstrumentId ?? "").trim());
   const isDark = theme === "dark";
   const productToggleClass = isDark
     ? "inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#141f32] px-3 py-1.5 text-(--text) hover:bg-[#1a2940]"
@@ -991,23 +963,32 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
 
         <div className="mt-5 border-b border-(--border)">
           <div className="flex flex-wrap gap-4 pb-2 text-[0.84rem] text-(--text-muted)">
-            {[
-              "Overview",
-              "Financials",
-              "News",
-              "Documents",
-              "Community",
-              "Technicals",
-              "Forecasts",
-              "Seasonals",
-              "Options",
-              "Bonds",
-              "ETFs"
-            ].map((tab, idx) => (
-              <button key={tab} type="button" className={idx === 0 ? "border-b-2 border-(--text) pb-1 font-semibold text-(--text)" : "pb-1 hover:text-(--text)"}>
-                {tab}
-              </button>
-            ))}
+            {
+            stockFundamentalsTabs.map((tab) => {
+              const href =
+                tab.key === "overview"
+                  ? `/stocks/${encodedSymbol}`
+                  : `/stocks/${encodedSymbol}/${tab.key}`;
+              const isActive = tab.key === activeTabKey;
+              return (
+                <Link
+                  key={tab.key}
+                  href={
+                    activeInstrumentIdForLinks
+                      ? { pathname: href, query: { instrument_id: activeInstrumentIdForLinks } }
+                      : href
+                  }
+                  className={
+                    isActive
+                      ? "border-b-2 border-(--text) pb-1 font-semibold text-(--text)"
+                      : "pb-1 hover:text-(--text)"
+                  }
+                >
+                  {tab.label}
+                </Link>
+              );
+            })
+          }
           </div>
         </div>
 

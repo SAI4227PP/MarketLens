@@ -458,6 +458,118 @@ function mergeDeltaIntoPoints(
     .map((row) => bySymbol.get(row.symbol) ?? row);
 }
 
+type SharedHeatmapState = "connecting" | "open" | "error" | "closed";
+
+type HeatmapSubscriber = {
+  onState: (state: SharedHeatmapState) => void;
+  onMessage: (raw: string) => void;
+};
+
+const heatmapSubscribers = new Set<HeatmapSubscriber>();
+let sharedHeatmapSocket: WebSocket | null = null;
+let sharedHeatmapReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+function emitHeatmapState(state: SharedHeatmapState): void {
+  heatmapSubscribers.forEach((subscriber) => subscriber.onState(state));
+}
+
+function emitHeatmapMessage(raw: string): void {
+  heatmapSubscribers.forEach((subscriber) => subscriber.onMessage(raw));
+}
+
+function clearHeatmapReconnectTimer(): void {
+  if (sharedHeatmapReconnectTimer) {
+    clearTimeout(sharedHeatmapReconnectTimer);
+    sharedHeatmapReconnectTimer = null;
+  }
+}
+
+function closeSharedHeatmapSocket(): void {
+  const socket = sharedHeatmapSocket;
+  sharedHeatmapSocket = null;
+  clearHeatmapReconnectTimer();
+  if (!socket) return;
+
+  socket.onopen = null;
+  socket.onmessage = null;
+  socket.onerror = null;
+  socket.onclose = null;
+
+  if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+    socket.close();
+  }
+}
+
+function scheduleSharedHeatmapReconnect(): void {
+  if (heatmapSubscribers.size === 0 || sharedHeatmapReconnectTimer) return;
+
+  sharedHeatmapReconnectTimer = setTimeout(() => {
+    sharedHeatmapReconnectTimer = null;
+    connectSharedHeatmapSocket();
+  }, 3000);
+}
+
+function connectSharedHeatmapSocket(): void {
+  if (heatmapSubscribers.size === 0) return;
+
+  if (
+    sharedHeatmapSocket &&
+    (sharedHeatmapSocket.readyState === WebSocket.OPEN ||
+      sharedHeatmapSocket.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
+  clearHeatmapReconnectTimer();
+  emitHeatmapState("connecting");
+
+  let socket: WebSocket;
+  try {
+    socket = new WebSocket(NSE_HEATMAP_WS);
+  } catch {
+    emitHeatmapState("error");
+    scheduleSharedHeatmapReconnect();
+    return;
+  }
+
+  sharedHeatmapSocket = socket;
+
+  socket.onopen = () => {
+    if (sharedHeatmapSocket !== socket) return;
+    emitHeatmapState("open");
+  };
+
+  socket.onmessage = (event) => {
+    if (sharedHeatmapSocket !== socket) return;
+    emitHeatmapMessage(String(event.data));
+  };
+
+  socket.onerror = () => {
+    if (sharedHeatmapSocket !== socket) return;
+    emitHeatmapState("error");
+  };
+
+  socket.onclose = () => {
+    if (sharedHeatmapSocket === socket) {
+      sharedHeatmapSocket = null;
+    }
+    emitHeatmapState("closed");
+    scheduleSharedHeatmapReconnect();
+  };
+}
+
+function subscribeSharedHeatmap(subscriber: HeatmapSubscriber): () => void {
+  heatmapSubscribers.add(subscriber);
+  connectSharedHeatmapSocket();
+
+  return () => {
+    heatmapSubscribers.delete(subscriber);
+    if (heatmapSubscribers.size === 0) {
+      closeSharedHeatmapSocket();
+    }
+  };
+}
+
 export function useNseHeatmapStream(enabled: boolean): {
   livePoints: IndianStockHeatmapPoint[];
   connState: ConnectionState;
@@ -476,13 +588,11 @@ export function useNseHeatmapStream(enabled: boolean): {
       setLivePoints([]);
       bufferRef.current = [];
       hasLiveDataRef.current = false;
+      lastSeqByScopeRef.current.clear();
       return;
     }
 
     setConnState("connecting");
-    let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let closedByUnmount = false;
 
     const flushBuffered = () => {
       if (rafRef.current !== null) return;
@@ -492,17 +602,23 @@ export function useNseHeatmapStream(enabled: boolean): {
       });
     };
 
-    const connect = () => {
-      ws = new WebSocket(NSE_HEATMAP_WS);
-      setConnState("connecting");
+    const unsubscribe = subscribeSharedHeatmap({
+      onState: (state) => {
+        if (state === "connecting") {
+          setConnState("connecting");
+          return;
+        }
 
-      ws.onopen = () => {
-        setConnState(hasLiveDataRef.current ? "live" : "connecting");
-      };
+        if (state === "open") {
+          setConnState(hasLiveDataRef.current ? "live" : "connecting");
+          return;
+        }
 
-      ws.onmessage = (event) => {
+        setConnState((prev) => (prev === "live" ? prev : "disconnected"));
+      },
+      onMessage: (raw) => {
         try {
-          const payload = JSON.parse(event.data) as WsEnvelope;
+          const payload = JSON.parse(raw) as WsEnvelope;
 
           const snapshotRows = toPointsFromWs(payload);
           if (snapshotRows.length > 0) {
@@ -547,47 +663,14 @@ export function useNseHeatmapStream(enabled: boolean): {
         } catch {
           setConnState((prev) => (prev === "live" ? prev : "disconnected"));
         }
-      };
-
-      ws.onerror = () => {
-        setConnState((prev) => (prev === "live" ? prev : "disconnected"));
-      };
-
-      ws.onclose = () => {
-        if (closedByUnmount) return;
-        setConnState((prev) =>
-          prev === "live" && hasLiveDataRef.current ? "live" : "disconnected"
-        );
-        reconnectTimer = setTimeout(connect, 3000);
-      };
-    };
-
-    connect();
+      }
+    });
 
     return () => {
-      closedByUnmount = true;
+      unsubscribe();
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
-      }
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (ws) {
-        const socket = ws;
-        socket.onmessage = null;
-        socket.onerror = null;
-        socket.onclose = null;
-
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.close();
-        } else if (socket.readyState === WebSocket.CONNECTING) {
-          socket.addEventListener(
-            "open",
-            () => {
-              if (socket.readyState === WebSocket.OPEN) socket.close();
-            },
-            { once: true }
-          );
-        }
       }
     };
   }, [enabled]);
@@ -595,7 +678,4 @@ export function useNseHeatmapStream(enabled: boolean): {
   const stablePoints = useMemo(() => livePoints, [livePoints]);
   return { livePoints: stablePoints, connState };
 }
-
-
-
 
