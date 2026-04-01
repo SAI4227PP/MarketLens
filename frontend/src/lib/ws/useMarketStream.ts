@@ -1,56 +1,103 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { StreamTick } from "@/lib/types/api";
+import { appSocketSubscribeMarketStream } from "@/lib/ws/appSocketClient";
 
-function deriveWsBase(): string {
-  const explicitWs = process.env.NEXT_PUBLIC_WS_BASE_URL?.trim();
-  if (explicitWs) {
-    return explicitWs.replace(/\/$/, "");
+function parseStreamOptions(path: string): { stream: string; provider?: string } {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  const queryStart = normalized.indexOf("?");
+  if (queryStart < 0) {
+    return { stream: "ticks" };
   }
 
-  const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-  if (apiBase) {
-    try {
-      const url = new URL(apiBase);
-      if (url.protocol === "https:") {
-        url.protocol = "wss:";
-      } else if (url.protocol === "http:") {
-        url.protocol = "ws:";
-      }
-      return url.toString().replace(/\/$/, "");
-    } catch {
-      // Fall through to safe hosted default.
-    }
-  }
+  const query = normalized.slice(queryStart + 1);
+  const params = new URLSearchParams(query);
+  const stream = (params.get("stream") ?? "ticks").trim().toLowerCase() || "ticks";
+  const providerRaw = params.get("provider");
+  const provider = providerRaw ? providerRaw.trim().toLowerCase() : undefined;
 
-  return "wss://backend.trackeatfit.me";
+  return { stream, provider };
 }
 
-const WS_BASE = deriveWsBase();
+function normalizeTickPayload(data: unknown): StreamTick {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { raw: data } as StreamTick;
+  }
+
+  const envelope = data as Record<string, unknown>;
+  const nested = envelope.data;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    return nested as StreamTick;
+  }
+  return envelope as StreamTick;
+}
 
 export function useMarketStream(path = "/v1/ws/market/stream") {
   const [latest, setLatest] = useState<StreamTick | null>(null);
   const [connected, setConnected] = useState(false);
+  const [isVisible, setIsVisible] = useState(
+    typeof document === "undefined" ? true : document.visibilityState === "visible"
+  );
+  const unsubscribeRef = useRef<(() => void) | null>(null);
+  const options = useMemo(() => parseStreamOptions(path), [path]);
 
   useEffect(() => {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-    const ws = new WebSocket(`${WS_BASE}${normalizedPath}`);
+    if (typeof document === "undefined") return;
+    const onVisibility = () => {
+      setIsVisible(document.visibilityState === "visible");
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
-    ws.onopen = () => setConnected(true);
-    ws.onclose = () => setConnected(false);
-    ws.onerror = () => setConnected(false);
-    ws.onmessage = (event) => {
+  useEffect(() => {
+    let closed = false;
+
+    if (!isVisible) {
+      setConnected(false);
+      if (unsubscribeRef.current) {
+        unsubscribeRef.current();
+        unsubscribeRef.current = null;
+      }
+      return;
+    }
+
+    setConnected(false);
+
+    const run = async () => {
       try {
-        const payload = JSON.parse(event.data) as StreamTick;
-        setLatest(payload);
+        const unsubscribe = await appSocketSubscribeMarketStream(options, (data) => {
+          if (closed) return;
+          setLatest(normalizeTickPayload(data));
+        });
+
+        if (closed) {
+          unsubscribe();
+          return;
+        }
+
+        unsubscribeRef.current = unsubscribe;
+        setConnected(true);
       } catch {
-        setLatest({ raw: event.data });
+        if (closed) return;
+        setConnected(false);
       }
     };
 
-    return () => ws.close();
-  }, [path]);
+    void run();
+
+    return () => {
+      closed = true;
+      setConnected(false);
+      if (unsubscribeRef.current) {
+        unsubscribeRef.current();
+        unsubscribeRef.current = null;
+      }
+    };
+  }, [options, isVisible]);
 
   return { latest, connected };
 }

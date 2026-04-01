@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { endpoints } from "@/lib/api/endpoints";
 import { ApiError } from "@/lib/api/client";
+import { appSocketRequest } from "@/lib/ws/appSocketClient";
 import type { SearchSymbolResult } from "@/lib/types/api";
 import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/format";
 
@@ -473,6 +474,56 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
       setRelatedBy("");
       setRelatedValue("");
       try {
+        try {
+          const wsSnapshot = await appSocketRequest<Record<string, unknown>>(
+            "stock_load",
+            {
+              symbol: normalized,
+              instrument_id: initialInstrumentId?.trim() || undefined
+            },
+            { timeoutMs: 20000 }
+          );
+          const wsRec = asRecord(wsSnapshot) ?? {};
+          const wsInstrumentId = pickString(wsRec, ["instrument_id"]) || initialInstrumentId?.trim() || "";
+          const wsProfile = wsRec.profile ?? null;
+
+          if (wsInstrumentId && wsProfile) {
+            const wsFinancials = asRows(wsRec.financials);
+            const wsRatios = asRows(wsRec.ratios);
+            const wsEarnings = asRows(wsRec.earnings);
+
+            let announcementCards: NewsCard[] = [];
+            try {
+              const announcementsPayload = await endpoints.calendarAnnouncements({ limit: 40 });
+              announcementCards = extractAnnouncements(announcementsPayload, normalized);
+            } catch {
+              announcementCards = [];
+            }
+
+            const listingProducts = buildExchangeProductsFromListings(wsProfile, wsInstrumentId, normalized);
+            const related = extractRelatedStocks(wsRec.related);
+            const filteredRelated = related.cards
+              .filter((item) => item.symbol !== normalized)
+              .slice(0, 8);
+
+            if (cancelled) return;
+            setResolvedInstrumentId(wsInstrumentId);
+            setProfile(wsProfile);
+            setExchangeProducts(listingProducts);
+            setFinancials(wsFinancials);
+            setRatios(wsRatios);
+            setEarnings(wsEarnings);
+            setNewsItems(announcementCards);
+            setInstrumentPrice(wsRec.price ?? null);
+            setRelatedStocks(filteredRelated);
+            setRelatedBy(related.relatedBy);
+            setRelatedValue(related.relatedValue);
+            return;
+          }
+        } catch {
+          // Fallback to REST sequence below when websocket snapshot is unavailable.
+        }
+
         let instrumentId = initialInstrumentId?.trim() ?? "";
         let profileData: unknown = null;
 
