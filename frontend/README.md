@@ -6,8 +6,16 @@
 3. Start dev server: `npm run dev`
 
 ## Backend integration
-- API base: `NEXT_PUBLIC_API_BASE_URL` (default `http://localhost:8080`)
-- WS base: `NEXT_PUBLIC_WS_BASE_URL` (default `ws://localhost:8080`)
+- HTTP API calls use same-origin proxy: `/api/backend/*`
+- Proxy target origin env: `NEXT_PUBLIC_API_BACKEND_ORIGIN` (default `https://backend.trackeatfit.me`)
+- WS base: `NEXT_PUBLIC_WS_BASE_URL` (optional; when omitted, derived from API base only when API base is absolute)
+
+Streaming troubleshooting:
+- If websocket points to localhost unexpectedly, set:
+  - `NEXT_PUBLIC_WS_BASE_URL=wss://backend.trackeatfit.me`
+- For local backend development, set:
+  - `NEXT_PUBLIC_API_BACKEND_ORIGIN=http://localhost:8080`
+  - `NEXT_PUBLIC_WS_BASE_URL=ws://localhost:8080`
 
 Fundamentals integration note:
 - Resolve `instrument_id` using `GET /v1/search?q=<symbol>` first.

@@ -34,6 +34,7 @@ func getAlpacaRESTConnector() (*connectors.AlpacaConnector, error) {
 			APIKey:              key,
 			APISecret:           secret,
 			PostgresDSN:         envOrDefault("MARKET_DATA_POSTGRES_DSN", "postgres://marketlens:marketlens@localhost:5432/market_data?sslmode=disable"),
+			RESTRequestsPerSec:  intEnvOrDefault("ALPACA_REST_REQUESTS_PER_SEC", 3),
 			Universe:            connectors.UniverseConfig{SymbolMode: "all"},
 			MaxSymbols:          intEnvOrDefault("ALPACA_MAX_SYMBOLS", loadAlpacaMaxSymbolsFromFile(50)),
 		}
@@ -66,10 +67,26 @@ func loadAlpacaCredentialsFromFile() (string, string) {
 	key := strings.TrimSpace(cfg.Alpaca.APIKey)
 	secret := strings.TrimSpace(cfg.Alpaca.APISecret)
 	if key == "" {
-		key = strings.TrimSpace(cfg.Alpaca.KeyEnv)
+		rawKey := strings.TrimSpace(cfg.Alpaca.KeyEnv)
+		if rawKey != "" {
+			if envValue := strings.TrimSpace(os.Getenv(rawKey)); envValue != "" {
+				key = envValue
+			} else {
+				// Backward compatible fallback for deployments that store literal key in key_env.
+				key = rawKey
+			}
+		}
 	}
 	if secret == "" {
-		secret = strings.TrimSpace(cfg.Alpaca.SecretEnv)
+		rawSecret := strings.TrimSpace(cfg.Alpaca.SecretEnv)
+		if rawSecret != "" {
+			if envValue := strings.TrimSpace(os.Getenv(rawSecret)); envValue != "" {
+				secret = envValue
+			} else {
+				// Backward compatible fallback for deployments that store literal secret in secret_env.
+				secret = rawSecret
+			}
+		}
 	}
 	return key, secret
 }

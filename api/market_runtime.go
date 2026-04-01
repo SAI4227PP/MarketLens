@@ -108,15 +108,16 @@ func startNSERealtimeRuntime(ctx context.Context, brokers []string, topicPrefix 
 }
 
 func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPrefix string) {
-	apiKey, apiSecret := loadAlpacaCredentialsFromFile()
+	apiKey, apiSecret := loadAlpacaCredentials()
 	if apiKey == "" || apiSecret == "" {
-		log.Print("market runtime alpaca skipped: config/alpaca.yaml missing api_key/api_secret (or key_env/secret_env)")
+		log.Print("market runtime alpaca skipped: missing ALPACA_API_KEY/ALPACA_API_SECRET or config/alpaca.yaml api_key/api_secret (or key_env/secret_env)")
 		return
 	}
 
 	sinks := buildMarketRuntimeSinks(ctx, "ALPACA")
 	groupID := envOrDefault("KAFKA_MARKET_PROCESSOR_ALPACA_GROUP_ID", "marketlens_stream_processor_alpaca")
 	startKafkaProcessorLoop(ctx, brokers, topicPrefix, "alpaca", groupID, sinks.redisStream, sinks.clickhouseStream, sinks.postgresStream)
+	marketStart, marketEnd, marketTz := loadAlpacaMarketScheduleConfig()
 
 	kafkaStream := streaming.NewKafkaStream(brokers, topicPrefix)
 	alpacaConnector := connectors.NewAlpacaConnectorWithConfig(connectors.AlpacaConfig{
@@ -135,6 +136,10 @@ func startAlpacaRealtimeRuntime(ctx context.Context, brokers []string, topicPref
 		MaxSymbols:              intEnvOrDefault("ALPACA_MAX_SYMBOLS", loadAlpacaMaxSymbolsFromFile(300)),
 		SnapshotPollInterval:    durationSecondsEnvOrDefault("ALPACA_SNAPSHOT_POLL_INTERVAL_SECONDS", 15),
 		UniverseRefreshInterval: durationSecondsEnvOrDefault("ALPACA_UNIVERSE_REFRESH_SECONDS", 600),
+		MarketStartTime:         strings.TrimSpace(envOrDefault("ALPACA_MARKET_START_TIME", marketStart)),
+		MarketEndTime:           strings.TrimSpace(envOrDefault("ALPACA_MARKET_END_TIME", marketEnd)),
+		MarketTimezone:          strings.TrimSpace(envOrDefault("ALPACA_MARKET_TIMEZONE", marketTz)),
+		CycleLogEvery:           intEnvOrDefault("ALPACA_CYCLE_LOG_EVERY", 5),
 	})
 	alpacaConnector.SetKafkaChannelPublisher(kafkaStream.PublishToChannelWithKey)
 
@@ -166,7 +171,7 @@ func buildMarketRuntimeSinks(ctx context.Context, sourcePrefix string) marketRun
 	}
 
 	redisAddr := envOrDefault(prefix+"_REDIS_ADDR", envOrDefault("REDIS_ADDR", "localhost:6379"))
-	redisKey := envOrDefault(prefix+"_TRADE_STREAM_KEY", envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+	redisKey := resolveCanonicalMarketRedisKey(prefix + "_TRADE_STREAM_KEY")
 	redisStream := streaming.NewRedisStream(redisAddr, redisKey)
 
 	clickhouseEndpoint := envOrDefault(prefix+"_CLICKHOUSE_ENDPOINT", envOrDefault("CLICKHOUSE_ENDPOINT", "http://localhost:8123"))
@@ -223,6 +228,27 @@ func buildMarketRuntimeSinks(ctx context.Context, sourcePrefix string) marketRun
 		clickhouseStream: clickhouseStream,
 		postgresStream:   postgresStream,
 	}
+}
+
+func resolveCanonicalMarketRedisKey(providerKeyEnv string) string {
+	marketKey := strings.TrimSpace(envOrDefault("MARKET_STREAM_KEY", "market.price.latest"))
+	if marketKey == "" {
+		marketKey = "market.price.latest"
+	}
+	providerKey := strings.TrimSpace(os.Getenv(strings.TrimSpace(providerKeyEnv)))
+	if providerKey == "" {
+		return marketKey
+	}
+	if strings.EqualFold(providerKey, marketKey) {
+		return providerKey
+	}
+	log.Printf(
+		"market runtime redis key mismatch provider_env=%s provider_key=%s market_key=%s using=MARKET_STREAM_KEY",
+		strings.TrimSpace(providerKeyEnv),
+		providerKey,
+		marketKey,
+	)
+	return marketKey
 }
 
 func startKafkaProcessorLoop(
@@ -394,7 +420,34 @@ type alpacaFileConfig struct {
 		SecretEnv string `yaml:"secret_env"`
 		MaxSymbols int   `yaml:"max_symbols"`
 		RealtimeSymbols int `yaml:"realtime_symbols"`
+		MarketStartTime string `yaml:"market_start_time"`
+		MarketEndTime   string `yaml:"market_end_time"`
+		MarketTimezone  string `yaml:"market_timezone"`
 	} `yaml:"alpaca"`
+}
+
+func loadAlpacaMarketScheduleConfig() (string, string, string) {
+	start := "09:30"
+	end := "16:00"
+	tz := "America/New_York"
+
+	raw, err := os.ReadFile("config/alpaca.yaml")
+	if err == nil {
+		var cfg alpacaFileConfig
+		if uerr := yaml.Unmarshal(raw, &cfg); uerr == nil {
+			if v := strings.TrimSpace(cfg.Alpaca.MarketStartTime); v != "" {
+				start = v
+			}
+			if v := strings.TrimSpace(cfg.Alpaca.MarketEndTime); v != "" {
+				end = v
+			}
+			if v := strings.TrimSpace(cfg.Alpaca.MarketTimezone); v != "" {
+				tz = v
+			}
+		}
+	}
+
+	return start, end, tz
 }
 
 func loadNSEMarketScheduleConfig() (string, string, string) {
@@ -424,24 +477,50 @@ func loadNSEMarketScheduleConfig() (string, string, string) {
 	return start, end, tz
 }
 
-func loadAlpacaCredentialsFromFile() (string, string) {
+func loadAlpacaCredentials() (string, string) {
+	key := strings.TrimSpace(envOrDefault("ALPACA_API_KEY", "PKT5BQXWB2PMLPJHLYY2GRX2DD"))
+	secret := strings.TrimSpace(envOrDefault("ALPACA_API_SECRET", "BrHBAt9sMwALRZqXSEWaHWxVuaCrLuXk4VEoEyYXmjXu"))
+	if key != "" && secret != "" {
+		return key, secret
+	}
+
 	raw, err := os.ReadFile("config/alpaca.yaml")
 	if err != nil {
-		return "", ""
+		return key, secret
 	}
 
 	var cfg alpacaFileConfig
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return "", ""
+		return key, secret
 	}
 
-	key := strings.TrimSpace(cfg.Alpaca.APIKey)
-	secret := strings.TrimSpace(cfg.Alpaca.APISecret)
 	if key == "" {
-		key = strings.TrimSpace(cfg.Alpaca.KeyEnv)
+		key = strings.TrimSpace(cfg.Alpaca.APIKey)
 	}
 	if secret == "" {
-		secret = strings.TrimSpace(cfg.Alpaca.SecretEnv)
+		secret = strings.TrimSpace(cfg.Alpaca.APISecret)
+	}
+	if key == "" {
+		rawKey := strings.TrimSpace(cfg.Alpaca.KeyEnv)
+		if rawKey != "" {
+			if envValue := strings.TrimSpace(os.Getenv(rawKey)); envValue != "" {
+				key = envValue
+			} else {
+				// Backward compatible fallback for deployments that store literal key in key_env.
+				key = rawKey
+			}
+		}
+	}
+	if secret == "" {
+		rawSecret := strings.TrimSpace(cfg.Alpaca.SecretEnv)
+		if rawSecret != "" {
+			if envValue := strings.TrimSpace(os.Getenv(rawSecret)); envValue != "" {
+				secret = envValue
+			} else {
+				// Backward compatible fallback for deployments that store literal secret in secret_env.
+				secret = rawSecret
+			}
+		}
 	}
 	return key, secret
 }

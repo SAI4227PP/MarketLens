@@ -5,6 +5,7 @@ Covers Redis storage, pub/sub, and websocket delivery for:
 - ticks (`trades`, `quotes`, `snapshots`)
 - candles (`last`, `final`)
 - heatmap (`indices + global merged sector view`)
+- calendar events (`calendar_announcements`, `calendar_actions`)
 
 Files:
 - `data/streaming/redis_stream.go`
@@ -12,6 +13,22 @@ Files:
 - `api/routes/router.go`
 - `data/streaming/kafka_market_processor.go`
 - `data/engines/heatmap/heatmap_engine.go`
+
+## Calendar Redis Keys
+For NSE calendar downstream cache:
+- `market.price.latest:calendar:nse:calendar_announcements`
+- `market.price.latest:calendar:nse:calendar_actions`
+
+Field model:
+- Redis hash field key: uppercased `event_id`
+- Value: strict JSON payload emitted by calendar Kafka consumer path
+
+Delete behavior:
+- `op = delete` removes hash field (`HDEL`) and still publishes update payload to pub/sub
+
+## Calendar Pub/Sub Channels
+- `market.price.latest:calendar:nse:calendar_announcements:updates`
+- `market.price.latest:calendar:nse:calendar_actions:updates`
 
 ## Heatmap Redis Keys
 For `NIFTY 50` (`NIFTY_50`):
@@ -142,6 +159,7 @@ Sample response:
     "ws_connections_total": 120,
     "ws_disconnects_total": 113,
     "ws_errors_total": 4,
+    "calendar_updates_sent_total": 321,
     "heatmap_updates_sent_total": 9876,
     "ws_slow_client_drops_total": 12
   }
@@ -162,7 +180,11 @@ Sample response:
 - WebSocket does not merge/coalesce symbol deltas; merge/coalesce is owned upstream (engine/consumer/Redis publish path).
 - Active websocket connections are capped (`20000`); above limit returns `503 Too many connections`.
 - Per-connection pending queue is capped (`1000`); overflow is treated as slow client and connection is dropped.
+- Calendar stream (`stream=calendar`) supports single or both calendar channels:
+  - single: `calendar_channel=calendar_actions` or `calendar_channel=calendar_announcements`
+  - both: `calendar_channel=calendar_announcements&calendar_channel=calendar_actions`
+- Calendar websocket snapshot reads Redis calendar cache hashes before live pub/sub updates.
 - Write-timeout handling:
   - heatmap: timeout-dropped message closes connection to force reconnect/resync.
-  - ticks/candles: timeout-dropped message is best-effort dropped and stream continues.
+  - ticks/candles/calendar: timeout-dropped message is best-effort dropped and stream continues.
 

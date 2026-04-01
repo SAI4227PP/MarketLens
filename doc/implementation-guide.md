@@ -288,7 +288,7 @@ Runtime execution note:
 - Core factors:
   - `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - aggregate tables: `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - derived tables/views: `prices_daily`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
+  - derived tables/views: `daily_candles`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
   - pre-ranked screener tables/views: `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
 - Earnings:
   - `nasdaq_earnings_calendar`, `nasdaq_stock_earnings`, `nasdaq_earnings_estimate`, `earnings_analytics`
@@ -316,7 +316,7 @@ Runtime execution note:
 - Time series engine:
   - allowlisted metrics only
   - interval-aware routing:
-  - `price` from `prices_daily` (`1d/1w/1mo`) or factor aggregates (`1m/5m/1h`)
+  - `price` from `daily_candles` (`1d/1w/1mo`) or factor aggregates (`1m/5m/1h`)
   - non-price metrics from `factor_timeseries`
   - `PREWHERE` symbol filtering for reduced I/O
 - Feature store engine:
@@ -377,7 +377,7 @@ Runtime execution note:
   - canonical topics: `market.<source>.trades|quotes|snapshots|bars|meta`
   - NSE index heatmap topic: `market.nse.indices`
 - Processor channel subscriptions:
-  - `source=nse` -> `trades`, `indices`
+  - `source=nse` -> `trades`, `snapshots`, `indices`, `calendar_announcements`, `calendar_actions`
   - `source=alpaca` -> `trades`, `quotes`, `meta`, `snapshots`
   - (avoids binding to channels that provider does not publish)
 - Stream processor behavior:
@@ -391,7 +391,7 @@ Runtime execution note:
   - trade payloads carry `price`/`size`; quote payloads carry `bid`/`ask`
 - Sinks:
   - Redis latest-price cache
-  - Postgres bar storage (`prices_intraday`, `prices_daily`)
+  - Postgres bar storage (`intraday_candles`, `daily_candles`)
   - ClickHouse stream sink
 - Client delivery:
   - `/v1/ws/market/stream` returns initial snapshot + live updates
@@ -437,12 +437,12 @@ Production storage currently includes:
 - Raw and operational:
   - `rest_data`
   - bar tables:
-  - `prices_intraday`
-  - `prices_daily`
+  - `intraday_candles`
+  - `daily_candles`
 - Fundamentals and factors:
   - `fundamentals_timeseries`, `fundamental_factors`, `factor_timeseries`, `factor_deltas`
   - `factor_agg_1m`, `factor_agg_5m`, `factor_agg_1h`
-  - `prices_daily`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
+  - `daily_candles`, `daily_returns`, `factor_snapshot`, `asset_factors_daily`
   - `factor_rank_snapshot`, `factor_rank_intraday`, `factor_rank_daily`, `factor_rank_sector`
   - `factor_definitions`, `factor_library_values`
 - Feature layer:

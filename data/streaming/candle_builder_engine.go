@@ -6,6 +6,8 @@ import (
 	"log"
 	"math"
 	"marketlens/data/connectors"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,12 +17,13 @@ const (
 	candleShardCount          = 32
 	candleCleanupEveryUpdates = 1024
 	candleStateTTL            = 30 * time.Minute
+	candleGapFillMaxIdle      = 10 * time.Minute
 	candlePublishMinInterval  = 200 * time.Millisecond
 	candleMaxStatesPerShard   = 10000
 	candleMaxGapFillSteps     = 1000
 	candleFloatEpsilon        = 0.000001
-	candleRedisQueueSize      = 8192
-	candleRedisWorkers        = 2
+	candleRedisQueueSize      = 32768
+	candleRedisWorkers        = 8
 )
 
 type Candle struct {
@@ -119,12 +122,21 @@ type CandleBuilderEngine struct {
 	intervalDurMs  map[string]int64
 	shards         []candleShard
 	redisPublishCh chan candlePublishRequest
+	redisWorkers   int
 	stopCh         chan struct{}
 	startOnce      sync.Once
 	stopOnce       sync.Once
 }
 
 func NewCandleBuilderEngine(redis *RedisStream) *CandleBuilderEngine {
+	redisQueueSize := envIntOrDefault("CANDLE_REDIS_QUEUE_SIZE", candleRedisQueueSize)
+	if redisQueueSize < 1024 {
+		redisQueueSize = 1024
+	}
+	redisWorkers := envIntOrDefault("CANDLE_REDIS_WORKERS", candleRedisWorkers)
+	if redisWorkers < 1 {
+		redisWorkers = 1
+	}
 	shards := make([]candleShard, candleShardCount)
 	for i := range shards {
 		shards[i] = candleShard{
@@ -145,7 +157,8 @@ func NewCandleBuilderEngine(redis *RedisStream) *CandleBuilderEngine {
 			"1m": int64(time.Minute / time.Millisecond),
 		},
 		shards:         shards,
-		redisPublishCh: make(chan candlePublishRequest, candleRedisQueueSize),
+		redisPublishCh: make(chan candlePublishRequest, redisQueueSize),
+		redisWorkers:   redisWorkers,
 		stopCh:         make(chan struct{}),
 	}
 }
@@ -173,7 +186,7 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 	}
 
 	switch eventType {
-	case "q", "snapshot":
+	case "q", "quote", "snapshot":
 		// Keep quote cache when quote data is present.
 		if evt.Bid > 0 && evt.Ask > 0 && evt.Ask >= evt.Bid {
 			processingTimeMs := time.Now().UTC().UnixMilli()
@@ -188,14 +201,18 @@ func (c *CandleBuilderEngine) Publish(ctx context.Context, evt connectors.Market
 				shard.mu.Unlock()
 			}
 		}
-		// NSE emits derived price updates where quote fields can be absent.
-		// Build candles from price updates for NSE even on snapshot events.
-		if source == "nse" && evt.Price > 0 {
+		// NSE and Alpaca may publish snapshot price updates without a corresponding trade tick
+		// in the current processing window; treat those as trade-like for candle continuity.
+		if (source == "nse" || source == "alpaca") && eventType == "snapshot" && evt.Price > 0 {
 			return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
 		}
 		return nil
-	case "t":
+	case "t", "trade":
+		// NSE can emit trade-price without reliable size; other sources require positive size.
 		if evt.Price <= 0 {
+			return nil
+		}
+		if source != "nse" && evt.Size <= 0 {
 			return nil
 		}
 		return c.updateCandlesFromTrade(ctx, primaryKey, symbol, evt)
@@ -209,7 +226,7 @@ func (c *CandleBuilderEngine) Start() {
 		return
 	}
 	c.startOnce.Do(func() {
-		for i := 0; i < candleRedisWorkers; i++ {
+		for i := 0; i < c.redisWorkers; i++ {
 			go c.runRedisPublishLoop()
 		}
 		go c.runGapFlushLoop()
@@ -370,6 +387,15 @@ func (c *CandleBuilderEngine) flushIdleCandles(ctx context.Context, processingTi
 			if durMs <= 0 || processingTimeMs < state.candle.endTime {
 				continue
 			}
+			// Stop generating synthetic gap candles indefinitely after prolonged inactivity.
+			// This prevents unbounded zero-volume candle churn when markets are closed.
+			if processingTimeMs-state.candle.eventTime > candleGapFillMaxIdle.Milliseconds() {
+				finalUpdates = append(finalUpdates, state.toCandle())
+				delete(shard.candles, stateKey)
+				delete(shard.lastPublished, stateKey)
+				delete(shard.lastSeen, stateKey)
+				continue
+			}
 
 			prev := state.toCandle()
 			finalUpdates = append(finalUpdates, prev)
@@ -484,9 +510,41 @@ func (c *CandleBuilderEngine) enqueueRedisPublish(kind candlePublishType, candle
 	req := candlePublishRequest{kind: kind, candle: candle}
 	select {
 	case c.redisPublishCh <- req:
+		return
 	default:
-		log.Printf("candle engine redis queue full, dropping candle kind=%s interval=%s symbol=%s", kind, candle.Interval, candle.Symbol)
 	}
+	// Apply bounded backpressure before dropping updates under bursts.
+	wait := 10 * time.Millisecond
+	if kind == candlePublishTypeFinal {
+		wait = 50 * time.Millisecond
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case c.redisPublishCh <- req:
+		return
+	case <-timer.C:
+		log.Printf(
+			"candle engine internal queue full, dropping candle kind=%s interval=%s symbol=%s queue_len=%d queue_cap=%d",
+			kind,
+			candle.Interval,
+			candle.Symbol,
+			len(c.redisPublishCh),
+			cap(c.redisPublishCh),
+		)
+	}
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return v
 }
 
 func setQuoteLocked(shard *candleShard, key string, bid, ask float64, eventTime int64) {

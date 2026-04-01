@@ -55,42 +55,42 @@ export function OverviewClientPage() {
         title="Overview"
         subtitle="Backend status, macro pulse, and live market stream"
         right={
-          <span className="badge">
-            <span className={`badge-dot ${connected ? "live" : ""}`} />
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">
+            <span className={`h-2 w-2 rounded-full ${connected ? "bg-(--primary) animate-pulse" : "bg-[#9aa8bf]"}`} />
             {connected ? "Live stream connected" : "Stream disconnected"}
           </span>
         }
       />
 
-      <motion.div className="grid" initial="hidden" animate="show" variants={{ hidden: {}, show: { transition: { staggerChildren: 0.08 } } }}>
-        <div className="col-3">
+      <motion.div className="grid grid-cols-12 gap-3.5" initial="hidden" animate="show" variants={{ hidden: {}, show: { transition: { staggerChildren: 0.08 } } }}>
+        <div className="col-span-12 sm:col-span-6 xl:col-span-3">
           <StatCard label="API Health" value={health.toUpperCase()} note="/health" />
         </div>
-        <div className="col-3">
+        <div className="col-span-12 sm:col-span-6 xl:col-span-3">
           <StatCard label="Last Symbol" value={String((latest as Record<string, unknown> | null)?.symbol ?? "-")} note="stream tick" />
         </div>
-        <div className="col-3">
+        <div className="col-span-12 sm:col-span-6 xl:col-span-3">
           <StatCard label="Last Price" value={formatNumber((latest as Record<string, unknown> | null)?.price)} note="stream tick" />
         </div>
-        <div className="col-3">
+        <div className="col-span-12 sm:col-span-6 xl:col-span-3">
           <StatCard label="Universe" value="NASDAQ" note="default dashboard market" />
         </div>
       </motion.div>
 
-      <div style={{ height: 14 }} />
+      <div className="h-3.5" />
 
       <MultiChartGrid data={chartData} />
 
-      <div style={{ height: 14 }} />
+      <div className="h-3.5" />
 
-      <div className="grid">
-        <div className="col-6">
+      <div className="grid grid-cols-12 gap-3.5">
+        <div className="col-span-12 lg:col-span-6">
           <Panel title="Macro Regime Response">
-            {error ? <div className="badge">{error}</div> : <JsonPreview data={macro} />}
+            {error ? <div className="inline-flex items-center rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">{error}</div> : <JsonPreview data={macro} />}
           </Panel>
         </div>
 
-        <div className="col-6">
+        <div className="col-span-12 lg:col-span-6">
           <Panel title="Latest Stream Tick">
             <JsonPreview data={latest} />
           </Panel>

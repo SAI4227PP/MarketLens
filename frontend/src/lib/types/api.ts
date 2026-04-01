@@ -20,6 +20,7 @@ export interface StreamTick {
 }
 
 export interface SearchSymbolResult {
+  instrument_id?: string;
   symbol?: string;
   name?: string;
   type?: string;

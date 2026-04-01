@@ -43,6 +43,7 @@ var (
 )
 type HeatmapTile struct {
 	Symbol      string  `json:"symbol"`
+    InstrumentID string  `json:"instrument_id,omitempty"`
 	Industry    string  `json:"industry"`
 	LastPrice   float64 `json:"last_price"`
 	Change      float64 `json:"change"`
@@ -80,6 +81,7 @@ type HeatmapDeltaBatch struct {
 
 type HeatmapDelta struct {
 	Symbol      string   `json:"symbol"`
+    InstrumentID string   `json:"instrument_id,omitempty"`
 	LastPrice   *float64 `json:"last_price,omitempty"`
 	PChange     *float64 `json:"p_change,omitempty"`
 	ColorBucket string   `json:"color_bucket,omitempty"`
@@ -460,7 +462,15 @@ func (h *HeatmapEngine) IngestRecordWithDeltas(record map[string]any) (HeatmapSn
 			}
 		}
 
+        instrumentID := strings.TrimSpace(anyToString(row["instrument_id"]))
+        if instrumentID == "" {
+            instrumentID = strings.TrimSpace(anyToString(row["instrumentId"]))
+        }
+        if instrumentID == "" {
+            instrumentID = symbol
+        }
 		currentBySymbol[symbol] = HeatmapTile{
+            InstrumentID: instrumentID,
 			Symbol:      symbol,
 			Industry:    industry,
 			LastPrice:   lastPrice,
@@ -1319,6 +1329,7 @@ func (h *HeatmapEngine) updateGlobalTilesForIndex(indexKey string, prev, curr ma
 		delta := HeatmapDelta{Symbol: symbol}
 		switch {
 		case !hadPrevGlobal && hasCurrGlobal:
+            delta.InstrumentID = currGlobal.InstrumentID
 			delta.LastPrice = float64Ptr(currGlobal.LastPrice)
 			delta.PChange = float64Ptr(currGlobal.PChange)
 			delta.ColorBucket = currGlobal.ColorBucket
@@ -1655,6 +1666,7 @@ func buildHeatmapDeltaBatch(prev HeatmapSnapshot, hasPrev bool, curr HeatmapSnap
 		prevTile, ok := prevBySymbol[symbol]
 		delta := HeatmapDelta{Symbol: symbol}
 		if !ok {
+            delta.InstrumentID = currTile.InstrumentID
 			delta.LastPrice = float64Ptr(currTile.LastPrice)
 			delta.PChange = float64Ptr(currTile.PChange)
 			delta.ColorBucket = currTile.ColorBucket
@@ -1722,7 +1734,7 @@ func heatmapDeltaImpact(delta HeatmapDelta) float64 {
 	return 0
 }
 func heatmapTileChanged(prev, curr HeatmapTile) bool {
-	if prev.Symbol != curr.Symbol || prev.Industry != curr.Industry || prev.ColorBucket != curr.ColorBucket {
+	if prev.InstrumentID != curr.InstrumentID || prev.Symbol != curr.Symbol || prev.Industry != curr.Industry || prev.ColorBucket != curr.ColorBucket {
 		return true
 	}
 	if !heatmapNearlyEqual(prev.LastPrice, curr.LastPrice) {

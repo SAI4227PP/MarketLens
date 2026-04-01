@@ -55,16 +55,20 @@ export function ResearchClientPage() {
   };
 
   return (
-    <div className="page-stack">
-      <Topbar title="Research Workbench" subtitle="Correlation, portfolio risk, and factor decay diagnostics" right={error ? <span className="badge">{error}</span> : null} />
+    <div className="flex flex-col gap-3.5">
+      <Topbar
+        title="Research Workbench"
+        subtitle="Correlation, portfolio risk, and factor decay diagnostics"
+        right={error ? <span className="inline-flex items-center rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">{error}</span> : null}
+      />
 
-      <div className="grid">
-        <div className="col-4">
+      <div className="grid grid-cols-12 gap-3.5">
+        <div className="col-span-12 lg:col-span-4">
           <Panel title="Correlation Engine">
-            <div className="control-row">
-              <input className="input" value={symbolA} onChange={(e) => setSymbolA(e.target.value.toUpperCase())} />
-              <input className="input" value={symbolB} onChange={(e) => setSymbolB(e.target.value.toUpperCase())} />
-              <button className="button" onClick={runCorrelation}>
+            <div className="mb-2.5 flex flex-wrap gap-2">
+              <input className="rounded-lg border border-(--border) bg-white px-2.5 py-2" value={symbolA} onChange={(e) => setSymbolA(e.target.value.toUpperCase())} />
+              <input className="rounded-lg border border-(--border) bg-white px-2.5 py-2" value={symbolB} onChange={(e) => setSymbolB(e.target.value.toUpperCase())} />
+              <button className="rounded-lg bg-(--primary) px-3 py-2 text-white transition hover:brightness-105" onClick={runCorrelation}>
                 {loading === "correlation" ? "Running" : "Run"}
               </button>
             </div>
@@ -72,11 +76,11 @@ export function ResearchClientPage() {
           </Panel>
         </div>
 
-        <div className="col-4">
+        <div className="col-span-12 lg:col-span-4">
           <Panel title="Portfolio Risk Engine">
-            <div className="control-row">
-              <input className="input workbench-wide-input" value={symbols} onChange={(e) => setSymbols(e.target.value.toUpperCase())} />
-              <button className="button" onClick={runRisk}>
+            <div className="mb-2.5 flex flex-wrap gap-2">
+              <input className="min-w-[220px] flex-1 rounded-lg border border-(--border) bg-white px-2.5 py-2" value={symbols} onChange={(e) => setSymbols(e.target.value.toUpperCase())} />
+              <button className="rounded-lg bg-(--primary) px-3 py-2 text-white transition hover:brightness-105" onClick={runRisk}>
                 {loading === "risk" ? "Running" : "Run"}
               </button>
             </div>
@@ -84,11 +88,11 @@ export function ResearchClientPage() {
           </Panel>
         </div>
 
-        <div className="col-4">
+        <div className="col-span-12 lg:col-span-4">
           <Panel title="Backtest Decay">
-            <div className="control-row">
-              <input className="input" value={factor} onChange={(e) => setFactor(e.target.value)} />
-              <button className="button" onClick={runDecay}>
+            <div className="mb-2.5 flex flex-wrap gap-2">
+              <input className="rounded-lg border border-(--border) bg-white px-2.5 py-2" value={factor} onChange={(e) => setFactor(e.target.value)} />
+              <button className="rounded-lg bg-(--primary) px-3 py-2 text-white transition hover:brightness-105" onClick={runDecay}>
                 {loading === "decay" ? "Running" : "Run"}
               </button>
             </div>

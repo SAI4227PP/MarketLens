@@ -46,7 +46,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/coingecko/history", CoinGeckoHistoryHandler)
 	mux.HandleFunc("/v1/coingecko/status-updates", CoinGeckoStatusUpdatesHandler)
 
-	// SEC professional fundamentals engine endpoints. // done
+	// professional fundamentals engine endpoints. // done
 	mux.HandleFunc("/v1/financials-reported", CompanyFundamentalsFinancialsReportedHandler)
 	mux.HandleFunc("/v1/company-profile", CompanyFundamentalsCompanyProfileHandler)
 	mux.HandleFunc("/v1/metric", CompanyFundamentalsMetricHandler)
@@ -64,9 +64,16 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/sec/universe/load/status", SECUniverseLoadStatusHandler)
 
 	// Calendar events engine endpoints.
-	mux.HandleFunc("/v1/calendar-events/calendar-earnings", NasdaqCalendarEarningsHandler)
-	mux.HandleFunc("/v1/calendar-events/stock-earnings", NasdaqStockEarningsHandler)
-	mux.HandleFunc("/v1/calendar-events/earnings-estimate", NasdaqEarningsEstimateHandler)
+	// mux.HandleFunc("/v1/calendar-events/calendar-earnings", NasdaqCalendarEarningsHandler)
+	// mux.HandleFunc("/v1/calendar-events/stock-earnings", NasdaqStockEarningsHandler)
+	// mux.HandleFunc("/v1/calendar-events/earnings-estimate", NasdaqEarningsEstimateHandler)
+	// mux.HandleFunc("/v1/calendar-events/announcements", NasdaqCalendarAnnouncementsHandler)
+	// mux.HandleFunc("/v1/calendar-events/action", NasdaqCalendarActionsHandler)
+
+       // Calendar events engine endpoints.  //done
+	mux.HandleFunc("/v1/calendar-events/announcements", NSECalendarAnnouncementsHandler)
+	mux.HandleFunc("/v1/calendar-events/actions", NSECalendarActionsHandler)
+	mux.HandleFunc("/v1/calendar-events/all", NSECalendarAllHandler)
 
 	// Economic macro data endpoint.
 	mux.HandleFunc("/v1/economic", EconomicHandler)
@@ -94,6 +101,10 @@ func RegisterRoutes(mux *http.ServeMux) {
 
 	// Asset symbol search endpoint.  // done
 	mux.HandleFunc("/v1/search", SearchHandler)
+	mux.HandleFunc("/v1/search/suggest", SearchSuggestHandler)
+	mux.HandleFunc("/v1/instruments/intraday", InstrumentsIntradayHandler)
+	mux.HandleFunc("/v1/instruments/price", InstrumentsPriceHandler)
+	mux.HandleFunc("/v1/instruments/related", InstrumentsRelatedHandler)
 
 	// Time-series analytics endpoint.
 	mux.HandleFunc("/v1/timeseries", TimeSeriesHandler)
@@ -123,8 +134,6 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/research/meta-strategy/optimize", MetaStrategyOptimizeHandler)
 	// Alpha decay monitoring endpoint for strategy health.
 	mux.HandleFunc("/v1/research/strategy-health", StrategyHealthHandler)
-	// Feature/factor automation status endpoint.
-	mux.HandleFunc("/v1/features/automation/status", FeatureAutomationStatusHandler)
 }
 
 func HealthHandler(w http.ResponseWriter, _ *http.Request) {

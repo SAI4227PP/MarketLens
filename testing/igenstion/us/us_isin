@@ -1,0 +1,311 @@
+import requests
+import re
+import json
+import threading
+import time
+import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pymongo import MongoClient, UpdateOne
+
+# ==============================
+# CONFIG
+# ==============================
+
+MONGO_URI = "mongodb+srv://TrackEatFit:TrackEatFit2004@cluster0.k3klhct.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0"
+DB_NAME = "testing"
+
+SOURCE_COLLECTION = "instruments"
+TARGET_COLLECTION = "us_isin"
+
+MAX_WORKERS = 4
+BULK_SIZE = 50
+REQUEST_TIMEOUT = 10
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0"
+}
+
+EXCHANGE_MAP = {
+    "XNAS": "NASDAQ",
+    "XNYS": "NYSE",
+    "XASE": "AMEX",
+    "ARCX": "NYSEARCA",
+    "BATS": "BATS",
+    "IEXG": "IEX",
+    "XMEM": None,
+}
+
+FALLBACK_EXCHANGES = [
+    "NASDAQ",
+    "NYSE",
+    "AMEX",
+    "NYSEARCA",
+    "BATS",
+    "IEX",
+]
+
+# ==============================
+# DB
+# ==============================
+
+client = MongoClient(MONGO_URI)
+db = client[DB_NAME]
+
+source_col = db[SOURCE_COLLECTION]
+target_col = db[TARGET_COLLECTION]
+
+# ==============================
+# GLOBAL
+# ==============================
+
+session_local = threading.local()
+bulk_lock = threading.Lock()
+bulk_operations = []
+
+# ==============================
+# SESSION
+# ==============================
+
+def get_session():
+    if not hasattr(session_local, "session"):
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        session_local.session = session
+    return session_local.session
+
+# ==============================
+# HELPERS
+# ==============================
+
+def ensure_indexes():
+    target_col.create_index("instrument_id", unique=True)
+
+
+def extract_exchange_code(doc):
+    iid = doc.get("instrument_id", "")
+    if ":" in iid:
+        return iid.split(":")[0]
+    return None
+
+
+def map_exchange(code):
+    return EXCHANGE_MAP.get(code)
+
+
+def build_url(exchange, symbol):
+    return f"https://www.tradingview.com/symbols/{exchange}-{symbol}/"
+
+
+def fetch_symbol_info(url):
+    session = get_session()
+
+    for attempt in range(5):
+        try:
+            res = session.get(url, timeout=REQUEST_TIMEOUT)
+
+            if res.status_code == 429:
+                wait = (2 ** attempt) + random.random()
+                print(f"⚠️ 429 -> sleep {wait:.2f}s")
+                time.sleep(wait)
+                continue
+
+            if res.status_code == 404:
+                return None
+
+            res.raise_for_status()
+
+            match = re.search(
+                r'window\.initData\.symbolInfo\s*=\s*({.*?});',
+                res.text,
+                re.DOTALL
+            )
+
+            if not match:
+                return None
+
+            return json.loads(match.group(1))
+
+        except requests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else None
+
+            # retry temp server-side issues too
+            if code in (403, 429, 500, 502, 503, 504):
+                wait = (2 ** attempt) + random.random()
+                print(f"⚠️ HTTP {code} -> sleep {wait:.2f}s")
+                time.sleep(wait)
+                continue
+
+            return None
+
+        except Exception:
+            time.sleep(1 + random.random())
+
+    return None
+
+
+def find_isin(symbol, preferred_exchange=None):
+    tried = set()
+    exchanges = []
+
+    if preferred_exchange:
+        exchanges.append(preferred_exchange)
+
+    exchanges.extend(FALLBACK_EXCHANGES)
+
+    for exch in exchanges:
+        if not exch or exch in tried:
+            continue
+
+        tried.add(exch)
+
+        try:
+            url = build_url(exch, symbol)
+            info = fetch_symbol_info(url)
+
+            if info:
+                return info.get("isin_displayed"), exch
+        except Exception:
+            continue
+
+    return None, None
+
+
+def get_missing_instruments():
+    """
+    Load all active Equity/ETF instruments from source_col,
+    then remove anything whose instrument_id already exists in target_col.
+    """
+
+    print("📥 Loading existing instrument_ids from us_isin...")
+    existing_ids = set(
+        target_col.distinct("instrument_id")
+    )
+    print(f"Existing in us_isin: {len(existing_ids)}")
+
+    print("📥 Loading source instruments...")
+    cursor = source_col.find(
+        {"active": True, "asset_class": {"$in": ["Equity", "ETF"]}},
+        {
+            "instrument_id": 1,
+            "symbol": 1,
+            "asset_class": 1,
+        }
+    )
+
+    missing_docs = []
+    total_source = 0
+
+    for doc in cursor:
+        total_source += 1
+        iid = doc.get("instrument_id")
+
+        if not iid:
+            continue
+
+        if iid not in existing_ids:
+            missing_docs.append(doc)
+
+    print(f"Total source instruments: {total_source}")
+    print(f"Missing in us_isin: {len(missing_docs)}")
+
+    return missing_docs
+
+# ==============================
+# BULK WRITE
+# ==============================
+
+def add_bulk(doc, isin, exchange, status):
+    global bulk_operations
+
+    op = UpdateOne(
+        {"instrument_id": doc["instrument_id"]},
+        {
+            "$set": {
+                "instrument_id": doc["instrument_id"],
+                "symbol": doc.get("symbol"),
+                "asset_class": doc.get("asset_class"),
+                "isin": isin,
+                "tv_exchange": exchange,
+                "status": status,
+                "updated_at": time.time()
+            },
+            "$setOnInsert": {
+                "created_at": time.time()
+            }
+        },
+        upsert=True
+    )
+
+    with bulk_lock:
+        bulk_operations.append(op)
+
+        if len(bulk_operations) >= BULK_SIZE:
+            target_col.bulk_write(bulk_operations, ordered=False)
+            print(f"🚀 Bulk upserted {len(bulk_operations)}")
+            bulk_operations = []
+
+
+def flush_bulk():
+    global bulk_operations
+    with bulk_lock:
+        if bulk_operations:
+            target_col.bulk_write(bulk_operations, ordered=False)
+            print(f"🚀 Final bulk upserted {len(bulk_operations)}")
+            bulk_operations = []
+
+# ==============================
+# WORKER
+# ==============================
+
+def process_one(doc):
+    symbol = doc.get("symbol")
+    iid = doc.get("instrument_id")
+
+    if not iid:
+        return "⚠️ missing instrument_id"
+
+    if not symbol:
+        add_bulk(doc, None, None, "missing_symbol")
+        return f"⚠️ {iid} no symbol"
+
+    exchange_code = extract_exchange_code(doc)
+    preferred = map_exchange(exchange_code)
+
+    isin, tv_exchange = find_isin(symbol, preferred)
+
+    status = "ok" if isin else "not_found"
+    add_bulk(doc, isin, tv_exchange, status)
+
+    return f"✅ {iid} -> {isin} ({status})"
+
+# ==============================
+# MAIN
+# ==============================
+
+def main():
+    print("🚀 Starting...")
+    ensure_indexes()
+
+    data = get_missing_instruments()
+
+    if not data:
+        print("✅ Nothing to fetch. All instrument_ids already exist in us_isin.")
+        return
+
+    print(f"🚀 Processing only missing records: {len(data)}")
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [executor.submit(process_one, doc) for doc in data]
+
+        for future in as_completed(futures):
+            try:
+                print(future.result())
+            except Exception as e:
+                print(f"❌ Error: {type(e).__name__}: {e}")
+
+    flush_bulk()
+    print("🔥 DONE - stored in MongoDB collection 'us_isin'")
+
+
+if __name__ == "__main__":
+    main()

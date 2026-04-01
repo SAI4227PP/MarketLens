@@ -1,4 +1,4 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "https://backend.trackeatfit.me";
+const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "/api/backend").replace(/\/$/, "");
 
 export class ApiError extends Error {
   status: number;
@@ -13,23 +13,30 @@ export class ApiError extends Error {
 }
 
 function buildUrl(path: string, params?: Record<string, string | number | undefined>) {
-  const url = new URL(path, API_BASE);
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const url = `${API_BASE}${normalizedPath}`;
+
+  const searchParams = new URLSearchParams();
   if (params) {
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== "") {
-        url.searchParams.set(key, String(value));
+        searchParams.set(key, String(value));
       }
     }
   }
-  return url.toString();
+
+  const query = searchParams.toString();
+  return query ? `${url}?${query}` : url;
 }
 
 export async function apiGet<T>(
   path: string,
-  params?: Record<string, string | number | undefined>
+  params?: Record<string, string | number | undefined>,
+  init?: RequestInit
 ): Promise<T> {
   const res = await fetch(buildUrl(path, params), {
-    cache: "no-store"
+    cache: "no-store",
+    ...init
   });
 
   const text = await res.text();

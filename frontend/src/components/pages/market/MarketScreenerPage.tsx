@@ -43,18 +43,18 @@ export function MarketScreenerPage() {
   }, [payload]);
 
   return (
-    <div className="page-stack">
+    <div className="flex flex-col gap-3.5">
       <Topbar title="Market Screener" subtitle="Quant ranking and scan console for US and India universes" />
       <Panel title="Run Screener">
-        <div className="control-row">
-          <select className="select" value={exchange} onChange={(e) => setExchange(e.target.value)}>
+        <div className="mb-2.5 flex flex-wrap gap-2">
+          <select className="rounded-lg border border-(--border) bg-white px-2.5 py-2" value={exchange} onChange={(e) => setExchange(e.target.value)}>
             <option value="NASDAQ">NASDAQ</option>
             <option value="NSE">NSE</option>
             <option value="BSE">BSE</option>
           </select>
-          <input className="input" type="number" min={5} max={100} value={limit} onChange={(e) => setLimit(Number(e.target.value) || 20)} />
-          <button className="button" onClick={load} disabled={loading}>{loading ? "Running" : "Refresh"}</button>
-          {error ? <span className="badge">{error}</span> : null}
+          <input className="rounded-lg border border-(--border) bg-white px-2.5 py-2" type="number" min={5} max={100} value={limit} onChange={(e) => setLimit(Number(e.target.value) || 20)} />
+          <button className="rounded-lg bg-(--primary) px-3 py-2 text-white transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-60" onClick={load} disabled={loading}>{loading ? "Running" : "Refresh"}</button>
+          {error ? <span className="inline-flex items-center rounded-full border border-(--border) bg-white px-2.5 py-1 text-[0.75rem] text-(--text-muted)">{error}</span> : null}
         </div>
       </Panel>
 

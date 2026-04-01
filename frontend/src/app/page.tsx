@@ -1,11 +1,11 @@
 import type { Metadata } from "next";
-import { OverviewProfessionalPage } from "@/components/pages/OverviewProfessionalPage";
+import { HomeLandingPage } from "@/components/pages/HomeLandingPage";
 
 export const metadata: Metadata = {
-  title: "Overview",
-  description: "Professional market overview with TradingView heatmap, sector board, stories, and quote matrix."
+  title: "MarketLens",
+  description: "TradingView-inspired MarketLens landing page with pro-grade market intelligence workflow."
 };
 
 export default function Page() {
-  return <OverviewProfessionalPage />;
+  return <HomeLandingPage />;
 }

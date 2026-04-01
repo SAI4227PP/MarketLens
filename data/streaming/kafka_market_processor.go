@@ -69,9 +69,9 @@ func NewKafkaMarketProcessor(
 
 	channels := []string{"trades", "quotes", "bars", "meta", "snapshots", "indices"}
 	if src == "nse" {
-		// NSE connector publishes derived trades + index heatmap payloads.
+		// NSE connector publishes derived trades + snapshots + index heatmap payloads.
 		// Avoid binding consumers to channels that may never be created.
-		channels = []string{"trades", "indices"}
+		channels = []string{"trades", "snapshots", "indices", "calendar_announcements", "calendar_actions"}
 	} else if src == "alpaca" {
 		// Alpaca connector publishes trades/quotes/snapshots/meta.
 		// Avoid binding to channels that are not produced.
@@ -80,6 +80,15 @@ func NewKafkaMarketProcessor(
 	readers := make([]*kafka.Reader, 0, len(channels))
 	for _, channel := range channels {
 		topic := fmt.Sprintf("%s.%s.%s", topicPrefix, src, channel)
+		startOffset := kafka.LastOffset
+		if src == "nse" {
+			switch channel {
+			case "calendar_announcements", "calendar_actions", "calendar_events":
+				// Calendar snapshots are periodic and relatively low-volume; consuming from
+				// earliest prevents startup races where producer publishes before consumer attaches.
+				startOffset = kafka.FirstOffset
+			}
+		}
 		readers = append(readers, kafka.NewReader(kafka.ReaderConfig{
 			Brokers:        brokers,
 			GroupID:        groupID,
@@ -87,7 +96,7 @@ func NewKafkaMarketProcessor(
 			MinBytes:       1,
 			MaxBytes:       10e6,
 			CommitInterval: time.Second,
-			StartOffset:    kafka.LastOffset,
+			StartOffset:    startOffset,
 		}))
 	}
 
@@ -185,6 +194,31 @@ func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reade
 			atomic.StoreInt64(&p.lastKafkaLagMs, lagMs)
 		}
 
+		if isCalendarChannel(channel) {
+			record, derr := p.decodeCalendarEvent(channel, msg.Value)
+			if derr != nil {
+				atomic.AddInt64(&p.decodeErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, derr)
+				continue
+			}
+			if err := validateCalendarEventRecord(record); err != nil {
+				atomic.AddInt64(&p.decodeErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, err)
+				continue
+			}
+			atomic.AddInt64(&p.decodedCount, 1)
+			if err := p.publishCalendarToSinks(ctx, channel, record); err != nil {
+				atomic.AddInt64(&p.publishErrorCount, 1)
+				_ = p.publishInvalid(ctx, channel, msg, err)
+				select {
+				case errCh <- err:
+				default:
+				}
+				return
+			}
+			continue
+		}
+
 		evt, err := p.decodeEvent(channel, msg.Value)
 		if strings.EqualFold(channel, "indices") {
 			record, derr := decodeIndexHeatmapRecord(msg.Value, p.codecs[channel])
@@ -251,6 +285,120 @@ func (p *KafkaMarketProcessor) readLoop(ctx context.Context, reader *kafka.Reade
 			return
 		}
 	}
+}
+
+func isCalendarChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "calendar_announcements", "calendar_actions", "calendar_events", "events":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *KafkaMarketProcessor) decodeCalendarEvent(channel string, wire []byte) (map[string]any, error) {
+	if len(wire) < 5 {
+		return nil, errors.New("invalid calendar avro payload")
+	}
+	if wire[0] != 0 {
+		return nil, errors.New("invalid calendar avro magic byte")
+	}
+	_ = binary.BigEndian.Uint32(wire[1:5])
+
+	codec, ok := p.codecs[channel]
+	if !ok || codec == nil {
+		return nil, fmt.Errorf("missing codec for channel=%s", channel)
+	}
+	native, _, err := codec.NativeFromBinary(wire[5:])
+	if err != nil {
+		return nil, err
+	}
+	record, ok := native.(map[string]any)
+	if !ok {
+		return nil, errors.New("invalid calendar avro record payload")
+	}
+	return record, nil
+}
+
+func validateCalendarEventRecord(record map[string]any) error {
+	if record == nil {
+		return errors.New("invalid calendar payload: nil")
+	}
+	if strings.TrimSpace(asString(record["event_id"])) == "" {
+		return errors.New("invalid calendar payload: missing event_id")
+	}
+	op := strings.ToLower(strings.TrimSpace(asString(record["op"])))
+	switch op {
+	case "insert", "update", "delete":
+	default:
+		return errors.New("invalid calendar payload: bad op")
+	}
+	return nil
+}
+
+func (p *KafkaMarketProcessor) publishCalendarToSinks(ctx context.Context, channel string, record map[string]any) error {
+	normalizeCalendarRecordTextField(record)
+	normalizeCalendarRecordAttachmentField(record)
+
+	if p.redis != nil {
+		if err := p.redis.PublishCalendarEvent(ctx, p.source, channel, record); err != nil {
+			return fmt.Errorf("redis calendar publish failed: %w", err)
+		}
+	}
+	if p.postgres != nil {
+		if err := p.postgres.PublishCalendarEvent(ctx, channel, record); err != nil {
+			return fmt.Errorf("postgres calendar publish failed: %w", err)
+		}
+	}
+	return nil
+}
+
+func normalizeCalendarRecordTextField(record map[string]any) {
+	if record == nil {
+		return
+	}
+	text := strings.TrimSpace(asString(record["attachment_text"]))
+	if text == "" {
+		text = strings.TrimSpace(asString(record["attchmntText"]))
+	}
+	if text == "" {
+		text = strings.TrimSpace(asString(record["attachmentText"]))
+	}
+	if text != "" {
+		record["attachment_text"] = text
+	}
+
+	delete(record, "attchmntText")
+	delete(record, "attachmentText")
+	delete(record, "announcementText")
+	delete(record, "announcement_text")
+}
+
+func normalizeCalendarRecordAttachmentField(record map[string]any) {
+	if record == nil {
+		return
+	}
+	attachment := strings.TrimSpace(asString(record["attachment_url"]))
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attachment_uri"]))
+	}
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attachmentUrl"]))
+	}
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attachmentUri"]))
+	}
+	if attachment == "" {
+		attachment = strings.TrimSpace(asString(record["attchmntFile"]))
+	}
+	if attachment != "" {
+		record["attachment_url"] = attachment
+	}
+
+	delete(record, "attachment_uri")
+	delete(record, "attachmentUrl")
+	delete(record, "attachmentUri")
+	delete(record, "attchmntFile")
 }
 
 func (p *KafkaMarketProcessor) decodeEvent(channel string, wire []byte) (connectors.MarketEvent, error) {
@@ -323,7 +471,8 @@ func (p *KafkaMarketProcessor) publishToSinks(ctx context.Context, evt connector
 	}
 	if p.postgres != nil {
 		if err := p.postgres.Publish(ctx, evt); err != nil {
-			return fmt.Errorf("postgres publish failed: %w", err)
+			// Keep realtime flow (Kafka->Redis/WS) alive when Postgres sink is unavailable/migrating.
+			log.Printf("kafka processor sink warning: postgres publish failed source=%s symbol=%s: %v", evt.Source, evt.Symbol, err)
 		}
 	}
 	return nil
@@ -393,7 +542,7 @@ func (p *KafkaMarketProcessor) replayLatestRedisToPostgres(ctx context.Context) 
 			AskSize:      asFloat64(row["ask_size"]),
 			Quality:      strings.TrimSpace(asString(row["quality"])),
 		}
-		if evt.Symbol == "" || evt.Source == "" || evt.EventType == "" || evt.EventTime <= 0 {
+		if evt.InstrumentID == "" || evt.Symbol == "" || evt.Source == "" || evt.EventType == "" || evt.EventTime <= 0 {
 			continue
 		}
 		if err := p.postgres.Publish(ctx, evt); err != nil {
@@ -614,6 +763,9 @@ func asBool(v any) bool {
 }
 
 func validateMarketEvent(evt connectors.MarketEvent) error {
+	if strings.TrimSpace(evt.InstrumentID) == "" {
+		return errors.New("invalid event: missing instrument_id")
+	}
 	if strings.TrimSpace(evt.Symbol) == "" {
 		return errors.New("invalid event: missing symbol")
 	}

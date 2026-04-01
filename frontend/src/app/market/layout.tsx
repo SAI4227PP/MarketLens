@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { MarketSubnav } from "@/components/pages/market/MarketSubnav";
 
 export const metadata: Metadata = {
   title: "Market Workspace",
@@ -7,10 +6,5 @@ export const metadata: Metadata = {
 };
 
 export default function MarketLayout({ children }: { children: React.ReactNode }) {
-  return (
-    <>
-      <MarketSubnav />
-      {children}
-    </>
-  );
+  return children;
 }

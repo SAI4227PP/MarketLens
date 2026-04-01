@@ -37,11 +37,11 @@ export function EquityFundamentalsDetails({ ratios, financials, earnings }: Omit
   return (
     <>
       <Panel title="Latest Ratio Snapshot">
-        <div className="grid">
-          <div className="col-3"><strong>Revenue TTM</strong><div>{formatMetric(latestRatioMetric.revenueTTM)}</div></div>
-          <div className="col-3"><strong>Net Income TTM</strong><div>{formatMetric(latestRatioMetric.netIncomeTTM)}</div></div>
-          <div className="col-3"><strong>EPS TTM</strong><div>{formatMetric(latestRatioMetric.epsTTM)}</div></div>
-          <div className="col-3"><strong>Debt/Equity</strong><div>{formatMetric(latestRatioMetric.debtToEquity)}</div></div>
+        <div className="grid grid-cols-12 gap-3.5">
+          <div className="col-span-12 sm:col-span-6 xl:col-span-3"><strong>Revenue TTM</strong><div>{formatMetric(latestRatioMetric.revenueTTM)}</div></div>
+          <div className="col-span-12 sm:col-span-6 xl:col-span-3"><strong>Net Income TTM</strong><div>{formatMetric(latestRatioMetric.netIncomeTTM)}</div></div>
+          <div className="col-span-12 sm:col-span-6 xl:col-span-3"><strong>EPS TTM</strong><div>{formatMetric(latestRatioMetric.epsTTM)}</div></div>
+          <div className="col-span-12 sm:col-span-6 xl:col-span-3"><strong>Debt/Equity</strong><div>{formatMetric(latestRatioMetric.debtToEquity)}</div></div>
         </div>
       </Panel>
 
@@ -49,13 +49,13 @@ export function EquityFundamentalsDetails({ ratios, financials, earnings }: Omit
         {financials.length > 0 ? (
           <div>
             {financials.map((row, idx) => (
-              <div key={`${String(row.endDate ?? row.period ?? "row")}-${idx}`} className="market-run-item">
+              <div key={`${String(row.endDate ?? row.period ?? "row")}-${idx}`} className="mb-2 rounded-[10px] border border-dashed border-[#c8d9d1] bg-[#fbfdfc] p-2.5 text-[#3f5953] last:mb-0">
                 {`${String(row.endDate ?? "n/a")} | Period: ${String(row.period ?? "n/a")} | Year: ${String(row.year ?? "n/a")} | Quarter: ${String(row.quarter ?? "n/a")}`}
               </div>
             ))}
           </div>
         ) : (
-          <div className="section-muted">No financial statement rows available.</div>
+          <div className="m-0 leading-[1.55] text-(--text-muted)">No financial statement rows available.</div>
         )}
       </Panel>
 
@@ -65,14 +65,14 @@ export function EquityFundamentalsDetails({ ratios, financials, earnings }: Omit
             {ratios.map((row, idx) => {
               const metric = asRecord(row.metric ?? row.metrics) ?? {};
               return (
-                <div key={`${String(row.date ?? "date")}-${idx}`} className="market-run-item">
+                <div key={`${String(row.date ?? "date")}-${idx}`} className="mb-2 rounded-[10px] border border-dashed border-[#c8d9d1] bg-[#fbfdfc] p-2.5 text-[#3f5953] last:mb-0">
                   {`${String(row.date ?? "n/a")} | Revenue TTM: ${formatMetric(metric.revenueTTM)} | Net Income TTM: ${formatMetric(metric.netIncomeTTM)} | EPS TTM: ${formatMetric(metric.epsTTM)}`}
                 </div>
               );
             })}
           </div>
         ) : (
-          <div className="section-muted">No ratios rows available.</div>
+          <div className="m-0 leading-[1.55] text-(--text-muted)">No ratios rows available.</div>
         )}
       </Panel>
 
@@ -80,15 +80,17 @@ export function EquityFundamentalsDetails({ ratios, financials, earnings }: Omit
         {earnings.length > 0 ? (
           <div>
             {earnings.map((row, idx) => (
-              <div key={`${String(row.period ?? "period")}-${idx}`} className="market-run-item">
+              <div key={`${String(row.period ?? "period")}-${idx}`} className="mb-2 rounded-[10px] border border-dashed border-[#c8d9d1] bg-[#fbfdfc] p-2.5 text-[#3f5953] last:mb-0">
                 {`${String(row.period ?? row.endDate ?? "n/a")} | Actual: ${formatMetric(row.actual)} | Estimate: ${formatMetric(row.estimate)} | Surprise: ${formatMetric(row.surprisePercent)}`}
               </div>
             ))}
           </div>
         ) : (
-          <div className="section-muted">No earnings rows available.</div>
+          <div className="m-0 leading-[1.55] text-(--text-muted)">No earnings rows available.</div>
         )}
       </Panel>
     </>
   );
 }
+
+

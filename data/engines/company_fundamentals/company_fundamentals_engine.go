@@ -83,8 +83,11 @@ func (e *Engine) CompanyProfile(ctx context.Context, symbol string) (map[string]
 	if !ok {
 		return nil, errors.New("company profile not found")
 	}
+	if isEquityFundamentalsRow(row) {
+		return normalizeEquityFundamentalsRow(row), nil
+	}
 	if isETFFundamentalsRow(row) {
-		return row, nil
+		return normalizeETFFundamentalsRow(row), nil
 	}
 
 	currency := asString(row["currency"])
@@ -649,6 +652,9 @@ func isETFFundamentalsRow(row map[string]any) bool {
 	if row == nil {
 		return false
 	}
+	if assetClass, ok := row["asset_class"].(string); ok && strings.EqualFold(strings.TrimSpace(assetClass), "ETF") {
+		return true
+	}
 	if cls, ok := row["etf_classification"].(map[string]any); ok {
 		if isETF, ok := cls["is_etf"].(bool); ok && isETF {
 			return true
@@ -659,6 +665,66 @@ func isETFFundamentalsRow(row map[string]any) bool {
 	}
 	return false
 }
-
-
+func isEquityFundamentalsRow(row map[string]any) bool {
+	if row == nil {
+		return false
+	}
+	if assetClass, ok := row["asset_class"].(string); ok {
+		normalized := strings.TrimSpace(assetClass)
+		if strings.EqualFold(normalized, "EQUITY") || strings.EqualFold(normalized, "EQ") {
+			return true
+		}
+	}
+	if companyProfile, ok := row["company_profile"].(map[string]any); ok {
+		series := strings.TrimSpace(asString(companyProfile["series"]))
+		if strings.EqualFold(series, "EQ") {
+			return true
+		}
+	}
+	return false
+}
+func normalizeETFFundamentalsRow(row map[string]any) map[string]any {
+	if row == nil {
+		return map[string]any{}
+	}
+	instrumentID := strings.TrimSpace(asString(row["instrument_id"]))
+	updatedAt := strings.TrimSpace(asString(row["updated_at"]))
+	out := map[string]any{
+		"_id":                instrumentID,
+		"asset_class":        strings.TrimSpace(asString(row["asset_class"])),
+		"charts":             row["charts"],
+		"classification":     row["classification"],
+		"fund_info":          row["fund_info"],
+		"fund_profile":       row["fund_profile"],
+		"identifiers":        map[string]any{"instrument_id": instrumentID},
+		"key_stats":          row["key_stats"],
+		"liquidity":          row["liquidity"],
+		"performance":        row["performance"],
+		"portfolio_analysis": row["portfolio_analysis"],
+		"price_info":         row["price_info"],
+		"technical":          row["technical"],
+		"updated_at":         updatedAt,
+	}
+	return out
+}
+func normalizeEquityFundamentalsRow(row map[string]any) map[string]any {
+    if row == nil {
+        return map[string]any{}
+    }
+    instrumentID := strings.TrimSpace(asString(row["instrument_id"]))
+    updatedAt := strings.TrimSpace(asString(row["updated_at"]))
+    return map[string]any{
+        "_id":              instrumentID,
+        "instrument_id":    instrumentID,
+        "isin":             row["isin"],
+        "business_summary": row["business_summary"],
+        "classification":   row["classification"],
+        "company_profile":  row["company_profile"],
+        "listings":         row["listings"],
+        "index_membership": row["index_membership"],
+        "key_stats":        row["key_stats"],
+        "trading_info":     row["trading_info"],
+        "updated_at":       updatedAt,
+    }
+}
 

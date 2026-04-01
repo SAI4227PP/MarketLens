@@ -1,0 +1,176 @@
+import requests
+import pandas as pd
+from io import BytesIO
+
+# -----------------------------
+# URLs
+# -----------------------------
+NAV_URL = "https://www.amfiindia.com/spages/NAVAll.txt"
+SCHEME_URL = "https://portal.amfiindia.com/DownloadSchemeData_Po.aspx?mf=0"
+
+# ✅ FIXED PORTFOLIO URL
+PORTFOLIO_URL = "https://portal.amfiindia.com/DownloadMFPortfolio.aspx?mf=0&tp=1"
+
+headers = {
+    "User-Agent": "Mozilla/5.0"
+}
+
+# -----------------------------
+# STEP 1: NAV DATA (SAFE PARSE)
+# -----------------------------
+print("Fetching NAV data...")
+
+nav_res = requests.get(NAV_URL, headers=headers)
+nav_lines = nav_res.text.split("\n")
+
+nav_data = {}
+
+for line in nav_lines:
+    parts = line.split(";")
+
+    if len(parts) == 6:
+        scheme_code = parts[0].strip()
+
+        if not scheme_code.isdigit():
+            continue
+
+        nav_str = parts[4].strip()
+
+        try:
+            nav_value = float(nav_str)
+        except:
+            continue
+
+        nav_data[scheme_code] = {
+            "scheme_code": scheme_code,
+            "isin_growth": parts[1].strip(),
+            "isin_div": parts[2].strip(),
+            "scheme_name": parts[3].strip(),
+            "nav": nav_value,
+            "nav_date": parts[5].strip().replace("\r", "")
+        }
+
+print(f"✅ NAV records: {len(nav_data)}")
+
+# -----------------------------
+# STEP 2: SCHEME METADATA
+# -----------------------------
+print("\nFetching scheme metadata...")
+
+scheme_res = requests.get(SCHEME_URL, headers=headers)
+scheme_lines = scheme_res.text.split("\n")
+
+scheme_data = {}
+current_amc = ""
+
+for line in scheme_lines:
+    line = line.strip()
+
+    if not line:
+        continue
+
+    if ";" not in line:
+        current_amc = line
+        continue
+
+    parts = line.split(";")
+
+    if parts[0] == "Scheme Code":
+        continue
+
+    if len(parts) >= 5:
+        scheme_code = parts[0].strip()
+
+        if not scheme_code.isdigit():
+            continue
+
+        scheme_data[scheme_code] = {
+            "scheme_code": scheme_code,
+            "amc": current_amc,
+            "scheme_category": parts[1].strip(),
+            "scheme_type": parts[2].strip(),
+            "scheme_sub_type": parts[3].strip(),
+            "scheme_name_meta": parts[4].strip()
+        }
+
+print(f"✅ Scheme metadata records: {len(scheme_data)}")
+
+# -----------------------------
+# STEP 3: PORTFOLIO DATA (FIXED)
+# -----------------------------
+print("\nFetching portfolio data...")
+
+portfolio_map = {}
+
+try:
+    res = requests.get(PORTFOLIO_URL, headers=headers)
+
+    if res.status_code == 200:
+        df = pd.read_excel(BytesIO(res.content))
+
+        df.columns = [c.strip() for c in df.columns]
+
+        for _, row in df.iterrows():
+            scheme = str(row.get("Scheme Name", "")).strip()
+
+            if not scheme:
+                continue
+
+            if scheme not in portfolio_map:
+                portfolio_map[scheme] = []
+
+            portfolio_map[scheme].append(row.to_dict())
+
+    else:
+        print("❌ Portfolio failed:", res.status_code)
+
+except Exception as e:
+    print("⚠️ Portfolio error:", e)
+
+print(f"✅ Portfolio schemes: {len(portfolio_map)}")
+
+# -----------------------------
+# STEP 4: COMBINE ALL DATA
+# -----------------------------
+print("\nCombining data...")
+
+combined = []
+
+for code, nav in nav_data.items():
+    meta = scheme_data.get(code, {})
+
+    combined.append({
+        **nav,
+        **meta,
+        "portfolio_raw": portfolio_map.get(nav.get("scheme_name"), None)
+    })
+
+print(f"✅ Combined records: {len(combined)}")
+
+# -----------------------------
+# STEP 5: FILTER ACTIVE FUNDS
+# -----------------------------
+print("\nFiltering active funds...")
+
+active = []
+
+for f in combined:
+    date = f.get("nav_date", "")
+
+    if (
+        f.get("nav") is not None and
+        date and
+        "2026" in date
+    ):
+        active.append(f)
+
+print(f"✅ Active funds: {len(active)}")
+
+# -----------------------------
+# SAMPLE OUTPUT
+# -----------------------------
+print("\n📊 SAMPLE OUTPUT:\n")
+
+for f in active[:3]:
+    print(f)
+    print("-" * 80)
