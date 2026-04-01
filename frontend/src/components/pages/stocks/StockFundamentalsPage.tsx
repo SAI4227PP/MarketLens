@@ -688,17 +688,6 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
   const exchange = pickString(profileRow, ["exchange"]) || pickString(profileInfo, ["exchange"]) || "NSE";
   const selectedProduct = exchangeProducts.find((item) => item.instrumentId === resolvedInstrumentId) ?? null;
   const displayExchange = selectedProduct?.exchange || exchange;
-  useEffect(() => {
-    const normalizedTicker = String(ticker ?? "").trim().toUpperCase();
-    const normalizedExchange = String(displayExchange ?? "").trim().toUpperCase();
-    if (!normalizedTicker || !normalizedExchange) return;
-    try {
-      sessionStorage.setItem(`ml:exchange:${normalizedTicker}`, normalizedExchange);
-      sessionStorage.setItem("ml:lastExchange", normalizedExchange);
-    } catch {
-      // ignore storage write errors
-    }
-  }, [ticker, displayExchange]);
   const stocksCount = exchangeProducts.length;
   const futuresCount = exchangeProducts.filter((item) => /(fut|future)/i.test(item.symbol) || /(fut|future)/i.test(item.exchange)).length;
 
@@ -1370,7 +1359,6 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId }: StockFund
     </div>
   );
 }
-
 
 
 

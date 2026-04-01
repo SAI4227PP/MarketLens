@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { appSocketSubscribeMarketStream } from "@/lib/ws/appSocketClient";
+import { buildMarketStreamWsUrl } from "@/lib/ws/base";
 
+const NSE_HEATMAP_WS = buildMarketStreamWsUrl("nse", "heatmap");
 
 export type ColorBucket =
   | "deep_green"
@@ -479,8 +480,9 @@ export function useNseHeatmapStream(enabled: boolean): {
     }
 
     setConnState("connecting");
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let closedByUnmount = false;
-    let unsubscribe: (() => void) | null = null;
 
     const flushBuffered = () => {
       if (rafRef.current !== null) return;
@@ -490,85 +492,77 @@ export function useNseHeatmapStream(enabled: boolean): {
       });
     };
 
-    const subscribe = async () => {
-      try {
-        const unsub = await appSocketSubscribeMarketStream(
-          { stream: "heatmap", provider: "nse" },
-          (raw) => {
-            let payload: WsEnvelope;
-            try {
-              payload =
-                typeof raw === "string"
-                  ? (JSON.parse(raw) as WsEnvelope)
-                  : (raw as WsEnvelope);
-            } catch {
-              setConnState((prev) => (prev === "live" ? prev : "disconnected"));
-              return;
-            }
+    const connect = () => {
+      ws = new WebSocket(NSE_HEATMAP_WS);
+      setConnState("connecting");
 
-            try {
-              const snapshotRows = toPointsFromWs(payload);
-              if (snapshotRows.length > 0) {
-                bufferRef.current = snapshotRows;
-                lastSeqByScopeRef.current.clear();
-                flushBuffered();
-                hasLiveDataRef.current = true;
-                setConnState("live");
-                return;
-              }
-
-              const chunks = extractWsDeltaChunks(payload);
-              if (chunks.length > 0 && bufferRef.current.length > 0) {
-                let nextPoints = bufferRef.current;
-                let appliedAny = false;
-
-                for (const chunk of chunks) {
-                  const { rows, updatedAt, seq, scopeKey } = chunk;
-                  if (rows.length === 0) continue;
-
-                  const parsedSeq = typeof seq === "number" && Number.isFinite(seq) ? seq : null;
-                  if (parsedSeq !== null) {
-                    const previousSeq = lastSeqByScopeRef.current.get(scopeKey) ?? -1;
-                    if (parsedSeq <= previousSeq) continue;
-                    lastSeqByScopeRef.current.set(scopeKey, parsedSeq);
-                  }
-
-                  const merged = mergeDeltaIntoPoints(nextPoints, rows, updatedAt);
-                  if (merged !== nextPoints) {
-                    nextPoints = merged;
-                    appliedAny = true;
-                  }
-                }
-
-                if (appliedAny) {
-                  bufferRef.current = nextPoints;
-                  flushBuffered();
-                }
-                hasLiveDataRef.current = true;
-                setConnState("live");
-              }
-            } catch {
-              setConnState((prev) => (prev === "live" ? prev : "disconnected"));
-            }
-          }
-        );
-
-        if (closedByUnmount) {
-          unsub();
-          return;
-        }
-        unsubscribe = unsub;
+      ws.onopen = () => {
         setConnState(hasLiveDataRef.current ? "live" : "connecting");
-      } catch {
-        if (!closedByUnmount) {
-          setConnState((prev) =>
-            prev === "live" && hasLiveDataRef.current ? "live" : "disconnected"
-          );
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data) as WsEnvelope;
+
+          const snapshotRows = toPointsFromWs(payload);
+          if (snapshotRows.length > 0) {
+            bufferRef.current = snapshotRows;
+            lastSeqByScopeRef.current.clear();
+            flushBuffered();
+            hasLiveDataRef.current = true;
+            setConnState("live");
+            return;
+          }
+
+          const chunks = extractWsDeltaChunks(payload);
+          if (chunks.length > 0 && bufferRef.current.length > 0) {
+            let nextPoints = bufferRef.current;
+            let appliedAny = false;
+
+            for (const chunk of chunks) {
+              const { rows, updatedAt, seq, scopeKey } = chunk;
+              if (rows.length === 0) continue;
+
+              const parsedSeq = typeof seq === "number" && Number.isFinite(seq) ? seq : null;
+              if (parsedSeq !== null) {
+                const previousSeq = lastSeqByScopeRef.current.get(scopeKey) ?? -1;
+                if (parsedSeq <= previousSeq) continue;
+                lastSeqByScopeRef.current.set(scopeKey, parsedSeq);
+              }
+
+              const merged = mergeDeltaIntoPoints(nextPoints, rows, updatedAt);
+              if (merged !== nextPoints) {
+                nextPoints = merged;
+                appliedAny = true;
+              }
+            }
+
+            if (appliedAny) {
+              bufferRef.current = nextPoints;
+              flushBuffered();
+            }
+            hasLiveDataRef.current = true;
+            setConnState("live");
+          }
+        } catch {
+          setConnState((prev) => (prev === "live" ? prev : "disconnected"));
         }
-      }
+      };
+
+      ws.onerror = () => {
+        setConnState((prev) => (prev === "live" ? prev : "disconnected"));
+      };
+
+      ws.onclose = () => {
+        if (closedByUnmount) return;
+        setConnState((prev) =>
+          prev === "live" && hasLiveDataRef.current ? "live" : "disconnected"
+        );
+        reconnectTimer = setTimeout(connect, 3000);
+      };
     };
 
-    void subscribe();
+    connect();
 
     return () => {
       closedByUnmount = true;
@@ -576,9 +570,24 @@ export function useNseHeatmapStream(enabled: boolean): {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      if (unsubscribe) {
-        unsubscribe();
-        unsubscribe = null;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        const socket = ws;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.close();
+        } else if (socket.readyState === WebSocket.CONNECTING) {
+          socket.addEventListener(
+            "open",
+            () => {
+              if (socket.readyState === WebSocket.OPEN) socket.close();
+            },
+            { once: true }
+          );
+        }
       }
     };
   }, [enabled]);
@@ -586,7 +595,6 @@ export function useNseHeatmapStream(enabled: boolean): {
   const stablePoints = useMemo(() => livePoints, [livePoints]);
   return { livePoints: stablePoints, connState };
 }
-
 
 
 

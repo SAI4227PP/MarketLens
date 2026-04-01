@@ -5,8 +5,9 @@ import * as echarts from "echarts";
 import type { EChartsOption } from "echarts";
 import { ArrowLeft } from "lucide-react";
 import { useTheme } from "@/components/theme/ThemeProvider";
-import { appSocketSubscribeMarketStream } from "@/lib/ws/appSocketClient";
 
+const NSE_HEATMAP_WS =
+  "wss://backend.trackeatfit.me/v1/ws/market/stream?provider=nse&stream=heatmap";
 
 type ColorBucket =
   | "deep_green"
@@ -695,80 +696,69 @@ function useNseHeatmapStream(enabled: boolean) {
       return;
     }
 
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let closedByUnmount = false;
-    let unsubscribe: (() => void) | null = null;
 
-    const subscribe = async () => {
+    const connect = () => {
       setConnState("connecting");
-      try {
-        const unsub = await appSocketSubscribeMarketStream(
-          { stream: "heatmap", provider: "nse" },
-          (raw) => {
-            let payload: WsEnvelope;
-            try {
-              payload =
-                typeof raw === "string"
-                  ? (JSON.parse(String(raw)) as WsEnvelope)
-                  : (raw as WsEnvelope);
-            } catch {
-              setConnState((prev) => (prev === "live" ? prev : "disconnected"));
-              return;
+      ws = new WebSocket(NSE_HEATMAP_WS);
+
+            ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(String(event.data)) as WsEnvelope;
+
+          const flushBuffered = () => {
+            if (rafRef.current === null) {
+              rafRef.current = requestAnimationFrame(() => {
+                setLivePoints(bufferRef.current);
+                rafRef.current = null;
+              });
             }
+          };
 
-            try {
-              const flushBuffered = () => {
-                if (rafRef.current === null) {
-                  rafRef.current = requestAnimationFrame(() => {
-                    setLivePoints(bufferRef.current);
-                    rafRef.current = null;
-                  });
-                }
-              };
-
-              const snapshotPoints = toPointsFromWs(payload);
-              if (snapshotPoints.length > 0) {
-                bufferRef.current = snapshotPoints;
-                flushBuffered();
-                hasLiveDataRef.current = true;
-                setConnState("live");
-                return;
-              }
-
-              const deltas = extractWsDeltaTiles(payload);
-              if (deltas.length > 0 && bufferRef.current.length > 0) {
-                const merged = mergeDeltaIntoPoints(
-                  bufferRef.current,
-                  deltas,
-                  resolveEnvelopeUpdatedAt(payload)
-                );
-                if (merged !== bufferRef.current) {
-                  bufferRef.current = merged;
-                  flushBuffered();
-                }
-                hasLiveDataRef.current = true;
-                setConnState("live");
-              }
-            } catch {
-              setConnState((prev) => (prev === "live" ? prev : "disconnected"));
-            }
+          const snapshotPoints = toPointsFromWs(payload);
+          if (snapshotPoints.length > 0) {
+            bufferRef.current = snapshotPoints;
+            flushBuffered();
+            hasLiveDataRef.current = true;
+            setConnState("live");
+            return;
           }
-        );
 
-        if (closedByUnmount) {
-          unsub();
-          return;
+          const deltas = extractWsDeltaTiles(payload);
+          if (deltas.length > 0 && bufferRef.current.length > 0) {
+            const merged = mergeDeltaIntoPoints(
+              bufferRef.current,
+              deltas,
+              resolveEnvelopeUpdatedAt(payload)
+            );
+            if (merged !== bufferRef.current) {
+              bufferRef.current = merged;
+              flushBuffered();
+            }
+            hasLiveDataRef.current = true;
+            setConnState("live");
+          }
+        } catch {
+          setConnState((prev) => (prev === "live" ? prev : "disconnected"));
         }
-        unsubscribe = unsub;
-      } catch {
-        if (!closedByUnmount) {
-          setConnState((prev) =>
-            prev === "live" && hasLiveDataRef.current ? "live" : "disconnected"
-          );
-        }
-      }
+      };
+
+      ws.onerror = () => {
+        setConnState((prev) => (prev === "live" ? prev : "disconnected"));
+      };
+
+      ws.onclose = () => {
+        if (closedByUnmount) return;
+        setConnState((prev) =>
+          prev === "live" && hasLiveDataRef.current ? "live" : "disconnected"
+        );
+        reconnectTimer = setTimeout(connect, 3000);
+      };
     };
 
-    void subscribe();
+    connect();
 
     return () => {
       closedByUnmount = true;
@@ -776,9 +766,24 @@ function useNseHeatmapStream(enabled: boolean) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      if (unsubscribe) {
-        unsubscribe();
-        unsubscribe = null;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        const socket = ws;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.close();
+        } else if (socket.readyState === WebSocket.CONNECTING) {
+          socket.addEventListener(
+            "open",
+            () => {
+              if (socket.readyState === WebSocket.OPEN) socket.close();
+            },
+            { once: true }
+          );
+        }
       }
     };
   }, [enabled]);
@@ -1231,8 +1236,6 @@ export function IndianHeatmap({ height = 590, data }: IndianHeatmapProps) {
     </section>
   );
 }
-
-
 
 
 

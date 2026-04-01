@@ -808,119 +808,49 @@ func handleAppWSMarketStreamSubscribe(
 	if stream == "" {
 		stream = "ticks"
 	}
+	if stream != "ticks" {
+		return nil, errors.New("unsupported stream: " + stream)
+	}
+
 	provider := parseMarketProvider(asString(payload["provider"]))
+	source := providerToSource(provider)
+	redisStream := getMarketWSRedisStream(provider)
+	updates, cancelSub, err := redisStream.SubscribeMarket(ctx, 8192)
+	if err != nil {
+		return nil, err
+	}
 
 	if existing, ok := streamSubs[subscriptionID]; ok {
 		existing.cancel()
 	}
 
 	subCtx, cancelCtx := context.WithCancel(ctx)
-	stop := cancelCtx
-
-	switch stream {
-	case "ticks":
-		source := providerToSource(provider)
-		redisStream := getMarketWSRedisStream(provider)
-		updates, cancelSub, err := redisStream.SubscribeMarket(ctx, 8192)
-		if err != nil {
-			cancelCtx()
-			return nil, err
-		}
-		stop = func() {
+	streamSubs[subscriptionID] = appWSStreamSubscription{
+		cancel: func() {
 			cancelSub()
 			cancelCtx()
-		}
-
-		go func() {
-			defer cancelSub()
-			for {
-				select {
-				case <-subCtx.Done():
-					return
-				case evt, ok := <-updates:
-					if !ok {
-						return
-					}
-					if source != "" && strings.ToLower(strings.TrimSpace(evt.Source)) != source {
-						continue
-					}
-					if err := writeAppWSFrame(subCtx, conn, "stream", []any{subscriptionID, tickUpdatePayload(provider, evt)}); err != nil {
-						return
-					}
-				}
-			}
-		}()
-	case "heatmap":
-		redisStream := getMarketWSRedisStream(provider)
-		heatmapIndex := strings.TrimSpace(asString(payload["index"]))
-		heatmapTopic := strings.TrimSpace(asString(payload["topic"]))
-		heatmapSub := parseHeatmapSubscription(heatmapTopic, heatmapIndex)
-
-		scope := strings.ToLower(strings.TrimSpace(heatmapSub.Scope))
-		subscribeKey := "GLOBAL"
-		switch scope {
-		case "index":
-			subscribeKey = heatmapSub.Index
-		case "sector":
-			subscribeKey = "SECTOR:" + heatmapSub.Sector
-		}
-
-		updates, cancelSub, err := redisStream.SubscribeHeatmap(ctx, subscribeKey, wsHeatmapSubBuffer)
-		if err != nil {
-			cancelCtx()
-			return nil, err
-		}
-		stop = func() {
-			cancelSub()
-			cancelCtx()
-		}
-
-		go func() {
-			defer cancelSub()
-			lastSeqByKey := make(map[string]int64, 8)
-
-			if bundle, err := appWSHeatmapSnapshotPayload(subCtx, redisStream, heatmapSub); err == nil {
-				_ = writeAppWSFrame(subCtx, conn, "stream", []any{
-					subscriptionID,
-					map[string]any{
-						"type":     "snapshot",
-						"stream":   "heatmap",
-						"provider": provider,
-						"data":     bundle,
-					},
-				})
-			}
-
-			for {
-				select {
-				case <-subCtx.Done():
-					return
-				case msg, ok := <-updates:
-					if !ok {
-						return
-					}
-
-					if deltaMsg, ok := heatmapDeltaPayloadFromRedis(provider, msg); ok {
-						if isStaleHeatmapDelta(deltaMsg, lastSeqByKey) {
-							continue
-						}
-						if err := writeAppWSFrame(subCtx, conn, "stream", []any{subscriptionID, deltaMsg}); err != nil {
-							return
-						}
-						continue
-					}
-
-					if err := writeAppWSFrame(subCtx, conn, "stream", []any{subscriptionID, heatmapUpdatePayload(provider, msg)}); err != nil {
-						return
-					}
-				}
-			}
-		}()
-	default:
-		cancelCtx()
-		return nil, errors.New("unsupported stream: " + stream)
+		},
 	}
-	streamSubs[subscriptionID] = appWSStreamSubscription{cancel: stop}
+
+	go func() {
+		defer cancelSub()
+		for {
+			select {
+			case <-subCtx.Done():
+				return
+			case evt, ok := <-updates:
+				if !ok {
+					return
+				}
+				if source != "" && strings.ToLower(strings.TrimSpace(evt.Source)) != source {
+					continue
+				}
+				if err := writeAppWSFrame(subCtx, conn, "stream", []any{subscriptionID, tickUpdatePayload(provider, evt)}); err != nil {
+					return
+				}
+			}
+		}
+	}()
 
 	return map[string]any{
 		"ok":              true,
@@ -929,33 +859,6 @@ func handleAppWSMarketStreamSubscribe(
 		"provider":        provider,
 		"transport":       "ws",
 	}, nil
-}
-
-func appWSHeatmapSnapshotPayload(
-	ctx context.Context,
-	redisStream any,
-	sub heatmapSubscription,
-) (map[string]any, error) {
-	rs, ok := redisStream.(interface {
-		LatestHeatmapViews(ctx context.Context, index string) (map[string]any, error)
-		LatestAllHeatmapSectors(ctx context.Context) (map[string]any, error)
-	})
-	if !ok {
-		return nil, errors.New("heatmap snapshot unavailable")
-	}
-
-	if strings.EqualFold(sub.Scope, "index") {
-		return rs.LatestHeatmapViews(ctx, sub.Index)
-	}
-
-	bundle, err := rs.LatestAllHeatmapSectors(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if strings.EqualFold(sub.Scope, "sector") {
-		return filterHeatmapBundleBySector(bundle, sub.Sector), nil
-	}
-	return bundle, nil
 }
 
 func handleAppWSMarketStreamUnsubscribe(
