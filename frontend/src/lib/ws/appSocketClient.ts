@@ -82,19 +82,31 @@ function normalizeFundamentalsLevel(level?: string): "L1" | "L2" | "L3" | "L4" |
 }
 
 function normalizeReferenceSession(session?: string): string {
-  const raw = String(session ?? "").trim().toLowerCase();
-  if (!raw) return "rs_worker_1";
-  if (raw.startsWith("md.")) {
-    const parts = raw.split(".");
-    if (parts.length >= 4) {
-      return `${parts[1]}_${parts[2]}_${parts[3]}`;
-    }
+  const raw = String(session ?? "").trim();
+  if (!raw) return buildTVMultiplexerSessionId();
+  return raw;
+}
+
+function buildTVMultiplexerSessionId(): string {
+  return `qs_multiplexer_full_${Math.random().toString(36).slice(2, 14)}`;
+}
+
+function isTVMultiplexerSession(session?: string): boolean {
+  const raw = String(session ?? "").trim();
+  return /^qs_multiplexer_(simple|full)_[A-Za-z0-9]+$/i.test(raw);
+}
+
+function normalizeTVSessionValue(session?: string): string {
+  return ensureTVMultiplexerSession(session);
+}
+
+function ensureTVMultiplexerSession(session?: string): string {
+  const raw = String(session ?? "").trim();
+  if (!raw) {
+    return buildTVMultiplexerSessionId();
   }
-  if (raw.startsWith("rs_")) return raw;
-  if (raw === "global" || raw === "rs_global") return "rs_global";
-  if (raw.startsWith("worker_")) return `rs_${raw}`;
-  if (raw.startsWith("batch_")) return `rs_${raw}`;
-  return `rs_${raw.replace(/\s+/g, "_")}`;
+  if (isTVMultiplexerSession(raw)) return raw;
+  return buildTVMultiplexerSessionId();
 }
 
 function normalizeReferenceFields(fields?: string[]): string[] {
@@ -362,7 +374,7 @@ function fundamentalsPath(clientId: string, level?: string, session?: string, wi
     query.set("client_id", clientId);
   }
   query.set("level", normalizeFundamentalsLevel(level));
-  query.set("session", normalizeReferenceSession(session));
+  query.set("session", wireMode === "tv" ? normalizeTVSessionValue(session) : normalizeReferenceSession(session));
   query.set("type", "reference");
   if (wireMode === "tv") {
     query.set("wire", "tv");
@@ -394,7 +406,7 @@ function sendReferenceSubscriptionRequest(current: {
   id: string;
   request: ReferenceSessionSubscribeRequest;
 }): void {
-  const normalizedSession = normalizeReferenceSession(current.request.session);
+  const normalizedSession = normalizeTVSessionValue(current.request.session);
   const tvSymbols = current.request.symbols.map(normalizeTVWireSymbol).filter((v) => v.length > 0);
   if (tvSymbols.length === 0) return;
 
@@ -502,7 +514,7 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     symbols: normalizeReferenceSymbols(request.symbols),
     clientId: String(request.clientId ?? "").trim(),
     level: normalizeFundamentalsLevel(String(request.level ?? "L1")),
-    session: normalizeReferenceSession(request.session),
+    session: ensureTVMultiplexerSession(request.session),
     fields: normalizeReferenceFields(request.fields),
     tab: normalizeReferenceTab(request.tab),
     page: normalizeReferencePage(request.page),
@@ -537,7 +549,7 @@ export function subscribeReferenceSessionSocket<T = unknown>(
   ensureFundamentalsSocket();
 
   if (previous && fundamentalsSocket && fundamentalsSocket.readyState === WebSocket.OPEN) {
-    const prevSession = normalizeReferenceSession(previous.request.session);
+    const prevSession = normalizeTVSessionValue(previous.request.session);
     const prevSymbols = previous.request.symbols.map(normalizeTVWireSymbol).filter((v) => v.length > 0);
     if (prevSymbols.length > 0) {
       sendFundamentalsTVCommand({
@@ -550,7 +562,7 @@ export function subscribeReferenceSessionSocket<T = unknown>(
 
   return () => {
     if (!fundamentalsCurrent || fundamentalsCurrent.id !== next.id) return;
-    const session = normalizeReferenceSession(next.request.session);
+    const session = normalizeTVSessionValue(next.request.session);
     const tvSymbols = next.request.symbols.map(normalizeTVWireSymbol).filter((v) => v.length > 0);
     if (tvSymbols.length > 0) {
       sendFundamentalsTVCommand({
@@ -707,6 +719,11 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+
+
+
+
+
 
 
 

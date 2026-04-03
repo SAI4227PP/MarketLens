@@ -599,7 +599,6 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
         symbols: [normalized],
         clientId: fundamentalsClientIdRef.current,
         level: "L5",
-        session: "rs_worker_1",
         fields: ["profile", "overview", "instrument_price", "related_stocks", "related_by", "related_value", "news_items", "exchange_products", "ratios", "earnings", "financials"],
         tab: activeTabKey,
         page: "symbol_overview",
@@ -1383,6 +1382,10 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
+
+
+
 
 
 

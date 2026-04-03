@@ -28,7 +28,6 @@ const (
 	stockFundamentalsDefaultTab       = "overview"
 	stockFundamentalsRelatedLimit     = 12
 	stockFundamentalsDefaultWSLevel   = "L1"
-	stockFundamentalsDefaultSession   = "rs_worker_1"
 	quoteSymbolsPerWS                 = 50
 	chartStreamsPerWS                 = 25
 	depthSymbolsPerWS                 = 10
@@ -145,10 +144,14 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	rawInstrumentID := strings.TrimSpace(r.URL.Query().Get("instrument_id"))
 	rawTab := sfNormalizeTab(r.URL.Query().Get("tab"))
 	rawLevel := sfNormalizeWSLevel(r.URL.Query().Get("level"))
-	rawSession := sfNormalizeSessionID(r.URL.Query().Get("session"), stockFundamentalsDefaultSession)
-	rawStreamType := sfNormalizeSessionType(r.URL.Query().Get("type"), rawSession)
 	tvWireMode := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("wire")), "tv") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("protocol")), "tv")
+	defaultSession := sfBuildTVMultiplexerSessionID()
+	rawSession := sfNormalizeSessionID(r.URL.Query().Get("session"), defaultSession)
+	if tvWireMode {
+		rawSession = sfNormalizeTVMultiplexerSession(rawSession, defaultSession)
+	}
+	rawStreamType := sfNormalizeSessionType(r.URL.Query().Get("type"), rawSession)
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	if !tvWireMode && rawSymbol == "" && rawInstrumentID == "" && clientID == "" {
 		writeError(w, http.StatusBadRequest, "symbol or instrument_id is required")
@@ -377,10 +380,7 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	processTVCommand := func(cmd tvWireCommand) {
 		switch strings.ToLower(strings.TrimSpace(cmd.M)) {
 		case "quote_add_symbols", "quote_fast_symbols":
-			session := strings.TrimSpace(sfTVParamString(cmd.P, 0))
-			if session == "" {
-				session = "qs_worker_1"
-			}
+			session := sfNormalizeTVMultiplexerSession(sfTVParamString(cmd.P, 0), rawSession)
 			symbols := sfTVExtractSymbols(cmd.P)
 			if len(symbols) == 0 {
 				return
@@ -767,18 +767,31 @@ func sfBuildWSLevelMessage(status, requested, active, session, streamType string
 }
 
 func sfNormalizeSessionID(raw, fallback string) string {
-	v := strings.ToLower(strings.TrimSpace(raw))
+	v := strings.TrimSpace(raw)
 	if v == "" {
-		return strings.ToLower(strings.TrimSpace(fallback))
-	}
-	if strings.HasPrefix(v, "md.") {
-		parts := strings.Split(v, ".")
-		if len(parts) >= 4 {
-			// md.rs.worker.1 -> rs_worker_1
-			return parts[1] + "_" + parts[2] + "_" + parts[3]
-		}
+		v = strings.TrimSpace(fallback)
 	}
 	return v
+}
+
+func sfNormalizeTVMultiplexerSession(raw, fallback string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		value = strings.TrimSpace(fallback)
+	}
+	if value == "" {
+		return sfBuildTVMultiplexerSessionID()
+	}
+	lower := strings.ToLower(value)
+	if strings.HasPrefix(lower, "qs_multiplexer_") {
+		return value
+	}
+	return sfBuildTVMultiplexerSessionID()
+}
+
+func sfBuildTVMultiplexerSessionID() string {
+	seq := atomic.AddInt64(&stockFundamentalsSessionSeq, 1)
+	return fmt.Sprintf("qs_multiplexer_full_%d_%d", time.Now().UTC().UnixMilli(), seq)
 }
 
 func sfNormalizeSessionType(rawType, session string) string {
@@ -3128,4 +3141,8 @@ func sfFloatAny(v any) any {
 	}
 	return nil
 }
+
+
+
+
 
