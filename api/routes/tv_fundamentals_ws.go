@@ -2276,6 +2276,65 @@ func sfTVBuildLPTime(row map[string]any) int64 {
 	return time.Now().UTC().Unix()
 }
 
+func sfTVRelatedStocks(snapshot map[string]any) []map[string]any {
+	rows := sfMapSlice(sfMapGet(snapshot, "related_stocks"))
+	if len(rows) == 0 {
+		rows = sfMapSlice(sfMapGet(sfAsMap(sfMapGet(snapshot, "overview")), "related_stocks"))
+	}
+	if len(rows) == 0 {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		symbol := strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "symbol"))))
+		exchange := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+			sfStringAny(sfMapGet(row, "exchange")),
+			sfStringAny(sfMapGet(row, "market")),
+		)))
+		if symbol == "" {
+			continue
+		}
+		proName := symbol
+		if exchange != "" {
+			proName = exchange + ":" + symbol
+		}
+		lp := sfFloatAny(firstNonEmptyAnyMap(row, "value", "lp", "last_price"))
+		ch := sfFloatAny(firstNonEmptyAnyMap(row, "change", "change_abs", "delta"))
+		chp := sfFloatAny(firstNonEmptyAnyMap(row, "changePct", "change_pct", "pct", "percent_change"))
+		lpTime := sfTVUnixTime(firstNonEmptyAnyMap(row, "updated_at", "as_of"))
+		if lpTime <= 0 {
+			lpTime = time.Now().UTC().Unix()
+		}
+		description := strings.TrimSpace(firstNonEmptyString(
+			sfStringAny(sfMapGet(row, "name")),
+			symbol,
+		))
+		logoid := sfTVBuildLogoid(firstNonEmptyString(sfStringAny(sfMapGet(row, "logoid")), description, symbol))
+		currency := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+			sfStringAny(sfMapGet(row, "currency")),
+			"INR",
+		)))
+		out = append(out, map[string]any{
+			"n":                proName,
+			"s":                "ok",
+			"symbol":           symbol,
+			"pro_name":         proName,
+			"exchange":         exchange,
+			"description":      description,
+			"lp":               lp,
+			"ch":               ch,
+			"chp":              chp,
+			"lp_time":          lpTime,
+			"logoid":           logoid,
+			"logo":             map[string]any{"logoid": logoid, "style": "single"},
+			"currency_code":    currency,
+			"currency_id":      currency,
+			"currency-logoid":  "country/IN",
+		})
+	}
+	return out
+}
+
 func sfBuildTVQuoteData(ctx context.Context, engine *searchengine.SearchEngine, rawSymbol string, includeOverview bool) (map[string]any, error) {
 	if engine == nil {
 		return nil, errors.New("search engine unavailable")
@@ -2455,6 +2514,9 @@ func sfBuildTVOverviewFields(
 	if currentSession == "" {
 		currentSession = subsession
 	}
+	relatedStocks := sfTVRelatedStocks(snapshot)
+	relatedBy := strings.TrimSpace(sfStringAny(sfMapGet(snapshot, "related_by")))
+	relatedValue := strings.TrimSpace(sfStringAny(sfMapGet(snapshot, "related_value")))
 	return map[string]any{
 		"pro_name":                        proName,
 		"original_name":                   proName,
@@ -2547,6 +2609,9 @@ func sfBuildTVOverviewFields(
 		"cfi_code":                        "",
 		"options-info":                    map[string]any{"families": []any{}},
 		"broker_names":                    map[string]any{},
+		"related_stocks":                  relatedStocks,
+		"related_by":                      relatedBy,
+		"related_value":                   relatedValue,
 		"rates_ttm":                       sfTVRates("INR"),
 		"rates_mc":                        sfTVRates("INR"),
 		"rates_fy":                        sfTVRates("INR"),

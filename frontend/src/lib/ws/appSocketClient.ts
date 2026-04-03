@@ -156,9 +156,30 @@ function decodeTVWireFrames(raw: string): string[] {
   return out;
 }
 
+function encodeTVWireFrame(payload: string): string {
+  return `~m~${payload.length}~m~${payload}`;
+}
+
+function normalizeTVWireSymbol(symbol: string): string {
+  const raw = String(symbol ?? "").trim().toUpperCase();
+  if (!raw) return "";
+  if (raw.includes(":")) return raw;
+  return `NSE:${raw}`;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
+}
+
+function asRecordArray(value: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of value) {
+    const row = asRecord(item);
+    if (row) out.push(row);
+  }
+  return out;
 }
 
 function asNumber(value: unknown): number | null {
@@ -211,6 +232,9 @@ function mapTVQSDToReferenceSnapshot(command: TVWireCommand): { type: string; da
   const eps = asNumber(v.earnings_per_share_basic_ttm ?? v.last_annual_eps);
   const asOfUnix = asNumber(v.lp_time);
   const asOfISO = asOfUnix ? new Date(asOfUnix * 1000).toISOString() : null;
+  const relatedStocks = asRecordArray(v.related_stocks);
+  const relatedBy = String(v.related_by ?? "").trim();
+  const relatedValue = String(v.related_value ?? "").trim();
 
   return {
     type: "reference_snapshot",
@@ -272,7 +296,9 @@ function mapTVQSDToReferenceSnapshot(command: TVWireCommand): { type: string; da
             website: String(v.web_site_url ?? "").trim()
           }
         },
-        related_stocks: [],
+        related_by: relatedBy,
+        related_value: relatedValue,
+        related_stocks: relatedStocks,
         news_items: []
       },
       instrument_price: {
@@ -296,7 +322,9 @@ function mapTVQSDToReferenceSnapshot(command: TVWireCommand): { type: string; da
           currency
         }
       ],
-      related_stocks: [],
+      related_by: relatedBy,
+      related_value: relatedValue,
+      related_stocks: relatedStocks,
       news_items: [],
       financials: [],
       ratios: [],
@@ -352,43 +380,31 @@ function sendFundamentals(payload: Record<string, unknown>) {
   }
 }
 
+function sendFundamentalsTVCommand(message: { m: string; p: unknown[] }) {
+  if (!fundamentalsSocket || fundamentalsSocket.readyState !== WebSocket.OPEN) return;
+  try {
+    const json = JSON.stringify(message);
+    fundamentalsSocket.send(encodeTVWireFrame(json));
+  } catch {
+    // Ignore transient send failures.
+  }
+}
+
 function sendReferenceSubscriptionRequest(current: {
   id: string;
   request: ReferenceSessionSubscribeRequest;
 }): void {
   const normalizedSession = normalizeReferenceSession(current.request.session);
-  const normalizedFields = normalizeReferenceFields(current.request.fields);
-  const normalizedTab = normalizeReferenceTab(current.request.tab);
-  const normalizedPage = normalizeReferencePage(current.request.page);
-  const normalizedLevel = normalizeFundamentalsLevel(current.request.level);
+  const tvSymbols = current.request.symbols.map(normalizeTVWireSymbol).filter((v) => v.length > 0);
+  if (tvSymbols.length === 0) return;
 
-  if (current.request.usePageBootstrap) {
-    sendFundamentals({
-      action: "page_bootstrap",
-      subscription_id: current.id,
-      symbol: current.request.symbols[0] ?? "",
-      session: normalizedSession,
-      type: "reference",
-      tab: normalizedTab,
-      page: normalizedPage,
-      fields: normalizedFields,
-      level: normalizedLevel,
-      sessions: {
-        reference: normalizedSession
-      }
-    });
-    return;
-  }
-
-  sendFundamentals({
-    action: "subscribe",
-    subscription_id: current.id,
-    session: normalizedSession,
-    type: "reference",
-    symbols: current.request.symbols,
-    fields: normalizedFields,
-    tab: normalizedTab,
-    level: normalizedLevel
+  sendFundamentalsTVCommand({
+    m: "quote_add_symbols",
+    p: [normalizedSession, ...tvSymbols]
+  });
+  sendFundamentalsTVCommand({
+    m: "quote_fast_symbols",
+    p: [normalizedSession, ...tvSymbols]
   });
 }
 
@@ -446,7 +462,7 @@ function ensureFundamentalsSocket() {
     fundamentalsReconnectAttempt = 0;
     fundamentalsCurrent.handlers.onState?.("open");
     sendReferenceSubscriptionRequest(fundamentalsCurrent);
-    sendFundamentals({ action: "sync_clock", subscription_id: fundamentalsCurrent.id });
+    
   };
 
   active.onmessage = (event) => {
@@ -491,7 +507,7 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     tab: normalizeReferenceTab(request.tab),
     page: normalizeReferencePage(request.page),
     usePageBootstrap: Boolean(request.usePageBootstrap),
-    wireMode: request.wireMode === "tv" ? "tv" : "json"
+    wireMode: "tv"
   };
 
   const next = {
@@ -521,13 +537,27 @@ export function subscribeReferenceSessionSocket<T = unknown>(
   ensureFundamentalsSocket();
 
   if (previous && fundamentalsSocket && fundamentalsSocket.readyState === WebSocket.OPEN) {
-    sendFundamentals({ action: "unsubscribe", subscription_id: previous.id });
+    const prevSession = normalizeReferenceSession(previous.request.session);
+    const prevSymbols = previous.request.symbols.map(normalizeTVWireSymbol).filter((v) => v.length > 0);
+    if (prevSymbols.length > 0) {
+      sendFundamentalsTVCommand({
+        m: "quote_remove_symbols",
+        p: [prevSession, ...prevSymbols]
+      });
+    }
     sendReferenceSubscriptionRequest(next);
   }
 
   return () => {
     if (!fundamentalsCurrent || fundamentalsCurrent.id !== next.id) return;
-    sendFundamentals({ action: "unsubscribe", subscription_id: next.id });
+    const session = normalizeReferenceSession(next.request.session);
+    const tvSymbols = next.request.symbols.map(normalizeTVWireSymbol).filter((v) => v.length > 0);
+    if (tvSymbols.length > 0) {
+      sendFundamentalsTVCommand({
+        m: "quote_remove_symbols",
+        p: [session, ...tvSymbols]
+      });
+    }
     fundamentalsCurrent = null;
     clearFundamentalsReconnect();
   };
@@ -677,6 +707,12 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+
+
+
+
+
+
 
 
 
