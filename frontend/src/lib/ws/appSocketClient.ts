@@ -57,6 +57,7 @@ const WS_BASE = deriveWsBase();
 let activeAppSocketTeardown: (() => void) | null = null;
 
 let fundamentalsSocket: WebSocket | null = null;
+let fundamentalsSocketPath: string | null = null;
 let fundamentalsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let fundamentalsReconnectAttempt = 0;
 let fundamentalsCurrent:
@@ -148,6 +149,25 @@ function normalizeReferencePage(page?: string): string {
   return raw;
 }
 
+
+
+function buildTVFromQuery(symbols?: string[], tab?: string): string {
+  const first = String((Array.isArray(symbols) ? symbols[0] : "") ?? "").trim();
+  const tvSymbol = normalizeTVWireSymbol(first);
+  const fromSymbol = (tvSymbol || "NSE:GLOBAL").replace(":", "-");
+  const tabSlug = normalizeReferenceTab(tab);
+  return `symbols/${fromSymbol}/${tabSlug}/`;
+}
+
+function formatTVDateParam(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${y}-${m}-${d}T${hh}:${mm}:${ss}`;
+}
 
 function decodeTVWireFrames(raw: string): string[] {
   const input = String(raw ?? "").trim();
@@ -368,7 +388,7 @@ function parseFundamentalsSocketPayload(raw: unknown): Array<Record<string, unkn
   }
   return out;
 }
-function fundamentalsPath(clientId: string, level?: string, session?: string, wireMode?: "json" | "tv"): string {
+function fundamentalsPath(clientId: string, level?: string, session?: string, wireMode?: "json" | "tv", tab?: string, page?: string, symbols?: string[]): string {
   const query = new URLSearchParams();
   if (clientId) {
     query.set("client_id", clientId);
@@ -379,8 +399,18 @@ function fundamentalsPath(clientId: string, level?: string, session?: string, wi
   if (wireMode === "tv") {
     query.set("wire", "tv");
   }
+  if (tab) {
+    query.set("tab", normalizeReferenceTab(tab));
+  }
+  if (page) {
+    query.set("page", normalizeReferencePage(page));
+  }
+  query.set("from", buildTVFromQuery(symbols, tab));
+  query.set("date", formatTVDateParam(new Date()));
+  query.set("auth", "sessionid");
   const suffix = query.toString();
-  return suffix ? `/v1/ws/stocks/fundamentals?${suffix}` : "/v1/ws/stocks/fundamentals";
+  const basePath = "/v1/ws/stocks/websocket";
+  return suffix ? `${basePath}?${suffix}` : basePath;
 }
 
 function sendFundamentals(payload: Record<string, unknown>) {
@@ -461,6 +491,7 @@ function ensureFundamentalsSocket() {
 
   try {
     fundamentalsSocket = new WebSocket(`${WS_BASE}${path}`);
+    fundamentalsSocketPath = path;
   } catch {
     fundamentalsCurrent.handlers.onState?.("error");
     scheduleFundamentalsReconnect();
@@ -499,6 +530,7 @@ function ensureFundamentalsSocket() {
   active.onclose = () => {
     if (fundamentalsSocket === active) {
       fundamentalsSocket = null;
+      fundamentalsSocketPath = null;
     }
     if (!fundamentalsCurrent) return;
     fundamentalsCurrent.handlers.onState?.("closed");
@@ -526,7 +558,7 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     id: randomSubId(),
     request: normalized,
     handlers: handlers as AppSocketHandlers<unknown>,
-    activePath: fundamentalsPath(normalized.clientId ?? "", normalized.level, normalized.session, normalized.wireMode)
+    activePath: fundamentalsPath(normalized.clientId ?? "", normalized.level, normalized.session, normalized.wireMode, normalized.tab, normalized.page, normalized.symbols)
   };
 
   const previous = fundamentalsCurrent;
@@ -535,13 +567,13 @@ export function subscribeReferenceSessionSocket<T = unknown>(
   const mustReconnect = Boolean(
     fundamentalsSocket &&
       (fundamentalsSocket.readyState === WebSocket.OPEN || fundamentalsSocket.readyState === WebSocket.CONNECTING) &&
-      previous &&
-      previous.activePath !== next.activePath
+      fundamentalsSocketPath !== next.activePath
   );
 
   if (mustReconnect) {
     const old = fundamentalsSocket;
     fundamentalsSocket = null;
+    fundamentalsSocketPath = null;
     old?.close();
   }
 
@@ -719,6 +751,18 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

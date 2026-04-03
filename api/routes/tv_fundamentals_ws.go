@@ -142,10 +142,18 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 
 	rawSymbol := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("symbol")))
 	rawInstrumentID := strings.TrimSpace(r.URL.Query().Get("instrument_id"))
-	rawTab := sfNormalizeTab(r.URL.Query().Get("tab"))
+	rawTabInput := strings.TrimSpace(r.URL.Query().Get("tab"))
+	rawTab := sfNormalizeTab(rawTabInput)
 	rawLevel := sfNormalizeWSLevel(r.URL.Query().Get("level"))
 	tvWireMode := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("wire")), "tv") ||
 		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("protocol")), "tv")
+	fromSymbol, fromTab := sfParseTVFromQuery(r.URL.Query().Get("from"))
+	if rawSymbol == "" && fromSymbol != "" {
+		rawSymbol = fromSymbol
+	}
+	if rawTabInput == "" && fromTab != "" {
+		rawTab = sfNormalizeTab(fromTab)
+	}
 	defaultSession := sfBuildTVMultiplexerSessionID()
 	rawSession := sfNormalizeSessionID(r.URL.Query().Get("session"), defaultSession)
 	if tvWireMode {
@@ -153,6 +161,9 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	rawStreamType := sfNormalizeSessionType(r.URL.Query().Get("type"), rawSession)
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	if clientID == "" {
+		clientID = strings.TrimSpace(r.URL.Query().Get("auth"))
+	}
 	if !tvWireMode && rawSymbol == "" && rawInstrumentID == "" && clientID == "" {
 		writeError(w, http.StatusBadRequest, "symbol or instrument_id is required")
 		return
@@ -2046,6 +2057,33 @@ func sfNormalizeTab(value string) string {
 	}
 	return stockFundamentalsDefaultTab
 }
+
+func sfParseTVFromQuery(raw string) (string, string) {
+	clean := strings.Trim(strings.TrimSpace(raw), "/")
+	if clean == "" {
+		return "", ""
+	}
+	parts := strings.Split(clean, "/")
+	if len(parts) < 3 || !strings.EqualFold(strings.TrimSpace(parts[0]), "symbols") {
+		return "", ""
+	}
+	rawSym := strings.TrimSpace(parts[1])
+	symbol := ""
+	if rawSym != "" {
+		if dash := strings.Index(rawSym, "-"); dash > 0 {
+			symbol = rawSym[:dash] + ":" + rawSym[dash+1:]
+		} else {
+			symbol = rawSym
+		}
+		symbol = strings.ToUpper(strings.TrimSpace(symbol))
+	}
+	view := strings.ToLower(strings.TrimSpace(parts[2]))
+	tab := ""
+	if view != "" {
+		tab = strings.TrimSpace(strings.SplitN(view, "-", 2)[0])
+	}
+	return symbol, tab
+}
 func sfExchangeRank(exchange string) int {
 	switch strings.ToUpper(strings.TrimSpace(exchange)) {
 	case "NSE":
@@ -3141,6 +3179,8 @@ func sfFloatAny(v any) any {
 	}
 	return nil
 }
+
+
 
 
 

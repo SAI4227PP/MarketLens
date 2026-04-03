@@ -12,7 +12,7 @@ func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", HealthHandler)
 	mux.HandleFunc("/v1/ws/market/stream", MarketStreamWebSocketHandler)
 	mux.HandleFunc("/v1/ws/market/metrics", MarketStreamMetricsHandler)
-	mux.HandleFunc("/v1/ws/stocks/fundamentals", StockFundamentalsWebSocketHandler)
+	mux.HandleFunc("/v1/ws/stocks/", StockFundamentalsWebSocketHandler)
 
 	// Finnhub REST data endpoints.
 	mux.HandleFunc("/v1/finnhub/financials-reported", FinnhubFinancialsReportedHandler)
@@ -141,4 +141,5 @@ func HealthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }
+
 

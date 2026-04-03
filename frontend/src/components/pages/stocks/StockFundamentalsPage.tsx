@@ -49,6 +49,27 @@ function normalizeStockTab(value: string | undefined): StockFundamentalsTabKey {
   const match = stockFundamentalsTabs.find((tab) => tab.key === normalized);
   return match?.key ?? "overview";
 }
+
+function referenceFieldsForTab(tab: StockFundamentalsTabKey): string[] {
+  switch (tab) {
+    case "financials":
+      return ["profile", "overview", "instrument_price", "financials", "ratios", "earnings", "exchange_products"];
+    case "news":
+      return ["profile", "overview", "instrument_price", "news_items", "related_stocks", "related_by", "related_value", "exchange_products"];
+    case "documents":
+    case "community":
+    case "technicals":
+    case "forecasts":
+    case "seasonals":
+    case "options":
+    case "bonds":
+    case "etfs":
+      return ["profile", "overview", "instrument_price", "related_stocks", "related_by", "related_value", "news_items", "exchange_products", "ratios", "earnings"];
+    case "overview":
+    default:
+      return ["profile", "overview", "instrument_price", "related_stocks", "related_by", "related_value", "news_items", "exchange_products", "ratios", "earnings", "financials"];
+  }
+}
 const chartRanges: ChartRange[] = ["1D", "5D", "1M", "6M", "YTD", "1Y", "5Y", "10Y", "All"];
 
 interface CalendarAnnouncement {
@@ -144,6 +165,81 @@ function normalizeUpper(value: string | undefined): string {
 function looksLikeCountryCode(value: string): boolean {
   return /^[A-Z]{2}$/.test(value);
 }
+
+function countryCodeFromExchange(exchange: string): string {
+  switch (exchange.trim().toUpperCase()) {
+    case "NSE":
+    case "BSE":
+    case "XNSE":
+    case "XBOM":
+    case "IN":
+      return "IN";
+    case "NASDAQ":
+    case "NYSE":
+    case "AMEX":
+    case "ARCX":
+    case "BATS":
+    case "IEX":
+    case "IEXG":
+    case "XMEM":
+    case "OTC":
+    case "US":
+      return "US";
+    case "LSE":
+    case "XLON":
+    case "UK":
+    case "GB":
+      return "GB";
+    default:
+      return "";
+  }
+}
+
+function countryNameFromCode(code: string): string {
+  switch (code.trim().toUpperCase()) {
+    case "IN":
+      return "India";
+    case "US":
+      return "United States";
+    case "GB":
+      return "United Kingdom";
+    default:
+      return code.trim().toUpperCase();
+  }
+}
+
+function marketLabelFromAssetClass(value: string): string {
+  const normalized = value.trim().toUpperCase();
+  switch (normalized) {
+    case "ETF":
+    case "ETFS":
+      return "ETFs";
+    case "INDEX":
+    case "INDICES":
+      return "Indices";
+    case "BOND":
+    case "BONDS":
+      return "Bonds";
+    case "OPTION":
+    case "OPTIONS":
+      return "Options";
+    case "FUTURE":
+    case "FUTURES":
+      return "Futures";
+    case "FOREX":
+    case "FX":
+      return "Forex";
+    case "CRYPTO":
+      return "Crypto";
+    case "STOCK":
+    case "EQUITY":
+    case "SHARE":
+      return "Stocks";
+    default:
+      return "Stocks";
+  }
+}
+
 
 function toNum(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -599,9 +695,10 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
         symbols: [normalized],
         clientId: fundamentalsClientIdRef.current,
         level: "L5",
-        fields: ["profile", "overview", "instrument_price", "related_stocks", "related_by", "related_value", "news_items", "exchange_products", "ratios", "earnings", "financials"],
+        session: `qs_multiplexer_full_${Math.random().toString(36).slice(2, 14)}`,
+        fields: referenceFieldsForTab(activeTabKey),
         tab: activeTabKey,
-        page: "symbol_overview",
+        page: activeTabKey === "overview" ? "symbol_overview" : `symbol_${activeTabKey}`,
         usePageBootstrap: true
       },
       {
@@ -742,6 +839,20 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
   const description = pickString(profileRow, ["description", "business_summary"]) ||
     pickString(profileInfo, ["description"]) ||
     pickString(profileRec, ["business_summary"]);
+  const countryCodeRaw =
+    pickString(profileRow, ["country_code", "country"]) ||
+    pickString(profileInfo, ["country_code", "country"]) ||
+    pickString(companyProfile, ["country_code", "country"]) ||
+    countryCodeFromExchange(displayExchange);
+  const countryCode = looksLikeCountryCode(countryCodeRaw.toUpperCase()) ? countryCodeRaw.toUpperCase() : "";
+  const countryName = countryCode ? countryNameFromCode(countryCode) : "Global";
+  const assetClass =
+    pickString(profileRow, ["asset_class", "type"]) ||
+    pickString(profileInfo, ["asset_class", "type"]) ||
+    pickString(companyProfile, ["asset_class", "type"]) ||
+    pickString(profileRec, ["asset_class", "type"]);
+  const marketLabel = marketLabelFromAssetClass(assetClass);
+  const industryLabel = industry || sector || "Industry";
 
   const latestEarnings = earnings[0] ?? {};
   const nextReportDate = pickString(latestEarnings, ["reportDate", "report_date", "date", "fiscalDateEnding"]);
@@ -902,7 +1013,6 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
   const badgeClasses = absChange >= 0 ? "text-[#009f8f]" : "text-[#d14d60]";
   const chartStroke = absChange >= 0 ? "#009f8f" : "#d14d60";
   const encodedSymbol = encodeURIComponent(symbol);
-  const activeInstrumentIdForLinks = displayInstrumentId;
   const isDark = theme === "dark";
   const productToggleClass = isDark
     ? "inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#141f32] px-3 py-1.5 text-(--text) hover:bg-[#1a2940]"
@@ -926,7 +1036,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     <div className="flex flex-col gap-3.5 px-0 pb-6">
       <section className="rounded-xl border border-(--border) bg-(--panel) p-4 sm:p-5">
         <div className="mb-2 text-[0.78rem] text-(--text-muted)">
-          Markets / India / Stocks / {industry || "Industry"} / {name}
+          Markets / {countryName} / {marketLabel} / {industryLabel} / {name}
         </div>
 
         <div className="relative flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between" ref={dropdownRef}>
@@ -1044,11 +1154,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
               return (
                 <Link
                   key={tab.key}
-                  href={
-                    activeInstrumentIdForLinks
-                      ? { pathname: href, query: { instrument_id: activeInstrumentIdForLinks } }
-                      : href
-                  }
+                  href={href}
                   className={
                     isActive
                       ? "border-b-2 border-(--text) pb-1 font-semibold text-(--text)"
@@ -1382,6 +1488,17 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
 
 
 
