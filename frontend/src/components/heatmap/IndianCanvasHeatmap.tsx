@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
+import { buildInstrumentLogoUrl } from "@/lib/utils/logo";
 import {
   type IndianStockHeatmapPoint,
   resolveSizeWeight,
@@ -140,15 +141,9 @@ function createColorScale(min: number, max: number) {
 }
 
 
-function getLogoUrls(instrumentId: string | undefined, symbol: string, theme: "light" | "dark"): string[] {
-  const id = String(instrumentId ?? "").trim();
-  const sym = String(symbol ?? "").trim();
-  if (!id || !sym) return [];
-  const encodedId = encodeURIComponent(id);
-  const encodedSym = encodeURIComponent(sym);
-  const urls: string[] = [];
-  urls.push(`https://logo.trackeatfit.me/${encodedId}/${encodedSym}_${theme}.webp`);
-  return urls;
+function getLogoUrls(instrumentId: string | undefined, symbol: string): string[] {
+  const url = buildInstrumentLogoUrl(symbol, instrumentId);
+  return url ? [url] : [];
 }
 
 function StockLogo({
@@ -164,14 +159,16 @@ function StockLogo({
 }) {
   const [logoError, setLogoError] = useState(false);
   const [urlIndex, setUrlIndex] = useState(0);
-  const logoUrls = useMemo(() => getLogoUrls(instrumentId, symbol, theme), [instrumentId, symbol, theme]);
+  const logoUrls = useMemo(() => getLogoUrls(instrumentId, symbol), [instrumentId, symbol]);
 
   useEffect(() => {
     setLogoError(false);
     setUrlIndex(0);
   }, [symbol, instrumentId, theme]);
 
-  if (logoError) {
+  const activeLogoUrl = logoUrls[urlIndex];
+
+  if (logoError || !activeLogoUrl) {
     return (
       <div
         className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold"
@@ -184,7 +181,7 @@ function StockLogo({
 
   return (
     <img
-      src={logoUrls[urlIndex] ?? ""}
+      src={activeLogoUrl}
       alt={`${symbol} logo`}
       className="h-8 w-8 rounded-full object-cover"
       onError={() => {
@@ -426,7 +423,7 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
         if (cancelled) return;
         failedLogosRef.current.add(key);
       };
-      const logoUrls = getLogoUrls(row.instrumentId, symbol, theme);
+      const logoUrls = getLogoUrls(row.instrumentId, symbol);
       if (logoUrls.length === 0) {
         failedLogosRef.current.add(key);
         continue;
@@ -1056,15 +1053,4 @@ export function IndianCanvasHeatmap({ height = 590, data }: IndianCanvasHeatmapP
     </section>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
 

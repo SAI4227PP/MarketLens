@@ -1,12 +1,12 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import type { SearchSymbolResult } from "@/lib/types/api";
 import { subscribeReferenceSessionSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
 import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/format";
 import { FinancialsTabView } from "@/components/pages/stocks/fundamentals/FinancialsTabView";
+import { buildInstrumentLogoUrl } from "@/lib/utils/logo";
 
 interface StockFundamentalsPageProps {
   symbol: string;
@@ -523,17 +523,21 @@ function formatCompactNumber(value: number | null, unit?: string): string {
   if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M${unit ? ` ${unit}` : ""}`;
   return `${value.toLocaleString("en-IN")}${unit ? ` ${unit}` : ""}`;
 }
-function logoUrl(symbol: string, instrument_id: string): string {
-  const encodedId = encodeURIComponent(instrument_id.trim());
-  const encodedSym = encodeURIComponent(symbol.trim().toUpperCase());
-  if (!encodedId || !encodedSym) return "";
-  return `https://logo.trackeatfit.me/${encodedId}/${encodedSym}.svg`;
-}
-
 function SymbolLogo({ symbol, size = 48, instrument_id }: { symbol: string; size?: number; instrument_id: string }) {
+  const src = buildInstrumentLogoUrl(symbol, instrument_id);
+  if (!src) {
+    return (
+      <span
+        style={{ width: size, height: size }}
+        className="inline-flex items-center justify-center rounded-full bg-(--panel-soft) text-[0.72rem] font-semibold text-(--text)"
+      >
+        {symbol.slice(0, 2).toUpperCase()}
+      </span>
+    );
+  }
   return (
     <img
-      src={logoUrl(symbol, instrument_id)}
+      src={src}
       alt={`${symbol} logo`}
       style={{ width: size, height: size }}
       className="rounded-full object-cover"
@@ -675,7 +679,31 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
         setNewsItems(rawNews);
       }
       if ("instrument_price" in payload) {
-        setInstrumentPrice(payload.instrument_price ?? null);
+        const incomingInstrumentPrice = asRecord(payload.instrument_price);
+        setInstrumentPrice((previous: unknown) => {
+          if (!incomingInstrumentPrice) {
+            return previous ?? null;
+          }
+          const previousRecord = asRecord(previous) ?? {};
+          const previousPrice = asRecord(previousRecord.price) ?? {};
+          const incomingPrice = asRecord(incomingInstrumentPrice.price) ?? {};
+          const incomingValue = pickNumber(incomingPrice, ["value", "last_price", "price", "close"]);
+          const previousValue = pickNumber(previousPrice, ["value", "last_price", "price", "close"]);
+
+          if (incomingValue === null && previousValue !== null) {
+            return {
+              ...previousRecord,
+              ...incomingInstrumentPrice,
+              price: {
+                ...previousPrice,
+                ...incomingPrice,
+                value: previousValue
+              }
+            };
+          }
+
+          return incomingInstrumentPrice;
+        });
       }
       if ("related_stocks" in payload) {
         setRelatedStocks(rawRelated.slice(0, 8));
@@ -1152,7 +1180,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
                   : `/stocks/${encodedSymbol}/${tab.key}`;
               const isActive = tab.key === activeTabKey;
               return (
-                <Link
+                <a
                   key={tab.key}
                   href={href}
                   className={
@@ -1162,7 +1190,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
                   }
                 >
                   {tab.label}
-                </Link>
+                </a>
               );
             })
           }
@@ -1488,32 +1516,5 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 

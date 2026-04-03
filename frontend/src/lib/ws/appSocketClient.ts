@@ -391,6 +391,8 @@ function parseFundamentalsSocketPayload(raw: unknown): Array<Record<string, unkn
 }
 function fundamentalsPath(clientId: string, level?: string, session?: string, wireMode?: "json" | "tv", tab?: string, page?: string, symbols?: string[]): string {
   const query = new URLSearchParams();
+  query.set("session", normalizeTVSessionValue(session));
+  query.set("level", normalizeFundamentalsLevel(level));
   query.set("from", buildTVFromQuery(symbols, tab));
   query.set("date", TV_SOCKET_DATE);
   query.set("auth", clientId || "sessionid");
@@ -560,7 +562,9 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     const old = fundamentalsSocket;
     fundamentalsSocket = null;
     fundamentalsSocketPath = null;
-    old?.close();
+    if (old && (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING)) {
+      old.close();
+    }
   }
 
   clearFundamentalsReconnect();
@@ -590,6 +594,12 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     }
     fundamentalsCurrent = null;
     clearFundamentalsReconnect();
+    const current = fundamentalsSocket;
+    fundamentalsSocket = null;
+    fundamentalsSocketPath = null;
+    if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+      current.close();
+    }
   };
 }
 export function subscribeJsonSocket<T = unknown>(
@@ -737,31 +747,4 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 

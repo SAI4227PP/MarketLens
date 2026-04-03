@@ -12,6 +12,7 @@ import requests
 import websocket
 from pymongo import MongoClient
 from botocore.exceptions import ClientError
+from websocket import WebSocketTimeoutException
 
 # =========================================
 # CONFIG
@@ -27,24 +28,24 @@ R2_ACCESS_KEY = os.getenv("R2_ACCESS_KEY", "56d5df7a5552868d72805018578024f8")
 R2_SECRET_KEY = os.getenv("R2_SECRET_KEY", "1bde9d877435fd9daa21eec77e31ef74743f2b3b8a0a0ae7d1fd8dac1eb03278")
 
 
-REQUEST_TIMEOUT = 20
-WS_TIMEOUT_SECONDS = 20
+REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "8"))
+WS_TIMEOUT_SECONDS = int(os.getenv("WS_TIMEOUT_SECONDS", "8"))
 
-# keep conservative to reduce blocking
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
+# faster
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))
-BASE_BACKOFF = 1.5
-MAX_BACKOFF = 30
-MIN_REQUEST_GAP = float(os.getenv("MIN_REQUEST_GAP", "1.5"))
+BASE_BACKOFF = float(os.getenv("BASE_BACKOFF", "0.8"))
+MAX_BACKOFF = float(os.getenv("MAX_BACKOFF", "12"))
 
-# batch size for one run
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "100"))
+# only TradingView websocket/download should be throttled a bit
+MIN_TV_REQUEST_GAP = float(os.getenv("MIN_TV_REQUEST_GAP", "0.25"))
 
-# skip if already present in R2
+# bigger batch
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "500"))
+
 ONLY_MISSING_IN_R2 = os.getenv("ONLY_MISSING_IN_R2", "1").strip().lower() not in {"0", "false", "no", "off"}
 
-TV_LOCALE_LANG = os.getenv("TV_LOCALE_LANG", "en")
-TV_LOCALE_COUNTRY = os.getenv("TV_LOCALE_COUNTRY", "IN")
+CHECKPOINT_FILE = os.getenv("CHECKPOINT_FILE", "logo_checkpoint.txt")
 
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -55,18 +56,7 @@ HTTP_HEADERS = {
 
 WS_URL = "wss://data.tradingview.com/socket.io/websocket"
 
-EXCHANGE_MAP = {
-    "XNSE": "NSE",
-    "XBOM": "BSE",
-    "XNAS": "NASDAQ",
-    "XNYS": "NYSE",
-    "XASE": "AMEX",
-    "ARCX": "NYSEARCA",
-    "BATS": "BATS",
-    "IEXG": "IEX",
-}
-
-LISTING_PRIORITY = ["XNSE", "XBOM", "XNAS", "XNYS", "XASE", "ARCX", "BATS", "IEXG"]
+LISTING_PRIORITY = ["XNSE", "XBOM", "XNAS", "XNYS", "XASE", "ARCX", "BATS", "IEXG", "XMEM"]
 
 QUOTE_FIELDS = [
     "short_name",
@@ -98,7 +88,12 @@ QUOTE_FIELDS = [
 # CLIENTS
 # =========================================
 
-mongo_client = MongoClient(MONGO_URI)
+if not MONGO_URI:
+    raise RuntimeError("MONGO_URI missing")
+if not R2_ACCOUNT_ID or not R2_ACCESS_KEY or not R2_SECRET_KEY:
+    raise RuntimeError("R2 credentials missing")
+
+mongo_client = MongoClient(MONGO_URI, maxPoolSize=50)
 db = mongo_client[DB_NAME]
 collection = db[SOURCE_COLLECTION]
 
@@ -114,19 +109,14 @@ r2 = boto3.client(
 # =========================================
 
 session_local = threading.local()
-rate_lock = threading.Lock()
 stats_lock = threading.Lock()
+tv_rate_lock = threading.Lock()
 
-next_allowed_request_ts = 0.0
-global_cooldown_until = 0.0
+next_tv_request_ts = 0.0
+tv_global_cooldown_until = 0.0
 
 stats = {
-    "total_docs": 0,
-    "docs_with_listings": 0,
-    "total_listing_rows": 0,
-    "unique_candidates": 0,
-    "duplicates_removed": 0,
-    "missing_symbol_or_exchange": 0,
+    "processed_docs": 0,
     "already_in_r2": 0,
     "uploaded": 0,
     "logo_missing": 0,
@@ -155,33 +145,32 @@ def parse_retry_after(value):
         return int(value)
     return None
 
-def jitter(base=0.3, spread=0.8):
+def jitter(base=0.05, spread=0.15):
     return base + random.random() * spread
 
-def wait_for_global_slot():
-    global next_allowed_request_ts, global_cooldown_until
+def wait_for_tv_slot():
+    global next_tv_request_ts, tv_global_cooldown_until
 
     while True:
         sleep_for = 0.0
-        with rate_lock:
+        with tv_rate_lock:
             now = time.time()
-            if global_cooldown_until > now:
-                sleep_for = global_cooldown_until - now
-            elif next_allowed_request_ts > now:
-                sleep_for = next_allowed_request_ts - now
+            if tv_global_cooldown_until > now:
+                sleep_for = tv_global_cooldown_until - now
+            elif next_tv_request_ts > now:
+                sleep_for = next_tv_request_ts - now
             else:
-                next_allowed_request_ts = now + MIN_REQUEST_GAP
+                next_tv_request_ts = now + MIN_TV_REQUEST_GAP
                 return
-
         if sleep_for > 0:
-            time.sleep(min(sleep_for, 5))
+            time.sleep(min(sleep_for, 1.0))
 
-def apply_global_cooldown(seconds):
-    global global_cooldown_until
-    with rate_lock:
+def apply_tv_global_cooldown(seconds):
+    global tv_global_cooldown_until
+    with tv_rate_lock:
         until = time.time() + max(0, seconds)
-        if until > global_cooldown_until:
-            global_cooldown_until = until
+        if until > tv_global_cooldown_until:
+            tv_global_cooldown_until = until
 
 def compute_backoff(attempt, retry_after=None):
     if retry_after is not None:
@@ -194,8 +183,8 @@ def get_session():
         s = requests.Session()
         s.headers.update(HTTP_HEADERS)
         adapter = requests.adapters.HTTPAdapter(
-            pool_connections=MAX_WORKERS * 2,
-            pool_maxsize=MAX_WORKERS * 2,
+            pool_connections=MAX_WORKERS * 4,
+            pool_maxsize=MAX_WORKERS * 4,
             max_retries=0,
         )
         s.mount("http://", adapter)
@@ -208,28 +197,79 @@ def normalize_tv_exchange(ex):
     alias = {
         "NSE_EQ": "NSE",
         "BSE_EQ": "BSE",
+        "NSE": "NSE",
+        "BSE": "BSE",
         "XNSE": "NSE",
         "XBOM": "BSE",
+        "NASDAQ": "NASDAQ",
         "XNAS": "NASDAQ",
+        "NYSE": "NYSE",
         "XNYS": "NYSE",
+        "AMEX": "AMEX",
         "XASE": "AMEX",
-        "ARCX": "NYSEARCA",
+        "ARCX": "AMEX",
+        "NYSE_ARCA": "AMEX",
+        "NYSE ARCA": "AMEX",
         "BATS": "BATS",
+        "CBOE": "BATS",
         "IEXG": "IEX",
+        "IEX": "IEX",
+        "XMEM": "MEMX",
+        "MEMX": "MEMX",
     }
     return alias.get(e, e)
 
-def build_tv_symbol(exchange_code: str, symbol: str) -> str | None:
+def build_tv_symbol(exchange_code: str, symbol: str):
     ex = normalize_tv_exchange(exchange_code)
     sym = (symbol or "").strip().upper()
     if not ex or not sym:
         return None
     return f"{ex}:{sym}"
 
-def build_logo_url_from_logoid(logoid: str, size: str = "big") -> str | None:
+def build_tv_symbol_candidates(exchange_code: str, symbol: str):
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return []
+
+    exchange_seeds = []
+    ex = normalize_tv_exchange(exchange_code)
+    if ex:
+        exchange_seeds.append(ex)
+
+    # Some Indian equities resolve only on one of these prefixes.
+    if ex in ("NSE", "BSE") or (exchange_code or "").upper().strip() in ("XNSE", "XBOM", "NSE_EQ", "BSE_EQ"):
+        exchange_seeds.extend(["NSE", "BSE"])
+
+    seen = set()
+    out = []
+    for item in exchange_seeds:
+        key = f"{item}:{sym}"
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+def build_logo_url_from_logoid(logoid: str, size: str = "big"):
     if not logoid:
         return None
     return f"https://s3-symbol-logo.tradingview.com/{logoid}--{size}.svg"
+
+def load_checkpoint():
+    if not os.path.exists(CHECKPOINT_FILE):
+        return None
+    try:
+        with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+            return value or None
+    except Exception:
+        return None
+
+def save_checkpoint(last_id):
+    try:
+        with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
+            f.write(str(last_id))
+    except Exception as e:
+        print(f"⚠️ checkpoint write failed: {e}")
 
 # =========================================
 # MONGO CANDIDATES
@@ -266,19 +306,9 @@ def build_candidates_from_docs(docs):
     seen = set()
     candidates = []
 
-    docs_with_listings = 0
-    total_listing_rows = 0
-    missing = 0
-
     for doc in docs:
-        listings = doc.get("listings", [])
-        if isinstance(listings, list) and listings:
-            docs_with_listings += 1
-            total_listing_rows += len(listings)
-
         best = pick_best_listing(doc)
         if not best:
-            missing += 1
             continue
 
         instrument_id = str(doc.get("instrument_id") or doc.get("_id") or "")
@@ -286,7 +316,6 @@ def build_candidates_from_docs(docs):
         exchange_code = best.get("exchange")
 
         if not instrument_id or not symbol or not exchange_code:
-            missing += 1
             continue
 
         dedupe_key = (instrument_id, symbol, exchange_code)
@@ -294,19 +323,27 @@ def build_candidates_from_docs(docs):
             continue
         seen.add(dedupe_key)
 
+        # Try best listing first, then alternate listings for this instrument.
+        tv_symbols = []
+        seen_tv = set()
+
+        for listing in [best] + [x for x in doc.get("listings", []) if isinstance(x, dict) and x is not best]:
+            lsym = listing.get("symbol")
+            lex = listing.get("exchange")
+            if not lsym or not lex:
+                continue
+            for tv_symbol in build_tv_symbol_candidates(lex, lsym):
+                if tv_symbol in seen_tv:
+                    continue
+                seen_tv.add(tv_symbol)
+                tv_symbols.append(tv_symbol)
+
         candidates.append({
             "instrument_id": instrument_id,
             "symbol": symbol,
             "exchange_code": exchange_code,
+            "tv_symbols": tv_symbols,
         })
-
-    with stats_lock:
-        stats["total_docs"] = len(docs)
-        stats["docs_with_listings"] = docs_with_listings
-        stats["total_listing_rows"] = total_listing_rows
-        stats["unique_candidates"] = len(candidates)
-        stats["duplicates_removed"] = max(0, len(docs) - missing - len(candidates))
-        stats["missing_symbol_or_exchange"] = missing
 
     return candidates
 
@@ -337,9 +374,8 @@ def parse_tv_frames(raw: str):
             i = len_start
             continue
 
-        length_text = raw[len_start:len_end]
         try:
-            payload_len = int(length_text)
+            payload_len = int(raw[len_start:len_end])
         except ValueError:
             i = len_start
             continue
@@ -355,7 +391,42 @@ def parse_tv_frames(raw: str):
 
     return frames
 
+def normalize_symbol_key(tv_symbol_key: str) -> str:
+    if not tv_symbol_key:
+        return tv_symbol_key
+    if tv_symbol_key.startswith("={"):
+        try:
+            obj = json.loads(tv_symbol_key[1:])
+            return obj.get("symbol", tv_symbol_key)
+        except Exception:
+            return tv_symbol_key
+    return tv_symbol_key
+
+def canonical_tv_symbol(tv_symbol: str) -> str:
+    sym = normalize_symbol_key(tv_symbol or "")
+    if ":" not in sym:
+        return sym.upper().strip()
+    ex, ticker = sym.split(":", 1)
+    ex = ex.upper().strip().replace("_DLY", "")
+    ticker = ticker.upper().strip()
+    return f"{ex}:{ticker}"
+
+def extract_logoid_from_quote_values(v: dict):
+    if not isinstance(v, dict):
+        return None
+    logo = v.get("logo")
+    if isinstance(logo, dict):
+        logoid = logo.get("logoid")
+        if logoid:
+            return logoid
+    logoid = v.get("logoid")
+    if logoid:
+        return logoid
+    return None
+
 def tv_extract_logoid_from_messages(messages, target_symbol):
+    target_canonical = canonical_tv_symbol(target_symbol)
+
     for msg in messages:
         if not msg.startswith("{"):
             continue
@@ -373,7 +444,13 @@ def tv_extract_logoid_from_messages(messages, target_symbol):
             continue
 
         data = payload[1]
-        if data.get("n") != target_symbol:
+        incoming_symbols = [
+            data.get("n"),
+            data.get("v", {}).get("pro_name") if isinstance(data.get("v"), dict) else None,
+            data.get("v", {}).get("original_name") if isinstance(data.get("v"), dict) else None,
+        ]
+        incoming_canon = {canonical_tv_symbol(x) for x in incoming_symbols if x}
+        if target_canonical not in incoming_canon:
             continue
 
         if data.get("s") != "ok":
@@ -383,13 +460,7 @@ def tv_extract_logoid_from_messages(messages, target_symbol):
         if not isinstance(v, dict):
             continue
 
-        logo = v.get("logo")
-        if isinstance(logo, dict):
-            logoid = logo.get("logoid")
-            if logoid:
-                return logoid
-
-        logoid = v.get("logoid")
+        logoid = extract_logoid_from_quote_values(v)
         if logoid:
             return logoid
 
@@ -397,10 +468,10 @@ def tv_extract_logoid_from_messages(messages, target_symbol):
 
 def fetch_logoid_via_websocket(tv_symbol: str):
     for attempt in range(MAX_RETRIES):
-        wait_for_global_slot()
-        time.sleep(random.uniform(0.5, 1.2))
+        wait_for_tv_slot()
 
         qs = "qs_" + uuid.uuid4().hex[:12]
+        cs = "cs_" + uuid.uuid4().hex[:12]
 
         try:
             ws = websocket.create_connection(
@@ -413,26 +484,14 @@ def fetch_logoid_via_websocket(tv_symbol: str):
             )
 
             try:
-                payload = {"m": "set_auth_token", "p": ["unauthorized_user_token"]}
-                ws.send(tv_frame_json(payload))
-
-                payload = {"m": "set_locale", "p": [TV_LOCALE_LANG, TV_LOCALE_COUNTRY]}
-                ws.send(tv_frame_json(payload))
-
-                payload = {"m": "set_data_quality", "p": ["low"]}
-                ws.send(tv_frame_json(payload))
-
-                payload = {"m": "quote_create_session", "p": [qs]}
-                ws.send(tv_frame_json(payload))
-
-                payload = {"m": "quote_set_fields", "p": [qs] + QUOTE_FIELDS}
-                ws.send(tv_frame_json(payload))
-
-                payload = {"m": "quote_add_symbols", "p": [qs, tv_symbol]}
-                ws.send(tv_frame_json(payload))
-
-                payload = {"m": "quote_fast_symbols", "p": [qs, tv_symbol]}
-                ws.send(tv_frame_json(payload))
+                # Use same websocket flow as your validated reference script.
+                ws.send(tv_frame_json({"m": "quote_create_session", "p": [qs]}))
+                ws.send(tv_frame_json({"m": "quote_set_fields", "p": [qs] + QUOTE_FIELDS}))
+                ws.send(tv_frame_json({"m": "quote_add_symbols", "p": [qs, tv_symbol]}))
+                ws.send(tv_frame_json({"m": "quote_fast_symbols", "p": [qs, tv_symbol]}))
+                ws.send(tv_frame_json({"m": "chart_create_session", "p": [cs, ""]}))
+                ws.send(tv_frame_json({"m": "resolve_symbol", "p": [cs, "symbol_1", json.dumps({"symbol": tv_symbol, "session": "extended"})]}))
+                ws.send(tv_frame_json({"m": "create_series", "p": [cs, "s1", "s1", "symbol_1", "1", 100]}))
 
                 started_at = time.time()
 
@@ -440,7 +499,12 @@ def fetch_logoid_via_websocket(tv_symbol: str):
                     if time.time() - started_at > WS_TIMEOUT_SECONDS:
                         break
 
-                    raw = ws.recv()
+                    try:
+                        raw = ws.recv()
+                    except WebSocketTimeoutException:
+                        # No frame arrived before socket timeout; treat as no-data for this symbol.
+                        break
+
                     for frame in parse_tv_frames(raw):
                         if frame.startswith("~h~"):
                             ws.send(tv_frame_text(frame))
@@ -461,7 +525,7 @@ def fetch_logoid_via_websocket(tv_symbol: str):
 
         except Exception as e:
             delay = compute_backoff(attempt)
-            apply_global_cooldown(delay)
+            apply_tv_global_cooldown(delay)
             print(f"⚠️ websocket error {tv_symbol} -> {type(e).__name__}, cooldown {delay:.1f}s")
             time.sleep(delay)
 
@@ -503,9 +567,6 @@ def http_get(url):
     session = get_session()
 
     for attempt in range(MAX_RETRIES):
-        wait_for_global_slot()
-        time.sleep(random.uniform(0.4, 1.0))
-
         try:
             response = session.get(url, timeout=REQUEST_TIMEOUT)
             status = response.status_code
@@ -519,7 +580,7 @@ def http_get(url):
             if status in (403, 429):
                 retry_after = parse_retry_after(response.headers.get("Retry-After"))
                 delay = compute_backoff(attempt, retry_after)
-                apply_global_cooldown(delay)
+                apply_tv_global_cooldown(delay)
                 print(f"⚠️ blocked {status} {url} -> cooldown {delay:.1f}s")
                 time.sleep(delay)
                 continue
@@ -529,8 +590,6 @@ def http_get(url):
 
             if 500 <= status < 600:
                 delay = compute_backoff(attempt)
-                apply_global_cooldown(delay / 2)
-                print(f"⚠️ server error {status} {url} -> retry {delay:.1f}s")
                 time.sleep(delay)
                 continue
 
@@ -565,74 +624,89 @@ def process_one(row):
 
     key = make_r2_key(instrument_id, symbol)
 
-    if ONLY_MISSING_IN_R2 and r2_object_exists(key):
-        safe_stat_inc("already_in_r2")
-        return f"⏭️ exists -> {key}"
-
-    tv_symbol = build_tv_symbol(exchange_code, symbol)
-    if not tv_symbol:
-        safe_stat_inc("failed")
-        return f"⚠️ {instrument_id} -> unsupported_exchange"
-
-    logoid = fetch_logoid_via_websocket(tv_symbol)
-    if not logoid:
-        safe_stat_inc("logo_missing")
-        return f"⚠️ {instrument_id} -> logo_missing"
-
-    logo_url = build_logo_url_from_logoid(logoid)
-    if not logo_url:
-        safe_stat_inc("logo_missing")
-        return f"⚠️ {instrument_id} -> bad_logo_url"
-
     try:
+        if ONLY_MISSING_IN_R2 and r2_object_exists(key):
+            safe_stat_inc("already_in_r2")
+            return f"⏭️ exists -> {key}"
+
+        tv_symbols = row.get("tv_symbols") or build_tv_symbol_candidates(exchange_code, symbol)
+        if not tv_symbols:
+            safe_stat_inc("failed")
+            return f"⚠️ {instrument_id} -> unsupported_exchange"
+
+        logoid = None
+        matched_tv_symbol = None
+        for tv_symbol in tv_symbols:
+            logoid = fetch_logoid_via_websocket(tv_symbol)
+            if logoid:
+                matched_tv_symbol = tv_symbol
+                break
+
+        if not logoid:
+            safe_stat_inc("logo_missing")
+            return f"⚠️ {instrument_id} -> logo_missing (tried={len(tv_symbols)})"
+
+        logo_url = build_logo_url_from_logoid(logoid)
+        if not logo_url:
+            safe_stat_inc("logo_missing")
+            return f"⚠️ {instrument_id} -> bad_logo_url"
+
         svg_bytes = download_svg(logo_url)
         upload_svg_to_r2(key, svg_bytes)
         safe_stat_inc("uploaded")
-        return f"✅ uploaded -> {key} | tv_symbol={tv_symbol} | logoid={logoid}"
+        return f"✅ uploaded -> {key} | tv_symbol={matched_tv_symbol} | logoid={logoid}"
+
     except Exception as e:
         safe_stat_inc("failed")
-        return f"❌ {instrument_id} -> upload_failed: {e}"
+        return f"❌ {instrument_id} -> failed: {e}"
 
 # =========================================
 # MAIN
 # =========================================
 
 def main():
-    print("🚀 Starting batch processing...")
+    print("🚀 Starting faster batch processing...")
 
-    last_id = None
+    last_id = load_checkpoint()
     batch_number = 0
+    total_attempted = 0
+    started = time.time()
 
     while True:
         query = {}
         if last_id:
             query["_id"] = {"$gt": last_id}
 
-        docs = list(collection.find(
-            query,
-            {
-                "instrument_id": 1,
-                "listings": 1,
-            }
-        ).sort("_id", 1).limit(MAX_SYMBOLS))
+        docs = list(
+            collection.find(
+                query,
+                {
+                    "_id": 1,
+                    "instrument_id": 1,
+                    "listings": 1,
+                }
+            ).sort("_id", 1).limit(MAX_SYMBOLS)
+        )
 
         if not docs:
             print("✅ ALL RECORDS COMPLETED")
             break
 
         batch_number += 1
+        safe_stat_inc("processed_docs", len(docs))
         print(f"\n🚀 Processing Batch #{batch_number} ({len(docs)} docs)")
 
         candidates = build_candidates_from_docs(docs)
+        total_attempted += len(candidates)
 
         if not candidates:
-            print("⚠️ No valid candidates in this batch")
             last_id = docs[-1]["_id"]
+            save_checkpoint(last_id)
+            print("⚠️ No valid candidates in this batch")
             continue
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = [executor.submit(process_one, row) for row in candidates]
-
             for future in as_completed(futures):
                 try:
                     print(future.result())
@@ -641,19 +715,26 @@ def main():
                     print(f"❌ worker_failed -> {type(e).__name__}: {e}")
 
         last_id = docs[-1]["_id"]
+        save_checkpoint(last_id)
+
+        elapsed = time.time() - started
+        rate = total_attempted / elapsed if elapsed > 0 else 0.0
 
         print("\n=============== BATCH SUMMARY ===============")
         print(f"Batch Number                 : {batch_number}")
         print(f"Processed Docs               : {len(docs)}")
+        print(f"Attempted Candidates         : {total_attempted}")
         print(f"Uploaded                     : {stats['uploaded']}")
         print(f"Already in R2                : {stats['already_in_r2']}")
         print(f"Logo missing                 : {stats['logo_missing']}")
         print(f"Websocket success            : {stats['websocket_ok']}")
         print(f"Failed                       : {stats['failed']}")
+        print(f"Speed cand/sec               : {rate:.2f}")
         print("=============================================\n")
 
     print("\n=============== FINAL SUMMARY ===============")
-    print(f"Total Uploaded               : {stats['uploaded']}")
+    print(f"Processed Docs               : {stats['processed_docs']}")
+    print(f"Uploaded                     : {stats['uploaded']}")
     print(f"Already in R2                : {stats['already_in_r2']}")
     print(f"Logo missing                 : {stats['logo_missing']}")
     print(f"Websocket success            : {stats['websocket_ok']}")

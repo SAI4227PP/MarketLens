@@ -8,6 +8,10 @@ Collections migrated (only):
 - instruments -> instruments
 - instrument_identifiers -> instrument_identifiers
 - fundamentals_meta -> fundamentals_meta
+- valuation_quality_snapshot_daily -> valuation_quality_snapshot_daily
+- financial_statements -> financial_statements
+- earnings_meta -> earnings_meta
+- earnings -> earnings_history
 - live_snapshot -> live_snapshot
 - daily_candles -> daily_candles
 - intraday_candles -> intraday_candles
@@ -24,8 +28,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import decimal
+import hashlib
 import math
-from typing import Any, Dict, Iterable, Optional, Sequence, Set
+import re
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from pymongo import MongoClient
 import psycopg2
@@ -33,6 +39,7 @@ from psycopg2 import sql
 from psycopg2.extras import Json
 
 TABLE_COLUMNS_CACHE: Dict[str, Set[str]] = {}
+OBJECT_ID_24_RE = re.compile(r"^[0-9a-fA-F]{24}$")
 
 
 def parse_args() -> argparse.Namespace:
@@ -65,6 +72,53 @@ def to_bool(v: Any, default: bool = False) -> bool:
     return default
 
 
+def to_int(v: Any) -> Optional[int]:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            return None
+        return int(v)
+    s = to_text(v)
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except Exception:
+        return None
+
+
+def to_number(v: Any) -> Optional[float]:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return float(v)
+    if isinstance(v, (int, float)):
+        try:
+            f = float(v)
+            return f if math.isfinite(f) else None
+        except Exception:
+            return None
+    if isinstance(v, decimal.Decimal):
+        try:
+            f = float(v)
+            return f if math.isfinite(f) else None
+        except Exception:
+            return None
+    s = to_text(v)
+    if not s:
+        return None
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+
 def to_dt(v: Any) -> Optional[dt.datetime]:
     if v is None:
         return None
@@ -81,6 +135,19 @@ def to_dt(v: Any) -> Optional[dt.datetime]:
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
         return dt.datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def to_date(v: Any) -> Optional[dt.date]:
+    parsed = to_dt(v)
+    if parsed is not None:
+        return parsed.date()
+    s = to_text(v)
+    if not s:
+        return None
+    try:
+        return dt.date.fromisoformat(s[:10])
     except Exception:
         return None
 
@@ -130,10 +197,99 @@ def to_object_id_text(v: Any) -> Optional[str]:
     return s or None
 
 
+def to_object_id_hex24(v: Any, fallback_seed: str) -> str:
+    candidate = to_object_id_text(v)
+    if candidate and OBJECT_ID_24_RE.fullmatch(candidate):
+        return candidate.lower()
+    seed = candidate or fallback_seed or "marketlens"
+    return hashlib.md5(seed.encode("utf-8")).hexdigest()[:24]
+
+
 def to_jsonb(v: Any) -> Optional[Json]:
     if v is None:
         return None
     return Json(json_sanitize(v))
+
+
+def to_json_object_or_none(v: Any) -> Optional[Json]:
+    if not isinstance(v, dict):
+        return None
+    return to_jsonb(v)
+
+
+def normalize_listings(v: Any) -> List[Dict[str, Any]]:
+    if not isinstance(v, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in v:
+        if not isinstance(raw, dict):
+            continue
+        exchange = to_text(raw.get("exchange") or raw.get("exchange_id"))
+        segment = to_text(raw.get("segment") or raw.get("segment_id"))
+        symbol = to_text(raw.get("symbol"))
+        trading_symbol = to_text(raw.get("trading_symbol")) or symbol
+        if not exchange or not segment or not symbol or not trading_symbol:
+            continue
+        item: Dict[str, Any] = {
+            "active": to_bool(raw.get("active"), True),
+            "exchange": exchange,
+            "segment": segment,
+            "symbol": symbol,
+            "trading_symbol": trading_symbol,
+        }
+        bse_code = to_text(raw.get("bse_code"))
+        group = to_text(raw.get("group"))
+        if bse_code:
+            item["bse_code"] = bse_code
+        if group:
+            item["group"] = group
+        out.append(item)
+    return out
+
+
+def parse_fiscal_period_label(period_text: Any) -> Tuple[Optional[int], Optional[int]]:
+    s = to_text(period_text).upper()
+    if not s:
+        return None, None
+    m = re.match(r"^\s*(\d{4})-Q([1-4])\s*$", s)
+    if not m:
+        return None, None
+    return int(m.group(1)), int(m.group(2))
+
+
+def fiscal_period_to_report_date(period_text: Any) -> Optional[dt.date]:
+    year, quarter = parse_fiscal_period_label(period_text)
+    if year is None or quarter is None:
+        return None
+    if quarter == 1:
+        return dt.date(year, 3, 31)
+    if quarter == 2:
+        return dt.date(year, 6, 30)
+    if quarter == 3:
+        return dt.date(year, 9, 30)
+    return dt.date(year, 12, 31)
+
+
+def parse_earnings_availability(v: Any) -> Optional[int]:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return 1 if v else 0
+    if isinstance(v, (int, float)):
+        return int(v)
+    s = to_text(v).lower()
+    if s in {"true", "yes", "available", "full", "high"}:
+        return 1
+    if s in {"false", "no", "none", "missing", "low"}:
+        return 0
+    try:
+        return int(float(s))
+    except Exception:
+        return None
+
+
+def json_object_or_empty(v: Any) -> Dict[str, Any]:
+    return v if isinstance(v, dict) else {}
 
 
 def iter_collection(coll, batch_size: int) -> Iterable[Dict[str, Any]]:
@@ -229,38 +385,38 @@ def dedupe_identifier_isin(cur, row: Dict[str, Any]) -> Dict[str, Any]:
 
 def exchange_row(d: Dict[str, Any]) -> Dict[str, Any]:
     exchange_id = to_text(d.get("exchange_id")) or None
-    name = d.get("name") or exchange_id
-    full_name = d.get("full_name") or name
-    timezone = d.get("timezone") or "Asia/Kolkata"
-    country = d.get("country") or "IN"
-    currency = d.get("currency") or ("INR" if timezone == "Asia/Kolkata" else "USD")
+    name = to_text(d.get("name")) or exchange_id
+    full_name = to_text(d.get("full_name")) or name
+    timezone = to_text(d.get("timezone")) or "Asia/Kolkata"
+    country = to_text(d.get("country")) or "IN"
+    currency = to_text(d.get("currency")) or ("INR" if timezone == "Asia/Kolkata" else "USD")
     sessions = d.get("sessions")
     if isinstance(sessions, dict):
         regular = to_text(sessions.get("regular")) or "0000-2359"
         pre_raw = sessions.get("pre")
         post_raw = sessions.get("post")
-        pre = to_text(pre_raw) if pre_raw is not None else None
-        post = to_text(post_raw) if post_raw is not None else None
-        if pre == "":
-            pre = None
-        if post == "":
-            post = None
+        pre = to_text(pre_raw) if pre_raw is not None else ""
+        post = to_text(post_raw) if post_raw is not None else ""
         sessions = {"regular": regular, "pre": pre, "post": post}
     else:
-        sessions = {"regular": "0000-2359", "pre": None, "post": None}
+        sessions = {"regular": "0000-2359", "pre": "", "post": ""}
+    segments: List[str] = []
+    raw_segments = d.get("segments")
+    if isinstance(raw_segments, list):
+        segments = [s for s in (to_text(x) for x in raw_segments) if s]
     return {
-        "_id": to_object_id_text(d.get("_id")),
+        "_id": to_object_id_hex24(d.get("_id"), exchange_id or ""),
         "exchange_id": exchange_id,
         "name": name,
         "full_name": full_name,
         "country": country,
         "currency": currency,
-        "mic": d.get("mic") or exchange_id,
+        "mic": to_text(d.get("mic")) or exchange_id,
         "timezone": timezone,
-        "segments": to_jsonb(d.get("segments") if isinstance(d.get("segments"), list) else []),
-        "session_format": d.get("session_format") or "HHMM-HHMM",
+        "segments": to_jsonb(segments),
+        "session_format": to_text(d.get("session_format")) or "HHMM-HHMM",
         "sessions": to_jsonb(sessions),
-        "weekmask": d.get("weekmask") or "Mon Tue Wed Thu Fri",
+        "weekmask": to_text(d.get("weekmask")) or "Mon Tue Wed Thu Fri",
         "active": to_bool(d.get("active"), True),
         "created_at": to_dt(d.get("created_at")) or dt.datetime.now(dt.timezone.utc),
         "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
@@ -269,16 +425,16 @@ def exchange_row(d: Dict[str, Any]) -> Dict[str, Any]:
 
 def segment_row(d: Dict[str, Any]) -> Dict[str, Any]:
     segment_id = to_text(d.get("segment_id")) or None
-    exchange = d.get("exchange")
+    exchange = to_text(d.get("exchange")) or None
     if not exchange and segment_id:
         sid = segment_id.upper()
         if sid.startswith("NSE_"):
             exchange = "XNSE"
         elif sid.startswith("BSE_"):
             exchange = "XBOM"
-    seg_type = d.get("type") or "equity"
+    seg_type = to_text(d.get("type")) or "equity"
     return {
-        "_id": to_object_id_text(d.get("_id")),
+        "_id": to_object_id_hex24(d.get("_id"), segment_id or ""),
         "segment_id": segment_id,
         "exchange": exchange,
         "type": seg_type,
@@ -295,13 +451,13 @@ def instrument_row(d: Dict[str, Any]) -> Dict[str, Any]:
     symbol = to_text(d.get("symbol"))
     if not symbol:
         symbol = instrument_id
-    asset_class = d.get("asset_class") or d.get("security_type") or "UNKNOWN"
-    security_type = d.get("security_type") or d.get("asset_class") or "UNKNOWN"
-    country = d.get("country") or "IN"
-    market = d.get("market") or country
-    name = d.get("name") or symbol
+    asset_class = to_text(d.get("asset_class") or d.get("security_type")) or "UNKNOWN"
+    security_type = to_text(d.get("security_type") or d.get("asset_class")) or "UNKNOWN"
+    country = to_text(d.get("country")) or "IN"
+    market = to_text(d.get("market")) or country
+    name = to_text(d.get("name")) or symbol
     return {
-        "_id": to_text(raw_id) or None,
+        "_id": to_text(raw_id) or instrument_id or None,
         "instrument_id": instrument_id or None,
         "active": to_bool(d.get("active"), True),
         "asset_class": asset_class,
@@ -320,12 +476,17 @@ def identifier_row(d: Dict[str, Any]) -> Dict[str, Any]:
     instrument_id = to_text(d.get("instrument_id"))
     if not instrument_id:
         instrument_id = to_text(raw_id)
+    isin = to_text(d.get("isin")) or None
     return {
-        "_id": to_text(raw_id) or None,
+        "_id": to_text(raw_id) or instrument_id or None,
         "instrument_id": instrument_id or None,
-        "name": d.get("name") or instrument_id,
-        "isin": d.get("isin"),
-        "listings": to_jsonb(d.get("listings") or []),
+        "name": to_text(d.get("name")) or instrument_id,
+        "isin": isin,
+        "cusip": to_text(d.get("cusip")) or None,
+        "figi_exchange_level": to_text(d.get("figi_exchange_level")) or None,
+        "figi_country_composite": to_text(d.get("figi_country_composite")) or None,
+        "listings": to_jsonb(normalize_listings(d.get("listings"))),
+        "created_at": to_dt(d.get("created_at")),
         "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
     }
 
@@ -538,55 +699,188 @@ def fundamentals_meta_row(d: Dict[str, Any], instrument_asset_class: Dict[str, s
         "_id": to_text(raw_id) or instrument_id or None,
         "instrument_id": instrument_id or None,
         "asset_class": asset_class,
-        "classification": to_jsonb(d.get("classification") or {}),
-        "key_stats": to_jsonb(d.get("key_stats") or {}),
-        "updated_at": to_dt(d.get("updated_at")),
+        "company_name": to_text(d.get("company_name") or d.get("name") or d.get("description")) or None,
+        "short_name": to_text(d.get("short_name") or d.get("symbol")) or None,
+        "description": to_text(d.get("description") or d.get("name")) or None,
+        "business_summary": to_text(d.get("business_summary") or d.get("business_description")) or None,
+        "business_description": to_text(d.get("business_description") or d.get("business_summary")) or None,
+        "sector": to_text(d.get("sector")) or None,
+        "industry": to_text(d.get("industry")) or None,
+        "country_code": to_text(d.get("country_code") or d.get("country")) or None,
+        "ceo": to_text(d.get("ceo")) or None,
+        "website": to_text(d.get("website") or d.get("web_site_url")) or None,
+        "headquarters": to_text(d.get("headquarters")) or None,
+        "founded_year": to_int(d.get("founded_year") if d.get("founded_year") is not None else d.get("founded")),
+        "ipo_date": to_date(d.get("ipo_date") if d.get("ipo_date") is not None else d.get("ipo_offer_date")),
+        "quote_exchange": to_text(d.get("quote_exchange") or d.get("listing_exchange") or d.get("exchange")) or None,
+        "market_cap": to_number(
+            d.get("market_cap")
+            if d.get("market_cap") is not None
+            else (d.get("market_cap_calc") if d.get("market_cap_calc") is not None else d.get("market_cap_basic"))
+        ),
+        "dividend_yield": to_number(
+            d.get("dividend_yield") if d.get("dividend_yield") is not None else d.get("dividends_yield")
+        ),
+        "beta_1y": to_number(d.get("beta_1y") if d.get("beta_1y") is not None else d.get("beta_1_year")),
+        "shares_outstanding": to_number(
+            d.get("shares_outstanding")
+            if d.get("shares_outstanding") is not None
+            else (
+                d.get("shares_outstanding_current")
+                if d.get("shares_outstanding_current") is not None
+                else (
+                    d.get("total_shares_outstanding_current")
+                    if d.get("total_shares_outstanding_current") is not None
+                    else (
+                        d.get("shares_outstanding_calculated")
+                        if d.get("shares_outstanding_calculated") is not None
+                        else d.get("total_shares_outstanding_calculated")
+                    )
+                )
+            )
+        ),
+        "all_time_high": to_number(d.get("all_time_high")),
+        "all_time_low": to_number(d.get("all_time_low")),
+        "is_tradable": to_bool(d.get("is_tradable"), False) if d.get("is_tradable") is not None else None,
+        "provider_id": to_text(d.get("provider_id")) or None,
+        "source_id": to_text(d.get("source_id")) or None,
+        "fundamentals_last_update_at": (
+            to_dt(d.get("fundamentals_last_update_at"))
+            or to_dt(d.get("last_price_time"))
+            or to_dt(d.get("last_update_time"))
+        ),
+        "fund_info": to_json_object_or_none(d.get("fund_info")),
+        "fund_profile": to_json_object_or_none(d.get("fund_profile")),
+        "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
     }
 
     if asset_class == "EQUITY":
-        base.update(
-            {
-                "company_profile": to_jsonb(d.get("company_profile")),
-                "business_summary": d.get("business_summary"),
-                "trading_info": to_jsonb(d.get("trading_info")),
-                "index_membership": to_jsonb(d.get("index_membership")),
-                "last_update_time": d.get("last_update_time"),
-                "charts": None,
-                "description": None,
-                "fund_info": None,
-                "fund_profile": None,
-                "identifiers": None,
-                "liquidity": None,
-                "performance": None,
-                "portfolio_analysis": None,
-                "price_info": None,
-                "technical": None,
-            }
-        )
+        if base.get("fund_info") is None:
+            base["fund_info"] = to_jsonb({})
+        if base.get("fund_profile") is None:
+            base["fund_profile"] = to_jsonb({})
         return base
 
     if asset_class == "ETF":
-        base.update(
-            {
-                "performance": to_jsonb(d.get("performance")),
-                "technical": to_jsonb(d.get("technical")),
-                "liquidity": to_jsonb(d.get("liquidity")),
-                "price_info": to_jsonb(d.get("price_info")),
-                "portfolio_analysis": to_jsonb(d.get("portfolio_analysis")),
-                "fund_info": to_jsonb(d.get("fund_info")),
-                "fund_profile": to_jsonb(d.get("fund_profile")),
-                "identifiers": to_jsonb({"instrument_id": instrument_id or None}),
-                "charts": to_jsonb(d.get("charts")),
-                "description": None,
-                "company_profile": None,
-                "business_summary": None,
-                "trading_info": None,
-                "index_membership": None,
-                "last_update_time": None,
-            }
-        )
+        if base.get("fund_info") is None:
+            base["fund_info"] = to_jsonb({})
+        if base.get("fund_profile") is None:
+            base["fund_profile"] = to_jsonb({})
         return base
     return base
+
+
+def valuation_quality_snapshot_daily_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+    as_of_date = to_date(d.get("as_of_date")) or to_date(d.get("date"))
+    return {
+        "instrument_id": instrument_id or None,
+        "as_of_date": as_of_date,
+        "pe": to_number(d.get("pe")),
+        "pb": to_number(d.get("pb")),
+        "ps": to_number(d.get("ps")),
+        "ev_ebitda": to_number(d.get("ev_ebitda")),
+        "roe": to_number(d.get("roe")),
+        "roa": to_number(d.get("roa")),
+        "debt_to_equity": to_number(d.get("debt_to_equity")),
+        "current_ratio": to_number(d.get("current_ratio")),
+        "quick_ratio": to_number(d.get("quick_ratio")),
+        "gross_margin": to_number(d.get("gross_margin")),
+        "operating_margin": to_number(d.get("operating_margin")),
+        "net_margin": to_number(d.get("net_margin")),
+        "revenue_growth": to_number(d.get("revenue_growth")),
+        "eps_growth": to_number(d.get("eps_growth")),
+        "dividend_yield": to_number(d.get("dividend_yield")),
+        "extras": to_jsonb(json_object_or_empty(d.get("extras"))),
+        "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
+    }
+
+
+def financial_statement_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+    report_date = to_date(d.get("report_date")) or to_date(d.get("date"))
+    period = to_text(d.get("period"))
+    year = to_int(d.get("year"))
+    quarter = to_int(d.get("quarter"))
+    parsed_year, parsed_quarter = parse_fiscal_period_label(period)
+    if year is None:
+        year = parsed_year or (report_date.year if report_date is not None else 0)
+    if quarter is None:
+        if parsed_quarter is not None:
+            quarter = parsed_quarter
+        elif report_date is not None:
+            quarter = ((report_date.month - 1) // 3) + 1
+        else:
+            quarter = 0
+    if not period and year and quarter in {1, 2, 3, 4}:
+        period = f"{year}-Q{quarter}"
+    return {
+        "instrument_id": instrument_id or None,
+        "report_date": report_date,
+        "period": period or "",
+        "year": year,
+        "quarter": quarter,
+        "income_statement": to_jsonb(json_object_or_empty(d.get("income_statement"))),
+        "balance_sheet": to_jsonb(json_object_or_empty(d.get("balance_sheet"))),
+        "cash_flow": to_jsonb(json_object_or_empty(d.get("cash_flow"))),
+        "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
+    }
+
+
+def earnings_meta_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+    return {
+        "instrument_id": instrument_id or None,
+        "next_earnings_date": to_date(d.get("next_earnings_date")),
+        "next_report_time": to_text(d.get("next_report_time")) or None,
+        "next_fiscal_period": to_text(d.get("next_fiscal_period")) or None,
+        "total_revenue": to_number(d.get("total_revenue")),
+        "eps_ttm": to_number(d.get("eps_ttm")),
+        "eps_fq": to_number(d.get("eps_fq")),
+        "eps_forecast_next_fq": to_number(d.get("eps_forecast_next_fq")),
+        "revenue_forecast_next_fq": to_number(d.get("revenue_forecast_next_fq")),
+        "earnings_availability": parse_earnings_availability(d.get("earnings_availability")),
+        "last_earnings_date": to_date(d.get("last_earnings_date")),
+        "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
+    }
+
+
+def earnings_history_row(d: Dict[str, Any]) -> Dict[str, Any]:
+    instrument_id = to_text(d.get("instrument_id"))
+    if not instrument_id:
+        instrument_id = to_text(d.get("_id"))
+    fiscal_period = to_text(d.get("fiscal_period") or d.get("period"))
+    report_date = to_date(d.get("report_date")) or fiscal_period_to_report_date(fiscal_period)
+    fiscal_year = to_int(d.get("fiscal_year"))
+    fiscal_quarter = to_int(d.get("fiscal_quarter"))
+    parsed_year, parsed_quarter = parse_fiscal_period_label(fiscal_period)
+    if fiscal_year is None:
+        fiscal_year = parsed_year
+    if fiscal_quarter is None:
+        fiscal_quarter = parsed_quarter
+    return {
+        "instrument_id": instrument_id or None,
+        "fiscal_period": fiscal_period or None,
+        "fiscal_year": fiscal_year,
+        "fiscal_quarter": fiscal_quarter,
+        "report_date": report_date,
+        "report_time": to_text(d.get("report_time")) or None,
+        "actual_eps": to_number(d.get("actual_eps")),
+        "estimate_eps": to_number(d.get("estimate_eps")),
+        "surprise": to_number(d.get("surprise")),
+        "surprise_percent": to_number(d.get("surprise_percent")),
+        "revenue_actual": to_number(d.get("revenue_actual")),
+        "revenue_estimate": to_number(d.get("revenue_estimate")),
+        "number_of_estimates": to_int(d.get("number_of_estimates")),
+        "source": to_text(d.get("source")) or "tradingview",
+        "updated_at": to_dt(d.get("updated_at")) or dt.datetime.now(dt.timezone.utc),
+    }
 
 
 def migrate_collection(
@@ -649,7 +943,7 @@ def main() -> None:
                 args.batch_size,
                 segment_row,
                 ("segment_id",),
-                required_fields=("segment_id",),
+                required_fields=("segment_id", "exchange", "type"),
             )
             totals["instruments"] = migrate_collection(
                 cur,
@@ -681,6 +975,48 @@ def main() -> None:
                 lambda d: fundamentals_meta_row(d, instrument_asset_class),
                 ("instrument_id",),
                 required_fields=("instrument_id", "asset_class"),
+                include_nulls=True,
+            )
+            totals["valuation_quality_snapshot_daily"] = migrate_collection(
+                cur,
+                mdb,
+                "valuation_quality_snapshot_daily",
+                "valuation_quality_snapshot_daily",
+                args.batch_size,
+                valuation_quality_snapshot_daily_row,
+                ("instrument_id", "as_of_date"),
+                required_fields=("instrument_id", "as_of_date"),
+            )
+            totals["financial_statements"] = migrate_collection(
+                cur,
+                mdb,
+                "financial_statements",
+                "financial_statements",
+                args.batch_size,
+                financial_statement_row,
+                ("instrument_id", "report_date"),
+                required_fields=("instrument_id", "report_date", "period"),
+                include_nulls=True,
+            )
+            totals["earnings_meta"] = migrate_collection(
+                cur,
+                mdb,
+                "earnings_meta",
+                "earnings_meta",
+                args.batch_size,
+                earnings_meta_row,
+                ("instrument_id",),
+                required_fields=("instrument_id",),
+            )
+            totals["earnings_history"] = migrate_collection(
+                cur,
+                mdb,
+                "earnings",
+                "earnings_history",
+                args.batch_size,
+                earnings_history_row,
+                ("instrument_id", "fiscal_period", "report_date"),
+                required_fields=("instrument_id", "fiscal_period", "report_date"),
                 include_nulls=True,
             )
             totals["live_snapshot"] = migrate_collection(

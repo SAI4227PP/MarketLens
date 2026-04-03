@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
+import { buildInstrumentLogoUrl } from "@/lib/utils/logo";
 import { endpoints } from "@/lib/api/endpoints";
 
 type FinancialQuote = {
@@ -74,18 +75,9 @@ function cls(value: number): string {
   return value >= 0 ? "text-[#22c07f]" : "text-[#ff5d78]";
 }
 
-function getStoryLogoUrl(symbol: string, theme: "light" | "dark", instrumentId?: string): string {
-  const id = String(instrumentId ?? "").trim();
-  const sym = String(symbol ?? "").trim();
-  if (!id || !sym) return "";
-  const encodedId = encodeURIComponent(id);
-  const encodedSym = encodeURIComponent(sym);
-  return `https://logo.trackeatfit.me/${encodedId}/${encodedSym}_${theme}.webp`;
-}
-
 function StoryLogo({ symbol, theme, instrumentId }: { symbol: string; theme: "light" | "dark"; instrumentId?: string }) {
   const [logoError, setLogoError] = useState(false);
-  const src = getStoryLogoUrl(symbol, theme, instrumentId);
+  const src = buildInstrumentLogoUrl(symbol, instrumentId);
 
   useEffect(() => {
     setLogoError(false);
