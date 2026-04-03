@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	searchengine "marketlens/data/engines/search"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"nhooyr.io/websocket"
 )
 
@@ -36,6 +38,8 @@ const (
 	referenceSnapshotQueueSize        = 512
 	referenceSnapshotTimeout          = 5 * time.Second
 	referenceSnapshotCacheTTL         = 60 * time.Second
+	tvWireFramePrefix                 = "~m~"
+	tvWireHeartbeatPayload            = "~h~1"
 )
 
 // Universal market-data session map:
@@ -74,6 +78,9 @@ var stockFundamentalsAllowedTabs = map[string]struct{}{
 var stockFundamentalsClientSockets sync.Map
 var stockFundamentalsSessionSeq int64
 var referenceSnapshotSem = make(chan struct{}, referenceSnapshotMaxConcurrency)
+var exchangeMetaPoolOnce sync.Once
+var exchangeMetaPoolInst *pgxpool.Pool
+var exchangeMetaPoolErr error
 var referenceSnapshotCache = struct {
 	mu   sync.RWMutex
 	data map[string]sfSnapshotCacheEntry
@@ -84,6 +91,18 @@ var referenceSnapshotCache = struct {
 type sfSnapshotCacheEntry struct {
 	snapshot  map[string]any
 	expiresAt time.Time
+}
+
+type sfExchangeMeta struct {
+	ExchangeID    string
+	MIC           string
+	Name          string
+	Country       string
+	Currency      string
+	Timezone      string
+	SessionFormat string
+	Weekmask      string
+	Sessions      map[string]any
 }
 
 type stockFundamentalsClientMessage struct {
@@ -112,6 +131,11 @@ type stockFundamentalsSubscription struct {
 	Fields         []string
 }
 
+type tvWireCommand struct {
+	M string `json:"m"`
+	P []any  `json:"p"`
+}
+
 func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
@@ -123,8 +147,10 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	rawLevel := sfNormalizeWSLevel(r.URL.Query().Get("level"))
 	rawSession := sfNormalizeSessionID(r.URL.Query().Get("session"), stockFundamentalsDefaultSession)
 	rawStreamType := sfNormalizeSessionType(r.URL.Query().Get("type"), rawSession)
+	tvWireMode := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("wire")), "tv") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("protocol")), "tv")
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
-	if rawSymbol == "" && rawInstrumentID == "" && clientID == "" {
+	if !tvWireMode && rawSymbol == "" && rawInstrumentID == "" && clientID == "" {
 		writeError(w, http.StatusBadRequest, "symbol or instrument_id is required")
 		return
 	}
@@ -175,8 +201,27 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		envelope := sfAttachSessionEnvelope(payload, level, session, streamType, connectionID, &seq)
 		return writeJSONWithTimeout(ctx, conn, envelope)
 	}
+	sendTVPayloadRaw := func(payload string) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		writeCtx, writeCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer writeCancel()
+		return conn.Write(writeCtx, websocket.MessageText, []byte(sfEncodeTVWireFrame(payload)))
+	}
+	sendTVCommand := func(msg map[string]any) error {
+		body, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		return sendTVPayloadRaw(string(body))
+	}
 
-	if err := sendPayload(sfBuildWSLevelMessage("connected", rawLevel, activeLevel, rawSession, rawStreamType)); err != nil {
+	if !tvWireMode {
+		if err := sendPayload(sfBuildWSLevelMessage("connected", rawLevel, activeLevel, rawSession, rawStreamType)); err != nil {
+			log.Printf("fundamentals ws session write failed client_id=%q err=%v", clientID, err)
+			return
+		}
+	} else if err := sendTVPayloadRaw(tvWireHeartbeatPayload); err != nil {
 		log.Printf("fundamentals ws session write failed client_id=%q err=%v", clientID, err)
 		return
 	}
@@ -300,6 +345,94 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		dispatchSnapshot(initial)
 	}
 
+	var tvSearchEngine *searchengine.SearchEngine
+	ensureTVSearchEngine := func() (*searchengine.SearchEngine, error) {
+		if tvSearchEngine != nil {
+			return tvSearchEngine, nil
+		}
+		engine, err := getSearchEngine()
+		if err != nil {
+			return nil, err
+		}
+		tvSearchEngine = engine
+		return tvSearchEngine, nil
+	}
+	tvHeartbeatOnce := sync.Once{}
+	startTVHeartbeat := func() {
+		tvHeartbeatOnce.Do(func() {
+			go func() {
+				ticker := time.NewTicker(8 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						_ = sendTVPayloadRaw(tvWireHeartbeatPayload)
+					}
+				}
+			}()
+		})
+	}
+	processTVCommand := func(cmd tvWireCommand) {
+		switch strings.ToLower(strings.TrimSpace(cmd.M)) {
+		case "quote_add_symbols", "quote_fast_symbols":
+			session := strings.TrimSpace(sfTVParamString(cmd.P, 0))
+			if session == "" {
+				session = "qs_worker_1"
+			}
+			symbols := sfTVExtractSymbols(cmd.P)
+			if len(symbols) == 0 {
+				return
+			}
+			engine, err := ensureTVSearchEngine()
+			if err != nil {
+				_ = sendTVCommand(map[string]any{
+					"m": "qsd",
+					"p": []any{
+						session,
+						map[string]any{
+							"n": sfTVParamString(cmd.P, 1),
+							"s": "error",
+							"v": map[string]any{"message": err.Error()},
+						},
+					},
+				})
+				return
+			}
+			includeOverview := true
+			for _, symbol := range symbols {
+				quoteData, buildErr := sfBuildTVQuoteData(ctx, engine, symbol, includeOverview)
+				if buildErr != nil {
+					_ = sendTVCommand(map[string]any{
+						"m": "qsd",
+						"p": []any{
+							session,
+							map[string]any{
+								"n": symbol,
+								"s": "error",
+								"v": map[string]any{"message": buildErr.Error()},
+							},
+						},
+					})
+					continue
+				}
+				_ = sendTVCommand(map[string]any{
+					"m": "qsd",
+					"p": []any{session, quoteData},
+				})
+				_ = sendTVCommand(map[string]any{
+					"m": "quote_completed",
+					"p": []any{session, symbol},
+				})
+			}
+		case "quote_remove_symbols", "set_auth_token", "set_data_quality":
+			return
+		default:
+			return
+		}
+	}
+
 	for {
 		_, msgBytes, readErr := conn.Read(ctx)
 		if readErr != nil {
@@ -309,6 +442,33 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		raw := strings.TrimSpace(string(msgBytes))
 		if raw == "" {
 			continue
+		}
+		if strings.HasPrefix(raw, tvWireFramePrefix) {
+			startTVHeartbeat()
+			for _, payload := range sfDecodeTVWireFrames(raw) {
+				trimmed := strings.TrimSpace(payload)
+				if trimmed == "" {
+					continue
+				}
+				if trimmed == tvWireHeartbeatPayload {
+					_ = sendTVPayloadRaw(tvWireHeartbeatPayload)
+					continue
+				}
+				var tvCmd tvWireCommand
+				if err := json.Unmarshal([]byte(trimmed), &tvCmd); err != nil || strings.TrimSpace(tvCmd.M) == "" {
+					continue
+				}
+				processTVCommand(tvCmd)
+			}
+			continue
+		}
+		if tvWireMode {
+			startTVHeartbeat()
+			var tvCmd tvWireCommand
+			if err := json.Unmarshal(msgBytes, &tvCmd); err == nil && strings.TrimSpace(tvCmd.M) != "" {
+				processTVCommand(tvCmd)
+				continue
+			}
 		}
 
 		var msg stockFundamentalsClientMessage
@@ -1965,6 +2125,855 @@ func sfMapSlice(v any) []map[string]any {
 		return out
 	default:
 		return nil
+	}
+}
+
+func sfEncodeTVWireFrame(payload string) string {
+	return tvWireFramePrefix + strconv.Itoa(len(payload)) + tvWireFramePrefix + payload
+}
+
+func sfDecodeTVWireFrames(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, tvWireFramePrefix) {
+		return []string{trimmed}
+	}
+	frames := make([]string, 0, 4)
+	rest := trimmed
+	for len(rest) > 0 {
+		if !strings.HasPrefix(rest, tvWireFramePrefix) {
+			extra := strings.TrimSpace(rest)
+			if extra != "" {
+				frames = append(frames, extra)
+			}
+			break
+		}
+		rest = strings.TrimPrefix(rest, tvWireFramePrefix)
+		sep := strings.Index(rest, tvWireFramePrefix)
+		if sep <= 0 {
+			break
+		}
+		lengthRaw := rest[:sep]
+		rest = rest[sep+len(tvWireFramePrefix):]
+		n, err := strconv.Atoi(strings.TrimSpace(lengthRaw))
+		if err != nil || n < 0 || n > len(rest) {
+			break
+		}
+		frames = append(frames, rest[:n])
+		rest = rest[n:]
+	}
+	return frames
+}
+
+func sfTVParamString(values []any, idx int) string {
+	if idx < 0 || idx >= len(values) {
+		return ""
+	}
+	return strings.TrimSpace(sfStringAny(values[idx]))
+}
+
+func sfTVExtractSymbols(values []any) []string {
+	if len(values) <= 1 {
+		return nil
+	}
+	out := make([]string, 0, len(values)-1)
+	seen := map[string]struct{}{}
+	for i := 1; i < len(values); i++ {
+		raw := strings.TrimSpace(sfStringAny(values[i]))
+		if raw == "" {
+			continue
+		}
+		if _, exists := seen[raw]; exists {
+			continue
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	return out
+}
+
+type sfTVSymbolDescriptor struct {
+	Raw      string
+	Symbol   string
+	Exchange string
+	Session  string
+	ProName  string
+}
+
+func sfTVParseSymbol(raw string) sfTVSymbolDescriptor {
+	desc := sfTVSymbolDescriptor{Raw: strings.TrimSpace(raw)}
+	value := desc.Raw
+	if strings.HasPrefix(value, "={") && strings.HasSuffix(value, "}") {
+		var wrapped map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(value, "=")), &wrapped); err == nil {
+			desc.Session = strings.ToLower(strings.TrimSpace(sfStringAny(wrapped["session"])))
+			if nested := strings.TrimSpace(sfStringAny(wrapped["symbol"])); nested != "" {
+				value = nested
+			}
+		}
+	}
+	parts := strings.SplitN(strings.TrimSpace(value), ":", 2)
+	if len(parts) == 2 {
+		desc.Exchange = strings.ToUpper(strings.TrimSpace(parts[0]))
+		desc.Symbol = strings.ToUpper(strings.TrimSpace(parts[1]))
+	} else {
+		desc.Symbol = strings.ToUpper(strings.TrimSpace(value))
+	}
+	if desc.Exchange != "" {
+		desc.ProName = desc.Exchange + ":" + desc.Symbol
+	} else {
+		desc.ProName = desc.Symbol
+	}
+	return desc
+}
+
+func sfTVBuildLogoid(value string) string {
+	base := strings.ToLower(strings.TrimSpace(value))
+	if base == "" {
+		return ""
+	}
+	base = strings.ReplaceAll(base, "&", "-")
+	base = strings.ReplaceAll(base, "/", "-")
+	base = strings.ReplaceAll(base, " ", "-")
+	base = strings.ReplaceAll(base, "_", "-")
+	for strings.Contains(base, "--") {
+		base = strings.ReplaceAll(base, "--", "-")
+	}
+	return strings.Trim(base, "-")
+}
+
+func sfTVPickQuoteRow(rows []map[string]any, exchange, symbol string) map[string]any {
+	if len(rows) == 0 {
+		return nil
+	}
+	upExchange := strings.ToUpper(strings.TrimSpace(exchange))
+	upSymbol := strings.ToUpper(strings.TrimSpace(symbol))
+	for _, row := range rows {
+		rowSymbol := strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "symbol"))))
+		rowExchange := strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "exchange"))))
+		if rowSymbol == upSymbol && (upExchange == "" || rowExchange == upExchange) {
+			return row
+		}
+	}
+	return rows[0]
+}
+
+func sfTVBuildLPTime(row map[string]any) int64 {
+	asOf := strings.TrimSpace(sfStringAny(sfMapGet(row, "as_of")))
+	if asOf != "" {
+		if t, err := time.Parse(time.RFC3339, asOf); err == nil {
+			return t.UTC().Unix()
+		}
+	}
+	updated := strings.TrimSpace(sfStringAny(sfMapGet(row, "updated_at")))
+	if updated != "" {
+		if t, err := time.Parse(time.RFC3339, updated); err == nil {
+			return t.UTC().Unix()
+		}
+	}
+	return time.Now().UTC().Unix()
+}
+
+func sfBuildTVQuoteData(ctx context.Context, engine *searchengine.SearchEngine, rawSymbol string, includeOverview bool) (map[string]any, error) {
+	if engine == nil {
+		return nil, errors.New("search engine unavailable")
+	}
+	desc := sfTVParseSymbol(rawSymbol)
+	if desc.Symbol == "" {
+		return nil, errors.New("symbol is required")
+	}
+	filter := searchengine.InstrumentsIntradayFilter{
+		Symbol:     desc.Symbol,
+		Exchange:   desc.Exchange,
+		Limit:      12,
+		Offset:     0,
+		ActiveOnly: false,
+	}
+	payload, err := engine.InstrumentsIntraday(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	rows := sfMapSlice(sfMapGet(payload, "results"))
+	row := sfTVPickQuoteRow(rows, desc.Exchange, desc.Symbol)
+	if row == nil {
+		return nil, fmt.Errorf("quote not found for %s", rawSymbol)
+	}
+	price := sfAsMap(sfMapGet(row, "price"))
+	lp := sfFloatAny(firstNonEmptyAnyMap(price, "value", "last_price", "price"))
+	ch := sfFloatAny(firstNonEmptyAnyMap(price, "change", "change_abs", "delta"))
+	chp := sfFloatAny(firstNonEmptyAnyMap(price, "change_pct", "pct", "percent_change"))
+	volume := sfFloatAny(firstNonEmptyAnyMap(row, "volume", "traded_volume"))
+	rowExchange := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(row, "exchange")),
+		desc.Exchange,
+	)))
+	if rowExchange == "" {
+		rowExchange = "NSE"
+	}
+	shortName := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(row, "symbol")),
+		desc.Symbol,
+	)))
+	proName := shortName
+	if rowExchange != "" {
+		proName = rowExchange + ":" + shortName
+	}
+	description := strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(row, "name")),
+		shortName,
+	))
+	currency := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(row, "currency")),
+		"INR",
+	)))
+	marketStatus, _, _ := buildPriceSessionContext(row)
+	logoid := sfTVBuildLogoid(firstNonEmptyString(sfStringAny(sfMapGet(row, "logoid")), description, shortName))
+	lpTime := sfTVBuildLPTime(row)
+
+	nValue := proName
+	if nValue == "" {
+		nValue = desc.ProName
+	}
+	if nValue == "" {
+		nValue = strings.TrimSpace(rawSymbol)
+	}
+	v := map[string]any{
+			"volume":             volume,
+			"variable_tick_size": "0.01 250 0.05",
+			"update_mode":        "streaming",
+			"typespecs":          []string{"common"},
+			"type":               "stock",
+			"short_name":         shortName,
+			"pro_name":           proName,
+			"original_name":      proName,
+			"pricescale":         100,
+			"minmove2":           0,
+			"minmov":             1,
+			"measure":            "price",
+			"lp_time":            lpTime,
+			"lp":                 lp,
+			"logoid":             logoid,
+			"logo":               map[string]any{"logoid": logoid, "style": "single"},
+			"listed_exchange":    rowExchange,
+			"language":           "hi",
+			"is_tradable":        false,
+			"fractional":         false,
+			"exchange":           rowExchange,
+			"description":        description,
+			"current_session":    strings.ToLower(strings.TrimSpace(marketStatus)),
+			"currency_id":        currency,
+			"currency_code":      currency,
+			"currency-logoid":    "country/IN",
+			"chp":                chp,
+			"ch":                 ch,
+	}
+	if includeOverview || desc.Session != "" {
+		overviewCtx, overviewCancel := context.WithTimeout(ctx, 3*time.Second)
+		snapshot, snapErr := loadStockFundamentalsSnapshot(overviewCtx, desc.Symbol, "", "overview")
+		overviewCancel()
+		if snapErr == nil && snapshot != nil {
+			sfMergeTVMap(v, sfBuildTVOverviewFields(ctx, snapshot, nValue, desc.Session, lp, ch, chp, volume, lpTime, rowExchange))
+		}
+	}
+	return map[string]any{
+		"n": nValue,
+		"s": "ok",
+		"v": v,
+	}, nil
+}
+
+func sfMergeTVMap(dst, src map[string]any) {
+	if dst == nil || src == nil {
+		return
+	}
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+func sfBuildTVOverviewFields(
+	ctx context.Context,
+	snapshot map[string]any,
+	proName string,
+	subsessionID string,
+	lp, ch, chp, volume any,
+	lpTime int64,
+	exchange string,
+) map[string]any {
+	profile := sfAsMap(sfMapGet(snapshot, "profile"))
+	overview := sfAsMap(sfMapGet(snapshot, "overview"))
+	keyStats := sfAsMap(sfMapGet(profile, "key_stats"))
+	companyProfile := sfAsMap(sfMapGet(profile, "company_profile"))
+	classification := sfAsMap(sfMapGet(profile, "classification"))
+	upcoming := sfAsMap(sfMapGet(overview, "upcoming_earnings"))
+	earnings := sfMapSlice(sfMapGet(snapshot, "earnings"))
+	overviewPrice := sfAsMap(sfMapGet(overview, "price"))
+	symbol := strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(snapshot, "symbol"))))
+	if symbol == "" {
+		symbol = strings.TrimSpace(strings.TrimPrefix(proName, exchange+":"))
+	}
+	businessSummary := strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(profile, "business_summary")),
+		sfStringAny(sfMapGet(overview, "business_summary")),
+	))
+	releaseUnix := sfTVUnixTime(firstNonEmptyAnyMap(upcoming, "report_date", "date"))
+	ipoUnix := sfTVUnixTime(sfMapGet(companyProfile, "listing_date"))
+	subsession := strings.TrimSpace(strings.ToLower(subsessionID))
+	if subsession == "" {
+		subsession = "regular"
+	}
+	subsessions, sessionDisplay, sessionHolidays := sfTVSessionMeta(ctx, snapshot, exchange)
+	timezone, countryCode, currencyCode, currencyID, currencyLogoid, fundamentalCurrencyCode := sfTVCurrencyMeta(ctx, snapshot, exchange)
+	price52wLow := sfMapGet(keyStats, "52w_low")
+	price52wHigh := sfMapGet(keyStats, "52w_high")
+	lpNum := sfTVNumber(lp)
+	lowNum := sfTVNumber(price52wLow)
+	pricePercentChange52w := any(nil)
+	if lowNum > 0 && lpNum > 0 {
+		pricePercentChange52w = ((lpNum - lowNum) / lowNum) * 100
+	}
+	ceo := strings.TrimSpace(sfStringAny(sfMapGet(companyProfile, "ceo")))
+	if ceo == "" {
+		ceo = strings.TrimSpace(sfStringAny(sfMapGet(overview, "ceo")))
+	}
+	revenueFY := sfMapGet(overview, "revenue")
+	if revenueFY == nil {
+		revenueFY = sfMapGet(overview, "revenue_fy")
+	}
+	sharesOutstanding := sfMapGet(companyProfile, "shares_outstanding")
+	dpsFY := sfMapGet(overview, "dps_common_stock_prim_issue_fy")
+	if dpsFY == nil {
+		dpsFY = sfMapGet(overview, "dividend_per_share")
+	}
+	netMarginFY := sfMapGet(overview, "net_margin_fy")
+	if netMarginFY == nil {
+		netMarginFY = sfMapGet(overview, "net_margin")
+	}
+	currentSession := strings.ToLower(strings.TrimSpace(sfStringAny(sfMapGet(overviewPrice, "session"))))
+	if currentSession == "" {
+		currentSession = subsession
+	}
+	return map[string]any{
+		"pro_name":                        proName,
+		"original_name":                   proName,
+		"symbol-primaryname":              proName,
+		"base_name":                       []string{proName},
+		"short_name":                      symbol,
+		"description":                     strings.TrimSpace(firstNonEmptyString(sfStringAny(sfMapGet(companyProfile, "name")), symbol)),
+		"short_description":               strings.TrimSpace(firstNonEmptyString(sfStringAny(sfMapGet(companyProfile, "name")), symbol)),
+		"business_description":            businessSummary,
+		"web_site_url":                    strings.TrimSpace(sfStringAny(sfMapGet(companyProfile, "website"))),
+		"industry":                        strings.TrimSpace(sfStringAny(sfMapGet(classification, "industry"))),
+		"sector":                          strings.TrimSpace(sfStringAny(sfMapGet(classification, "sector"))),
+		"provider_id":                     "ice",
+		"pro_perm":                        "",
+		"source_id":                       exchange,
+		"source-logoid":                   "source/" + strings.ToUpper(strings.TrimSpace(exchange)),
+		"source2": map[string]any{
+			"id":            exchange,
+			"name":          exchange,
+			"description":   exchange,
+			"country":       "IN",
+			"exchange-type": "exchange",
+			"url":           "https://www.nseindia.com",
+		},
+		"measure":                         "price",
+		"language":                        "hi",
+		"fractional":                      false,
+		"is_tradable":                     false,
+		"allowed_adjustment":              "any",
+		"timezone":                        timezone,
+		"country_code":                    countryCode,
+		"currency_code":                   currencyCode,
+		"currency_id":                     currencyID,
+		"currency-logoid":                 currencyLogoid,
+		"fundamental_currency_code":       fundamentalCurrencyCode,
+		"isin":                            strings.TrimSpace(sfStringAny(sfMapGet(profile, "isin"))),
+		"isin-displayed":                  strings.TrimSpace(sfStringAny(sfMapGet(profile, "isin"))),
+		"figi":                            map[string]any{"country-composite": "", "exchange-level": ""},
+		"fund_view_mode":                  sfTVFundViewMode(classification),
+		"market_cap_basic":                sfMapGet(keyStats, "market_cap"),
+		"market_cap_calc":                 sfMapGet(keyStats, "market_cap"),
+		"price_earnings_ttm":              sfMapGet(keyStats, "pe_ttm"),
+		"price_earnings_current":          sfMapGet(keyStats, "pe_ttm"),
+		"price_earnings":                  sfMapGet(keyStats, "pe_ttm"),
+		"earnings_per_share_basic_ttm":    sfMapGet(keyStats, "eps_ttm"),
+		"earnings_per_share_fq":           sfMapGet(upcoming, "eps_actual"),
+		"earnings_per_share_forecast_next_fq": sfMapGet(upcoming, "eps_estimate"),
+		"last_annual_eps":                 sfMapGet(keyStats, "eps_ttm"),
+		"total_revenue":                   revenueFY,
+		"total_shares_outstanding_current": sharesOutstanding,
+		"price_52_week_low":               price52wLow,
+		"price_52_week_high":              price52wHigh,
+		"all_time_high":                   price52wHigh,
+		"all_time_high_day":               releaseUnix,
+		"all_time_low_day":                0,
+		"first_bar_time_1s":               0,
+		"first_bar_time_1m":               0,
+		"first_bar_time_1d":               ipoUnix,
+		"earnings_release_date":           releaseUnix,
+		"earnings_release_next_date":      releaseUnix,
+		"last_report_frequency":           4,
+		"recommendation_mark":             sfMapGet(overview, "recommendation_mark"),
+		"financials_availability":         1,
+		"earnings_availability":           sfTVAvailability(len(earnings) > 0),
+		"dividends_availability":          1,
+		"has_ipo_data":                    ipoUnix > 0,
+		"has_ipo_details_visible":         ipoUnix > 0,
+		"ipo_offer_date":                  ipoUnix,
+		"dps_common_stock_prim_issue_fy":  dpsFY,
+		"net_margin_fy":                   netMarginFY,
+		"dividends_yield":                 sfMapGet(overview, "dividend_yield"),
+		"average_volume":                  volume,
+		"beta_1_year":                     sfMapGet(overview, "beta_1y"),
+		"ceo":                             ceo,
+		"founded":                         sfMapGet(companyProfile, "founded"),
+		"listed_exchange":                 exchange,
+		"exchange":                        exchange,
+		"subsession_id":                   subsession,
+		"session-display":                 sessionDisplay,
+		"subsessions":                     subsessions,
+		"session_holidays":                sessionHolidays,
+		"typespecs":                       []string{"common"},
+		"visible-plots-set":               "ohlcv",
+		"update_mode":                     "streaming",
+		"variable_tick_size":              "0.01 250 0.05",
+		"pointvalue":                      1,
+		"pricescale":                      100,
+		"minmov":                          1,
+		"minmove2":                        0,
+		"cfi_code":                        "",
+		"options-info":                    map[string]any{"families": []any{}},
+		"broker_names":                    map[string]any{},
+		"rates_ttm":                       sfTVRates("INR"),
+		"rates_mc":                        sfTVRates("INR"),
+		"rates_fy":                        sfTVRates("INR"),
+		"lp":                              lp,
+		"ch":                              ch,
+		"chp":                             chp,
+		"lp_time":                         lpTime,
+		"volume":                          volume,
+		"price_percent_change_52_week":    pricePercentChange52w,
+		"last_splits":                     []any{},
+		"current_session":                 currentSession,
+		"popularity":                      0,
+		"type":                            "stock",
+	}
+}
+
+func sfTVUnixTime(v any) int64 {
+	raw := strings.TrimSpace(sfStringAny(v))
+	if raw == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC().Unix()
+	}
+	if n := sfIntAny(v); n > 0 {
+		return int64(n)
+	}
+	return 0
+}
+
+func sfTVFundViewMode(classification map[string]any) string {
+	sector := strings.ToLower(strings.TrimSpace(sfStringAny(sfMapGet(classification, "sector"))))
+	industry := strings.ToLower(strings.TrimSpace(sfStringAny(sfMapGet(classification, "industry"))))
+	if strings.Contains(sector, "bank") || strings.Contains(industry, "bank") {
+		return "banking"
+	}
+	return "standard"
+}
+
+func sfTVAvailability(ok bool) int {
+	if ok {
+		return 1
+	}
+	return 0
+}
+
+func getExchangeMetaPostgresPool(ctx context.Context) (*pgxpool.Pool, error) {
+	exchangeMetaPoolOnce.Do(func() {
+		dsn := strings.TrimSpace(os.Getenv("POSTGRES_DSN"))
+		if dsn == "" {
+			dsn = strings.TrimSpace(os.Getenv("DATABASE_URL"))
+		}
+		if dsn == "" {
+			exchangeMetaPoolErr = errors.New("POSTGRES_DSN is not set")
+			return
+		}
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			exchangeMetaPoolErr = err
+			return
+		}
+		exchangeMetaPoolInst = pool
+	})
+	return exchangeMetaPoolInst, exchangeMetaPoolErr
+}
+
+func sfFetchExchangeMeta(ctx context.Context, exchange string) *sfExchangeMeta {
+	code := strings.ToUpper(strings.TrimSpace(exchange))
+	if code == "" {
+		return nil
+	}
+	pool, err := getExchangeMetaPostgresPool(ctx)
+	if err != nil || pool == nil {
+		return nil
+	}
+	const sql = `SELECT
+    COALESCE(exchange_id, ''),
+    COALESCE(mic, ''),
+    COALESCE(name, ''),
+    COALESCE(country, ''),
+    COALESCE(currency, ''),
+    COALESCE(timezone, ''),
+    COALESCE(session_format, ''),
+    COALESCE(weekmask, ''),
+    COALESCE(sessions, '{}'::jsonb)::text
+FROM exchanges
+WHERE active = TRUE
+  AND (
+    upper(trim(COALESCE(exchange_id, ''))) = upper($1)
+    OR upper(trim(COALESCE(mic, ''))) = upper($1)
+    OR upper(trim(COALESCE(name, ''))) = upper($1)
+  )
+ORDER BY
+  CASE
+    WHEN upper(trim(COALESCE(exchange_id, ''))) = upper($1) THEN 0
+    WHEN upper(trim(COALESCE(mic, ''))) = upper($1) THEN 1
+    ELSE 2
+  END
+LIMIT 1`
+	row := pool.QueryRow(ctx, sql, code)
+	var (
+		exchangeID string
+		mic        string
+		name       string
+		country    string
+		currency   string
+		timezone   string
+		format     string
+		weekmask   string
+		sessionsJS string
+	)
+	if scanErr := row.Scan(&exchangeID, &mic, &name, &country, &currency, &timezone, &format, &weekmask, &sessionsJS); scanErr != nil {
+		return nil
+	}
+	sessions := map[string]any{}
+	_ = json.Unmarshal([]byte(sessionsJS), &sessions)
+	return &sfExchangeMeta{
+		ExchangeID:    strings.TrimSpace(exchangeID),
+		MIC:           strings.TrimSpace(mic),
+		Name:          strings.TrimSpace(name),
+		Country:       strings.ToUpper(strings.TrimSpace(country)),
+		Currency:      strings.ToUpper(strings.TrimSpace(currency)),
+		Timezone:      strings.TrimSpace(timezone),
+		SessionFormat: strings.TrimSpace(format),
+		Weekmask:      strings.TrimSpace(weekmask),
+		Sessions:      sessions,
+	}
+}
+
+func sfTVCurrencyMeta(ctx context.Context, snapshot map[string]any, exchange string) (string, string, string, string, string, string) {
+	profile := sfAsMap(sfMapGet(snapshot, "profile"))
+	companyProfile := sfAsMap(sfMapGet(profile, "company_profile"))
+	profileInfo := sfAsMap(sfMapGet(profile, "profile"))
+	exchangeMeta := sfFetchExchangeMeta(ctx, exchange)
+
+	// Pull from DB-backed profile/listings first.
+	timezone := strings.TrimSpace(firstNonEmptyString(
+		func() string {
+			if exchangeMeta == nil {
+				return ""
+			}
+			return exchangeMeta.Timezone
+		}(),
+		sfStringAny(sfMapGet(profile, "timezone")),
+		sfStringAny(sfMapGet(profileInfo, "timezone")),
+		sfStringAny(sfMapGet(companyProfile, "timezone")),
+	))
+	if timezone == "" {
+		timezone = sfTVTimezoneByExchange(exchange)
+	}
+
+	countryCode := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+		func() string {
+			if exchangeMeta == nil {
+				return ""
+			}
+			return exchangeMeta.Country
+		}(),
+		sfStringAny(sfMapGet(profile, "country")),
+		sfStringAny(sfMapGet(profileInfo, "country")),
+		sfStringAny(sfMapGet(companyProfile, "country")),
+		sfStringAny(sfMapGet(profile, "country_code")),
+		sfStringAny(sfMapGet(profileInfo, "country_code")),
+		sfStringAny(sfMapGet(companyProfile, "country_code")),
+	)))
+
+	currency := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+		func() string {
+			if exchangeMeta == nil {
+				return ""
+			}
+			return exchangeMeta.Currency
+		}(),
+		sfStringAny(sfMapGet(profile, "currency")),
+		sfStringAny(sfMapGet(profileInfo, "currency")),
+		sfStringAny(sfMapGet(companyProfile, "currency")),
+	)))
+
+	exchangeProducts := sfMapSlice(sfMapGet(snapshot, "exchange_products"))
+	upExchange := strings.ToUpper(strings.TrimSpace(exchange))
+	for _, row := range exchangeProducts {
+		rowExchange := strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "exchange"))))
+		if upExchange != "" && rowExchange != "" && rowExchange != upExchange {
+			continue
+		}
+		if currency == "" {
+			currency = strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "currency"))))
+		}
+		if countryCode == "" {
+			countryCode = strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "country"))))
+		}
+		if currency != "" && countryCode != "" {
+			break
+		}
+	}
+
+	if countryCode == "" {
+		countryCode = sfTVCountryByExchange(exchange)
+	}
+	if currency == "" {
+		currency = sfTVCurrencyByCountry(countryCode)
+	}
+	if currency == "" {
+		currency = "INR"
+	}
+	if countryCode == "" {
+		countryCode = "IN"
+	}
+
+	currencyID := currency
+	currencyLogoid := "country/" + countryCode
+	fundamentalCurrency := currency
+	return timezone, countryCode, currency, currencyID, currencyLogoid, fundamentalCurrency
+}
+
+func sfTVCountryByExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE", "XBOM", "XNSE", "IN":
+		return "IN"
+	case "NASDAQ", "NYSE", "AMEX", "ARCX", "BATS", "IEXG", "XMEM", "US":
+		return "US"
+	case "LSE", "UK":
+		return "GB"
+	default:
+		return ""
+	}
+}
+
+func sfTVCurrencyByCountry(countryCode string) string {
+	switch strings.ToUpper(strings.TrimSpace(countryCode)) {
+	case "IN":
+		return "INR"
+	case "US":
+		return "USD"
+	case "GB":
+		return "GBP"
+	default:
+		return ""
+	}
+}
+
+func sfTVTimezoneByExchange(exchange string) string {
+	switch strings.ToUpper(strings.TrimSpace(exchange)) {
+	case "NSE", "BSE", "XBOM", "XNSE", "IN":
+		return "Asia/Kolkata"
+	case "NASDAQ", "NYSE", "AMEX", "ARCX", "BATS", "IEXG", "XMEM", "US":
+		return "America/New_York"
+	case "LSE", "UK":
+		return "Europe/London"
+	default:
+		return "UTC"
+	}
+}
+
+func sfTVSessionMeta(ctx context.Context, snapshot map[string]any, exchange string) ([]map[string]any, string, string) {
+	profile := sfAsMap(sfMapGet(snapshot, "profile"))
+	companyProfile := sfAsMap(sfMapGet(profile, "company_profile"))
+	tradingInfo := sfAsMap(sfMapGet(profile, "trading_info"))
+	exchangeMeta := sfFetchExchangeMeta(ctx, exchange)
+
+	holidays := strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(profile, "session_holidays")),
+		sfStringAny(sfMapGet(companyProfile, "session_holidays")),
+		sfStringAny(sfMapGet(tradingInfo, "session_holidays")),
+	))
+
+	normalizeSubsessions := func(raw any) []map[string]any {
+		rows := sfMapSlice(raw)
+		if len(rows) == 0 {
+			return nil
+		}
+		out := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			session := strings.TrimSpace(firstNonEmptyString(
+				sfStringAny(sfMapGet(row, "session")),
+				sfStringAny(sfMapGet(row, "session_time")),
+			))
+			display := strings.TrimSpace(firstNonEmptyString(
+				sfStringAny(sfMapGet(row, "session-display")),
+				sfStringAny(sfMapGet(row, "session_display")),
+				session,
+			))
+			item := map[string]any{
+				"description": strings.TrimSpace(firstNonEmptyString(
+					sfStringAny(sfMapGet(row, "description")),
+					sfStringAny(sfMapGet(row, "name")),
+				)),
+				"id": strings.TrimSpace(firstNonEmptyString(
+					sfStringAny(sfMapGet(row, "id")),
+					sfStringAny(sfMapGet(row, "subsession_id")),
+				)),
+				"private": false,
+				"session": session,
+				"session-display": display,
+			}
+			if b, ok := sfBoolAny(sfMapGet(row, "private")); ok {
+				item["private"] = b
+			}
+			if correction := strings.TrimSpace(firstNonEmptyString(
+				sfStringAny(sfMapGet(row, "session-correction")),
+				sfStringAny(sfMapGet(row, "session_correction")),
+			)); correction != "" {
+				item["session-correction"] = correction
+			}
+			if strings.TrimSpace(sfStringAny(item["id"])) == "" && strings.TrimSpace(sfStringAny(item["description"])) == "" {
+				continue
+			}
+			out = append(out, item)
+		}
+		return out
+	}
+
+	candidates := []any{
+		func() any {
+			if exchangeMeta == nil {
+				return nil
+			}
+			return exchangeMeta.Sessions
+		}(),
+		sfMapGet(profile, "subsessions"),
+		sfMapGet(companyProfile, "subsessions"),
+		sfMapGet(tradingInfo, "subsessions"),
+	}
+	for _, candidate := range candidates {
+		if subs := normalizeSubsessions(candidate); len(subs) > 0 {
+			display := sfTVSessionDisplayFromSubsessions(subs)
+			return subs, display, holidays
+		}
+	}
+
+	listingsRaw := sfMapGet(profile, "listings")
+	if listingsRaw == nil {
+		listingsRaw = sfMapGet(companyProfile, "listings")
+	}
+	listings := sfMapSlice(listingsRaw)
+	if len(listings) > 0 {
+		preferred := make([]map[string]any, 0, len(listings))
+		upExchange := strings.ToUpper(strings.TrimSpace(exchange))
+		for _, row := range listings {
+			listingExchange := strings.ToUpper(strings.TrimSpace(firstNonEmptyString(
+				sfStringAny(sfMapGet(row, "exchange")),
+				sfStringAny(sfMapGet(row, "segment")),
+			)))
+			if upExchange == "" || upExchange == listingExchange {
+				preferred = append(preferred, row)
+			}
+		}
+		if len(preferred) == 0 {
+			preferred = listings
+		}
+		for _, row := range preferred {
+			if nested := normalizeSubsessions(sfMapGet(row, "subsessions")); len(nested) > 0 {
+				if rowHolidays := strings.TrimSpace(sfStringAny(sfMapGet(row, "session_holidays"))); rowHolidays != "" {
+					holidays = rowHolidays
+				}
+				return nested, sfTVSessionDisplayFromSubsessions(nested), holidays
+			}
+		}
+	}
+
+	fallback := sfTVSubsessions(exchange)
+	if exchangeMeta != nil {
+		if holidays == "" {
+			holidays = exchangeMeta.Weekmask
+		}
+	}
+	return fallback, sfTVSessionDisplayFromSubsessions(fallback), holidays
+}
+
+func sfTVSessionDisplayFromSubsessions(subsessions []map[string]any) string {
+	if len(subsessions) == 0 {
+		return ""
+	}
+	for _, row := range subsessions {
+		if strings.EqualFold(strings.TrimSpace(sfStringAny(sfMapGet(row, "id"))), "regular") {
+			display := strings.TrimSpace(sfStringAny(sfMapGet(row, "session-display")))
+			if display != "" {
+				return display
+			}
+			return strings.TrimSpace(sfStringAny(sfMapGet(row, "session")))
+		}
+	}
+	display := strings.TrimSpace(sfStringAny(sfMapGet(subsessions[0], "session-display")))
+	if display != "" {
+		return display
+	}
+	return strings.TrimSpace(sfStringAny(sfMapGet(subsessions[0], "session")))
+}
+
+func sfTVSubsessions(exchange string) []map[string]any {
+	display := "0915-1530"
+	if !strings.EqualFold(strings.TrimSpace(exchange), "NSE") {
+		display = "0900-1600"
+	}
+	return []map[string]any{
+		{"description": "Regular Trading Hours", "id": "regular", "private": false, "session": display, "session-display": display},
+		{"description": "Extended Trading Hours", "id": "extended", "private": false, "session": "0900-1600", "session-display": "0900-1600"},
+		{"description": "Premarket", "id": "premarket", "private": true, "session": "0900-0915", "session-display": "0900-0915"},
+		{"description": "Postmarket", "id": "postmarket", "private": true, "session": "1530-1600", "session-display": "1530-1600"},
+	}
+}
+
+func sfTVRates(currency string) map[string]any {
+	now := time.Now().UTC().Unix()
+	return map[string]any{
+		"time":      now,
+		"to_inr":    1,
+		"to_market": 1,
+		"to_symbol": 1,
+		"to_usd":    0.011,
+		"to_eur":    0.009,
+		"to_gbp":    0.008,
+		"to_jpy":    1.70,
+		"to_cny":    0.074,
+		"to_aud":    0.015,
+		"to_cad":    0.015,
+		"to_chf":    0.009,
+		"currency":  currency,
+	}
+}
+
+func sfTVNumber(v any) float64 {
+	switch t := sfFloatAny(v).(type) {
+	case float64:
+		return t
+	default:
+		return 0
 	}
 }
 

@@ -22,8 +22,13 @@ type ReferenceSessionSubscribeRequest = {
   tab?: string;
   page?: string;
   usePageBootstrap?: boolean;
+  wireMode?: "json" | "tv";
 };
 
+type TVWireCommand = {
+  m?: string;
+  p?: unknown[];
+};
 function deriveWsBase(): string {
   const explicitWs = process.env.NEXT_PUBLIC_WS_BASE_URL?.trim();
   if (explicitWs) {
@@ -131,7 +136,199 @@ function normalizeReferencePage(page?: string): string {
   return raw;
 }
 
-function fundamentalsPath(clientId: string, level?: string, session?: string): string {
+
+function decodeTVWireFrames(raw: string): string[] {
+  const input = String(raw ?? "").trim();
+  if (!input) return [];
+  if (!input.startsWith("~m~")) return [input];
+  const out: string[] = [];
+  let rest = input;
+  while (rest.startsWith("~m~")) {
+    rest = rest.slice(3);
+    const marker = rest.indexOf("~m~");
+    if (marker <= 0) break;
+    const len = Number.parseInt(rest.slice(0, marker).trim(), 10);
+    rest = rest.slice(marker + 3);
+    if (!Number.isFinite(len) || len < 0 || len > rest.length) break;
+    out.push(rest.slice(0, len));
+    rest = rest.slice(len);
+  }
+  return out;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const n = Number(value.replace(/,/g, ""));
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function tvSymbolOnly(input: string): string {
+  const raw = String(input ?? "").trim();
+  if (!raw) return "";
+  const cut = raw.includes(":") ? raw.split(":").pop() ?? raw : raw;
+  return cut.trim().toUpperCase();
+}
+
+function mapTVQSDToReferenceSnapshot(command: TVWireCommand): { type: string; data: Record<string, unknown> } | null {
+  const params = Array.isArray(command.p) ? command.p : [];
+  if (params.length < 2) return null;
+  const payload = asRecord(params[1]);
+  if (!payload) return null;
+  const status = String(payload.s ?? "").trim().toLowerCase();
+  const nRaw = String(payload.n ?? "").trim();
+  const symbol = tvSymbolOnly(nRaw);
+  if (status && status !== "ok") {
+    return {
+      type: "reference_error",
+      data: {
+        symbol,
+        message: String(asRecord(payload.v)?.message ?? "quote stream returned error")
+      }
+    };
+  }
+  const v = asRecord(payload.v) ?? {};
+  const lp = asNumber(v.lp);
+  const ch = asNumber(v.ch);
+  const chp = asNumber(v.chp);
+  const isin = String(v["isin-displayed"] ?? v.isin ?? "").trim();
+  const exchange = String(v.exchange ?? v.listed_exchange ?? "").trim().toUpperCase();
+  const currency = String(v.currency_code ?? v.currency_id ?? "").trim().toUpperCase() || "INR";
+  const instrumentId = isin || `${exchange}:${symbol}`;
+  const name = String(v.short_description ?? v.description ?? v.short_name ?? symbol).trim();
+  const country = String(v.country_code ?? "").trim().toUpperCase();
+  const sector = String(v.sector ?? "").trim();
+  const industry = String(v.industry ?? "").trim();
+  const marketCap = asNumber(v.market_cap_basic ?? v.market_cap_calc);
+  const pe = asNumber(v.price_earnings_ttm ?? v.price_earnings_current ?? v.price_earnings);
+  const eps = asNumber(v.earnings_per_share_basic_ttm ?? v.last_annual_eps);
+  const asOfUnix = asNumber(v.lp_time);
+  const asOfISO = asOfUnix ? new Date(asOfUnix * 1000).toISOString() : null;
+
+  return {
+    type: "reference_snapshot",
+    data: {
+      symbol,
+      instrument_id: instrumentId,
+      updated_at: new Date().toISOString(),
+      profile: {
+        instrument_id: instrumentId,
+        isin,
+        currency,
+        country,
+        timezone: String(v.timezone ?? "").trim(),
+        business_summary: String(v.business_description ?? "").trim(),
+        company_profile: {
+          name,
+          symbol,
+          isin,
+          website: String(v.web_site_url ?? "").trim(),
+          ceo: String(v.ceo ?? "").trim(),
+          founded: v.founded ?? null
+        },
+        classification: {
+          sector,
+          industry
+        },
+        key_stats: {
+          market_cap: marketCap,
+          pe_ttm: pe,
+          eps_ttm: eps,
+          "52w_low": asNumber(v.price_52_week_low),
+          "52w_high": asNumber(v.price_52_week_high)
+        }
+      },
+      overview: {
+        symbol,
+        instrument_id: instrumentId,
+        name,
+        exchange,
+        isin,
+        price: {
+          last_price: lp,
+          change_abs: ch,
+          change_pct: chp,
+          as_of: asOfISO
+        },
+        key_stats: {
+          market_cap: marketCap,
+          pe_ttm: pe,
+          eps_ttm: eps
+        },
+        about: {
+          business_summary: String(v.business_description ?? "").trim(),
+          classification: { sector, industry },
+          company_profile: {
+            name,
+            symbol,
+            isin,
+            website: String(v.web_site_url ?? "").trim()
+          }
+        },
+        related_stocks: [],
+        news_items: []
+      },
+      instrument_price: {
+        instrument_id: instrumentId,
+        exchange,
+        market_status: String(v.current_session ?? "").trim(),
+        as_of: asOfISO,
+        price: {
+          value: lp,
+          change: ch,
+          change_pct: chp
+        }
+      },
+      exchange_products: [
+        {
+          instrumentId,
+          symbol,
+          isin,
+          exchange,
+          source: String(v.source_id ?? exchange).trim().toUpperCase(),
+          currency
+        }
+      ],
+      related_stocks: [],
+      news_items: [],
+      financials: [],
+      ratios: [],
+      earnings: []
+    }
+  };
+}
+
+function parseFundamentalsSocketPayload(raw: unknown): Array<Record<string, unknown>> {
+  const text = String(raw ?? "");
+  const frames = decodeTVWireFrames(text);
+  if (frames.length === 0) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const frame of frames) {
+    const trimmed = frame.trim();
+    if (!trimmed || trimmed === "~h~1") continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const maybeTV = asRecord(parsed);
+      if (maybeTV && typeof maybeTV.m === "string") {
+        const mapped = mapTVQSDToReferenceSnapshot(maybeTV as TVWireCommand);
+        if (mapped) out.push(mapped);
+        continue;
+      }
+      out.push(parsed);
+    } catch {
+      // Ignore malformed frame.
+    }
+  }
+  return out;
+}
+function fundamentalsPath(clientId: string, level?: string, session?: string, wireMode?: "json" | "tv"): string {
   const query = new URLSearchParams();
   if (clientId) {
     query.set("client_id", clientId);
@@ -139,6 +336,9 @@ function fundamentalsPath(clientId: string, level?: string, session?: string): s
   query.set("level", normalizeFundamentalsLevel(level));
   query.set("session", normalizeReferenceSession(session));
   query.set("type", "reference");
+  if (wireMode === "tv") {
+    query.set("wire", "tv");
+  }
   const suffix = query.toString();
   return suffix ? `/v1/ws/stocks/fundamentals?${suffix}` : "/v1/ws/stocks/fundamentals";
 }
@@ -251,13 +451,15 @@ function ensureFundamentalsSocket() {
 
   active.onmessage = (event) => {
     if (!fundamentalsCurrent || fundamentalsSocket !== active) return;
-    try {
-      const parsed = JSON.parse(String(event.data)) as { data?: { subscription_id?: string } };
-      const subId = String(parsed?.data?.subscription_id ?? "").trim();
-      if (subId && subId !== fundamentalsCurrent.id && !subId.startsWith(`${fundamentalsCurrent.id}#`)) return;
+    const parsedPayloads = parseFundamentalsSocketPayload(event.data);
+    if (parsedPayloads.length === 0) return;
+    for (const parsed of parsedPayloads) {
+      const data = asRecord(parsed?.data) ?? {};
+      const subId = String(data?.subscription_id ?? "").trim();
+      if (subId && subId !== fundamentalsCurrent.id && !subId.startsWith(`${fundamentalsCurrent.id}#`)) {
+        continue;
+      }
       fundamentalsCurrent.handlers.onMessage(parsed);
-    } catch {
-      // Ignore malformed payloads.
     }
   };
 
@@ -288,14 +490,15 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     fields: normalizeReferenceFields(request.fields),
     tab: normalizeReferenceTab(request.tab),
     page: normalizeReferencePage(request.page),
-    usePageBootstrap: Boolean(request.usePageBootstrap)
+    usePageBootstrap: Boolean(request.usePageBootstrap),
+    wireMode: request.wireMode === "tv" ? "tv" : "json"
   };
 
   const next = {
     id: randomSubId(),
     request: normalized,
     handlers: handlers as AppSocketHandlers<unknown>,
-    activePath: fundamentalsPath(normalized.clientId ?? "", normalized.level, normalized.session)
+    activePath: fundamentalsPath(normalized.clientId ?? "", normalized.level, normalized.session, normalized.wireMode)
   };
 
   const previous = fundamentalsCurrent;
@@ -474,3 +677,7 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+
+
+
+
