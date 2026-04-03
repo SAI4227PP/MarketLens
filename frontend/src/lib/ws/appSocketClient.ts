@@ -13,11 +13,12 @@ type AppSocketOptions = {
   staleMs?: number;
 };
 
-type FundamentalsSubscribeRequest = {
-  symbol: string;
-  tab: string;
-  instrumentId?: string;
+type ReferenceSessionSubscribeRequest = {
+  symbols: string[];
   clientId?: string;
+  level?: "L1" | "L2" | "L3" | "L4" | "L5";
+  session?: string;
+  fields?: string[];
 };
 
 function deriveWsBase(): string {
@@ -53,7 +54,7 @@ let fundamentalsReconnectAttempt = 0;
 let fundamentalsCurrent:
   | {
       id: string;
-      request: FundamentalsSubscribeRequest;
+      request: ReferenceSessionSubscribeRequest;
       handlers: AppSocketHandlers<unknown>;
       activePath: string;
     }
@@ -63,11 +64,66 @@ function randomSubId(): string {
   return `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function fundamentalsPath(clientId: string): string {
+function normalizeFundamentalsLevel(level?: string): "L1" | "L2" | "L3" | "L4" | "L5" {
+  const normalized = String(level ?? "").trim().toUpperCase();
+  if (normalized === "L2") return "L2";
+  if (normalized === "L3") return "L3";
+  if (normalized === "L4") return "L4";
+  if (normalized === "L5") return "L5";
+  return "L1";
+}
+
+function normalizeReferenceSession(session?: string): string {
+  const raw = String(session ?? "").trim().toLowerCase();
+  if (!raw) return "rs_worker_1";
+  if (raw.startsWith("md.")) {
+    const parts = raw.split(".");
+    if (parts.length >= 4) {
+      return `${parts[1]}_${parts[2]}_${parts[3]}`;
+    }
+  }
+  if (raw.startsWith("rs_")) return raw;
+  if (raw === "global" || raw === "rs_global") return "rs_global";
+  if (raw.startsWith("worker_")) return `rs_${raw}`;
+  if (raw.startsWith("batch_")) return `rs_${raw}`;
+  return `rs_${raw.replace(/\s+/g, "_")}`;
+}
+
+function normalizeReferenceFields(fields?: string[]): string[] {
+  const base = ["profile", "fundamentals", "identifiers", "exchange_products"];
+  const values = Array.isArray(fields) ? fields : base;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const field = String(raw ?? "").trim().toLowerCase();
+    if (!field || seen.has(field)) continue;
+    seen.add(field);
+    out.push(field);
+  }
+  return out.length > 0 ? out : base;
+}
+
+function normalizeReferenceSymbols(symbols?: string[]): string[] {
+  if (!Array.isArray(symbols)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of symbols) {
+    const symbol = String(raw ?? "").trim().toUpperCase();
+    if (!symbol || seen.has(symbol)) continue;
+    seen.add(symbol);
+    out.push(symbol);
+  }
+  return out;
+}
+
+function fundamentalsPath(clientId: string, level?: string, session?: string): string {
   const query = new URLSearchParams();
   if (clientId) {
     query.set("client_id", clientId);
   }
+  query.set("level", normalizeFundamentalsLevel(level));
+  query.set("session", normalizeReferenceSession(session));
+  query.set("type", "reference");
   const suffix = query.toString();
   return suffix ? `/v1/ws/stocks/fundamentals?${suffix}` : "/v1/ws/stocks/fundamentals";
 }
@@ -79,6 +135,18 @@ function sendFundamentals(payload: Record<string, unknown>) {
   } catch {
     // Ignore transient send failures.
   }
+}
+
+export function setStockFundamentalsLevel(level: "L1" | "L2" | "L3" | "L4" | "L5"): void {
+  sendFundamentals({ action: "set_level", level });
+}
+
+export function syncStockFundamentalsClock(subscriptionId = "default"): void {
+  sendFundamentals({ action: "sync_clock", subscription_id: subscriptionId });
+}
+
+export function replayStockFundamentals(subscriptionId = "default"): void {
+  sendFundamentals({ action: "replay", subscription_id: subscriptionId });
 }
 
 function clearFundamentalsReconnect() {
@@ -125,10 +193,13 @@ function ensureFundamentalsSocket() {
     sendFundamentals({
       action: "subscribe",
       subscription_id: fundamentalsCurrent.id,
-      symbol: fundamentalsCurrent.request.symbol,
-      instrument_id: fundamentalsCurrent.request.instrumentId ?? "",
-      tab: fundamentalsCurrent.request.tab
+      session: normalizeReferenceSession(fundamentalsCurrent.request.session),
+      type: "reference",
+      symbols: fundamentalsCurrent.request.symbols,
+      fields: normalizeReferenceFields(fundamentalsCurrent.request.fields),
+      level: normalizeFundamentalsLevel(fundamentalsCurrent.request.level)
     });
+    sendFundamentals({ action: "sync_clock", subscription_id: fundamentalsCurrent.id });
   };
 
   active.onmessage = (event) => {
@@ -136,7 +207,7 @@ function ensureFundamentalsSocket() {
     try {
       const parsed = JSON.parse(String(event.data)) as { data?: { subscription_id?: string } };
       const subId = String(parsed?.data?.subscription_id ?? "").trim();
-      if (subId && subId !== fundamentalsCurrent.id) return;
+      if (subId && subId !== fundamentalsCurrent.id && !subId.startsWith(`${fundamentalsCurrent.id}#`)) return;
       fundamentalsCurrent.handlers.onMessage(parsed);
     } catch {
       // Ignore malformed payloads.
@@ -158,22 +229,23 @@ function ensureFundamentalsSocket() {
   };
 }
 
-export function subscribeStockFundamentalsSocket<T = unknown>(
-  request: FundamentalsSubscribeRequest,
+export function subscribeReferenceSessionSocket<T = unknown>(
+  request: ReferenceSessionSubscribeRequest,
   handlers: AppSocketHandlers<T>
 ): () => void {
-  const normalized: FundamentalsSubscribeRequest = {
-    symbol: String(request.symbol ?? "").trim().toUpperCase(),
-    tab: String(request.tab ?? "").trim().toLowerCase(),
-    instrumentId: String(request.instrumentId ?? "").trim(),
-    clientId: String(request.clientId ?? "").trim()
+  const normalized: ReferenceSessionSubscribeRequest = {
+    symbols: normalizeReferenceSymbols(request.symbols),
+    clientId: String(request.clientId ?? "").trim(),
+    level: normalizeFundamentalsLevel(String(request.level ?? "L1")),
+    session: normalizeReferenceSession(request.session),
+    fields: normalizeReferenceFields(request.fields)
   };
 
   const next = {
     id: randomSubId(),
     request: normalized,
     handlers: handlers as AppSocketHandlers<unknown>,
-    activePath: fundamentalsPath(normalized.clientId ?? "")
+    activePath: fundamentalsPath(normalized.clientId ?? "", normalized.level, normalized.session)
   };
 
   const previous = fundamentalsCurrent;
@@ -200,9 +272,11 @@ export function subscribeStockFundamentalsSocket<T = unknown>(
     sendFundamentals({
       action: "subscribe",
       subscription_id: next.id,
-      symbol: next.request.symbol,
-      instrument_id: next.request.instrumentId ?? "",
-      tab: next.request.tab
+      session: normalizeReferenceSession(next.request.session),
+      type: "reference",
+      symbols: next.request.symbols,
+      fields: normalizeReferenceFields(next.request.fields),
+      level: normalizeFundamentalsLevel(next.request.level)
     });
   }
 
@@ -213,7 +287,6 @@ export function subscribeStockFundamentalsSocket<T = unknown>(
     clearFundamentalsReconnect();
   };
 }
-
 export function subscribeJsonSocket<T = unknown>(
   path: string,
   handlers: AppSocketHandlers<T>,
@@ -359,3 +432,4 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+

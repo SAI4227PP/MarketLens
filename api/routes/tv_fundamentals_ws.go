@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	searchengine "marketlens/data/engines/search"
@@ -23,7 +24,33 @@ const (
 	stockFundamentalsMaxPages         = 100
 	stockFundamentalsDefaultTab       = "overview"
 	stockFundamentalsRelatedLimit     = 12
+	stockFundamentalsDefaultWSLevel   = "L1"
+	stockFundamentalsDefaultSession   = "rs_worker_1"
+	quoteSymbolsPerWS                 = 50
+	chartStreamsPerWS                 = 25
+	depthSymbolsPerWS                 = 10
+	tradeSymbolsPerWS                 = 50
+	referenceSymbolsPerWS             = 100
 )
+
+// Universal market-data session map:
+// qs = live quote stream
+//      last price, change, bid/ask, volume, market status, logo/meta pointers
+//
+// cs = candles / chart stream
+//      1m, 5m, 1h, 1D, backfill, replay
+//
+// ds = market depth stream
+//      L2/L3 order book, bids, asks, incremental book updates
+//
+// ts = trades stream
+//      tick trades, tape, prints, aggressor side
+//
+// ns = news/event stream
+//      earnings, announcements, splits, dividends, macro alerts
+//
+// rs = reference stream
+//      profile, fundamentals, identifiers, sector, industry, exchange products
 
 var stockFundamentalsAllowedTabs = map[string]struct{}{
 	"overview":   {},
@@ -40,20 +67,30 @@ var stockFundamentalsAllowedTabs = map[string]struct{}{
 }
 
 var stockFundamentalsClientSockets sync.Map
+var stockFundamentalsSessionSeq int64
 
 type stockFundamentalsClientMessage struct {
 	Action         string `json:"action"`
 	SubscriptionID string `json:"subscription_id"`
+	Session        string `json:"session"`
+	Type           string `json:"type"`
 	Symbol         string `json:"symbol"`
+	Symbols        []string `json:"symbols"`
+	Streams        []string `json:"streams"`
+	Fields         []string `json:"fields"`
 	InstrumentID   string `json:"instrument_id"`
 	Tab            string `json:"tab"`
+	Level          string `json:"level"`
 }
 
 type stockFundamentalsSubscription struct {
 	SubscriptionID string
+	Session        string
+	StreamType     string
 	Symbol         string
 	InstrumentID   string
 	Tab            string
+	Fields         []string
 }
 
 func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +101,9 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	rawSymbol := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("symbol")))
 	rawInstrumentID := strings.TrimSpace(r.URL.Query().Get("instrument_id"))
 	rawTab := sfNormalizeTab(r.URL.Query().Get("tab"))
+	rawLevel := sfNormalizeWSLevel(r.URL.Query().Get("level"))
+	rawSession := sfNormalizeSessionID(r.URL.Query().Get("session"), stockFundamentalsDefaultSession)
+	rawStreamType := sfNormalizeSessionType(r.URL.Query().Get("type"), rawSession)
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	if rawSymbol == "" && rawInstrumentID == "" && clientID == "" {
 		writeError(w, http.StatusBadRequest, "symbol or instrument_id is required")
@@ -88,20 +128,34 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 
 	writeMu := &sync.Mutex{}
 	subscriptions := map[string]stockFundamentalsSubscription{}
+	sessionID := sfBuildSessionID(clientID)
+	activeLevel := rawLevel
+	seq := int64(0)
 
 	sendPayload := func(payload map[string]any) error {
+		envelope := sfAttachSessionEnvelope(payload, activeLevel, sessionID, &seq)
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		return writeJSONWithTimeout(ctx, conn, payload)
+		return writeJSONWithTimeout(ctx, conn, envelope)
+	}
+
+	if err := sendPayload(sfBuildWSLevelMessage("connected", rawLevel, activeLevel, rawSession, rawStreamType)); err != nil {
+		log.Printf("fundamentals ws session write failed client_id=%q err=%v", clientID, err)
+		return
 	}
 
 	sendForSubscription := func(sub stockFundamentalsSubscription) error {
 		loadingData := map[string]any{
-			"symbol": sub.Symbol,
-			"tab":    sfNormalizeTab(sub.Tab),
+			"session": sub.Session,
+			"type":    sub.StreamType,
+			"symbol":  sub.Symbol,
+			"tab":     sfNormalizeTab(sub.Tab),
 		}
 		if sub.SubscriptionID != "" {
 			loadingData["subscription_id"] = sub.SubscriptionID
+		}
+		if len(sub.Fields) > 0 {
+			loadingData["fields"] = append([]string(nil), sub.Fields...)
 		}
 		if err := sendPayload(map[string]any{
 			"type": "stockfundamental_loading",
@@ -129,6 +183,11 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		if sub.SubscriptionID != "" {
 			snapshot["subscription_id"] = sub.SubscriptionID
 		}
+		snapshot["session"] = sub.Session
+		snapshot["type"] = sub.StreamType
+		if len(sub.Fields) > 0 {
+			snapshot["fields"] = append([]string(nil), sub.Fields...)
+		}
 		return sendPayload(map[string]any{
 			"type": "stockfundamental_snapshot",
 			"data": snapshot,
@@ -138,6 +197,8 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if rawSymbol != "" || rawInstrumentID != "" {
 		initial := stockFundamentalsSubscription{
 			SubscriptionID: "initial",
+			Session:        rawSession,
+			StreamType:     rawStreamType,
 			Symbol:         rawSymbol,
 			InstrumentID:   rawInstrumentID,
 			Tab:            rawTab,
@@ -178,39 +239,161 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 
 		switch action {
 		case "subscribe":
-			sub := stockFundamentalsSubscription{
-				SubscriptionID: subID,
-				Symbol:         strings.ToUpper(strings.TrimSpace(msg.Symbol)),
-				InstrumentID:   strings.TrimSpace(msg.InstrumentID),
-				Tab:            sfNormalizeTab(msg.Tab),
-			}
-			if sub.Symbol == "" && sub.InstrumentID == "" {
+			subSession := sfNormalizeSessionID(msg.Session, rawSession)
+			subStreamType := sfNormalizeSessionType(msg.Type, subSession)
+			if !sfIsReferenceStreamType(subStreamType) {
 				_ = sendPayload(map[string]any{
 					"type": "stockfundamental_error",
 					"data": map[string]any{
 						"subscription_id": subID,
-						"message":         "symbol or instrument_id is required for subscribe",
+						"session":         subSession,
+						"type":            subStreamType,
+						"message":         "this websocket endpoint supports only reference stream type (rs/reference)",
 					},
 				})
 				continue
 			}
-			subscriptions[subID] = sub
-			log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q symbol=%q instrument_id=%q tab=%q", clientID, subID, sub.Symbol, sub.InstrumentID, sub.Tab)
-			if err := sendForSubscription(sub); err != nil {
-				log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, subID, err)
-				return
+			symbols := sfNormalizeSymbolSet(msg.Symbols)
+			if len(symbols) == 0 {
+				single := sfNormalizeSymbol(msg.Symbol)
+				if single != "" {
+					symbols = append(symbols, single)
+				}
+			}
+			if len(symbols) > referenceSymbolsPerWS {
+				_ = sendPayload(map[string]any{
+					"type": "stockfundamental_error",
+					"data": map[string]any{
+						"subscription_id": subID,
+						"session":         subSession,
+						"type":            subStreamType,
+						"message":         fmt.Sprintf("too many symbols in subscribe; max=%d", referenceSymbolsPerWS),
+					},
+				})
+				continue
+			}
+			fields := sfNormalizeFieldSet(msg.Fields)
+			if len(symbols) == 0 && strings.TrimSpace(msg.InstrumentID) == "" {
+				_ = sendPayload(map[string]any{
+					"type": "stockfundamental_error",
+					"data": map[string]any{
+						"subscription_id": subID,
+						"session":         subSession,
+						"type":            subStreamType,
+						"message":         "symbols or instrument_id is required for subscribe",
+					},
+				})
+				continue
+			}
+			if len(symbols) == 0 {
+				sub := stockFundamentalsSubscription{
+					SubscriptionID: subID,
+					Session:        subSession,
+					StreamType:     subStreamType,
+					Symbol:         "",
+					InstrumentID:   strings.TrimSpace(msg.InstrumentID),
+					Tab:            sfNormalizeTab(msg.Tab),
+					Fields:         fields,
+				}
+				subscriptions[subID] = sub
+				log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q session=%q type=%q symbol=%q instrument_id=%q tab=%q", clientID, subID, sub.Session, sub.StreamType, sub.Symbol, sub.InstrumentID, sub.Tab)
+				if err := sendForSubscription(sub); err != nil {
+					log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, subID, err)
+					return
+				}
+				continue
+			}
+			for idx, symbol := range symbols {
+				derivedSubID := subID
+				if len(symbols) > 1 {
+					derivedSubID = fmt.Sprintf("%s#%d", subID, idx+1)
+				}
+				sub := stockFundamentalsSubscription{
+					SubscriptionID: derivedSubID,
+					Session:        subSession,
+					StreamType:     subStreamType,
+					Symbol:         symbol,
+					InstrumentID:   strings.TrimSpace(msg.InstrumentID),
+					Tab:            sfNormalizeTab(msg.Tab),
+					Fields:         fields,
+				}
+				subscriptions[derivedSubID] = sub
+				log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q session=%q type=%q symbol=%q instrument_id=%q tab=%q", clientID, derivedSubID, sub.Session, sub.StreamType, sub.Symbol, sub.InstrumentID, sub.Tab)
+				if err := sendForSubscription(sub); err != nil {
+					log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, derivedSubID, err)
+					return
+				}
 			}
 		case "unsubscribe":
-			delete(subscriptions, subID)
-			log.Printf("fundamentals ws unsubscribe client_id=%q subscription_id=%q", clientID, subID)
+			subSession := sfNormalizeSessionID(msg.Session, rawSession)
+			subStreamType := sfNormalizeSessionType(msg.Type, subSession)
+			symbols := sfNormalizeSymbolSet(msg.Symbols)
+			if single := sfNormalizeSymbol(msg.Symbol); single != "" && len(symbols) == 0 {
+				symbols = append(symbols, single)
+			}
+			removed := 0
+			for key, sub := range subscriptions {
+				if key == subID {
+					delete(subscriptions, key)
+					removed++
+					continue
+				}
+				if !strings.HasPrefix(key, subID+"#") {
+					continue
+				}
+				if sub.Session != subSession || sub.StreamType != subStreamType {
+					continue
+				}
+				if len(symbols) > 0 {
+					if !sfContainsSymbol(symbols, sub.Symbol) {
+						continue
+					}
+				}
+				delete(subscriptions, key)
+				removed++
+			}
+			log.Printf("fundamentals ws unsubscribe client_id=%q subscription_id=%q session=%q type=%q removed=%d", clientID, subID, subSession, subStreamType, removed)
 			_ = sendPayload(map[string]any{
 				"type": "stockfundamental_unsubscribed",
-				"data": map[string]any{"subscription_id": subID},
+				"data": map[string]any{
+					"subscription_id": subID,
+					"session":         subSession,
+					"type":            subStreamType,
+					"removed":         removed,
+				},
 			})
 		case "ping":
 			_ = sendPayload(map[string]any{
 				"type": "stockfundamental_pong",
 				"data": map[string]any{"subscription_id": subID},
+			})
+		case "replay":
+			sub, ok := subscriptions[subID]
+			if !ok {
+				_ = sendPayload(map[string]any{
+					"type": "stockfundamental_error",
+					"data": map[string]any{
+						"subscription_id": subID,
+						"message":         "subscription_id not found for replay",
+					},
+				})
+				continue
+			}
+			if err := sendForSubscription(sub); err != nil {
+				log.Printf("fundamentals ws replay failed client_id=%q subscription_id=%q err=%v", clientID, subID, err)
+				return
+			}
+		case "set_level":
+			nextLevel := sfNormalizeWSLevel(msg.Level)
+			activeLevel = nextLevel
+			_ = sendPayload(sfBuildWSLevelMessage("updated", rawLevel, activeLevel, rawSession, rawStreamType))
+		case "sync_clock":
+			_ = sendPayload(map[string]any{
+				"type": "stockfundamental_clock",
+				"data": map[string]any{
+					"subscription_id": subID,
+					"server_time_unix_ms": time.Now().UTC().UnixMilli(),
+				},
 			})
 		default:
 			_ = sendPayload(map[string]any{
@@ -220,6 +403,236 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 					"message":         "unsupported action",
 				},
 			})
+		}
+	}
+}
+
+func sfNormalizeWSLevel(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "1", "L1", "LEVEL1", "LEVEL_1":
+		return "L1"
+	case "2", "L2", "LEVEL2", "LEVEL_2":
+		return "L2"
+	case "3", "L3", "LEVEL3", "LEVEL_3":
+		return "L3"
+	case "4", "L4", "LEVEL4", "LEVEL_4":
+		return "L4"
+	case "5", "L5", "LEVEL5", "LEVEL_5":
+		return "L5"
+	default:
+		return stockFundamentalsDefaultWSLevel
+	}
+}
+
+func sfBuildSessionID(clientID string) string {
+	base := strings.TrimSpace(clientID)
+	if base == "" {
+		base = "anonymous"
+	}
+	seq := atomic.AddInt64(&stockFundamentalsSessionSeq, 1)
+	return fmt.Sprintf("%s-%d-%d", base, time.Now().UTC().UnixMilli(), seq)
+}
+
+func sfAttachSessionEnvelope(payload map[string]any, level, sessionID string, seq *int64) map[string]any {
+	out := map[string]any{}
+	for k, v := range payload {
+		out[k] = v
+	}
+	if seq != nil {
+		*seq = *seq + 1
+		out["sequence"] = *seq
+	}
+	out["level"] = level
+	out["session_id"] = sessionID
+	out["server_time_unix_ms"] = time.Now().UTC().UnixMilli()
+	return out
+}
+
+func sfBuildWSLevelMessage(status, requested, active, session, streamType string) map[string]any {
+	return map[string]any{
+		"type": "stockfundamental_session",
+		"data": map[string]any{
+			"status":          strings.ToLower(strings.TrimSpace(status)),
+			"requested_level": requested,
+			"active_level":    active,
+			"session":         session,
+			"type":            streamType,
+			"limits": map[string]int{
+				"quote_symbols_per_ws":     quoteSymbolsPerWS,
+				"chart_streams_per_ws":     chartStreamsPerWS,
+				"depth_symbols_per_ws":     depthSymbolsPerWS,
+				"trade_symbols_per_ws":     tradeSymbolsPerWS,
+				"reference_symbols_per_ws": referenceSymbolsPerWS,
+			},
+			"capabilities":    sfCapabilitiesForLevel(active),
+		},
+	}
+}
+
+func sfNormalizeSessionID(raw, fallback string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return strings.ToLower(strings.TrimSpace(fallback))
+	}
+	if strings.HasPrefix(v, "md.") {
+		parts := strings.Split(v, ".")
+		if len(parts) >= 4 {
+			// md.rs.worker.1 -> rs_worker_1
+			return parts[1] + "_" + parts[2] + "_" + parts[3]
+		}
+	}
+	return v
+}
+
+func sfNormalizeSessionType(rawType, session string) string {
+	explicit := strings.ToLower(strings.TrimSpace(rawType))
+	switch explicit {
+	case "quote", "quotes", "qs":
+		return "quote"
+	case "chart", "candles", "cs":
+		return "chart"
+	case "depth", "book", "ds":
+		return "depth"
+	case "trades", "trade", "ts":
+		return "trades"
+	case "news", "events", "ns":
+		return "news"
+	case "reference", "fundamentals", "rs":
+		return "reference"
+	}
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(session)), "_")
+	if len(parts) > 0 {
+		switch parts[0] {
+		case "qs":
+			return "quote"
+		case "cs":
+			return "chart"
+		case "ds":
+			return "depth"
+		case "ts":
+			return "trades"
+		case "ns":
+			return "news"
+		case "rs":
+			return "reference"
+		}
+	}
+	return "reference"
+}
+
+func sfIsReferenceStreamType(streamType string) bool {
+	switch strings.ToLower(strings.TrimSpace(streamType)) {
+	case "reference":
+		return true
+	default:
+		return false
+	}
+}
+
+func sfNormalizeSymbol(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if cut := strings.Index(v, "|"); cut >= 0 {
+		v = v[:cut]
+	}
+	if cut := strings.LastIndex(v, ":"); cut >= 0 {
+		v = v[cut+1:]
+	}
+	return strings.ToUpper(strings.TrimSpace(v))
+}
+
+func sfNormalizeSymbolSet(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		s := sfNormalizeSymbol(raw)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func sfNormalizeFieldSet(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		field := strings.ToLower(strings.TrimSpace(raw))
+		if field == "" {
+			continue
+		}
+		if _, ok := seen[field]; ok {
+			continue
+		}
+		seen[field] = struct{}{}
+		out = append(out, field)
+	}
+	return out
+}
+
+func sfContainsSymbol(values []string, target string) bool {
+	for _, value := range values {
+		if strings.EqualFold(strings.TrimSpace(value), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sfCapabilitiesForLevel(level string) []map[string]any {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "L5":
+		return []map[string]any{
+			{"id": "derived_microstructure_signals", "status": "planned"},
+			{"id": "cross_asset_event_bus", "status": "planned"},
+			{"id": "real_time_feature_pipeline", "status": "planned"},
+			{"id": "strategy_safe_throttling", "status": "active"},
+			{"id": "full_audit_trail", "status": "partial"},
+		}
+	case "L4":
+		return []map[string]any{
+			{"id": "redundant_feed_handlers", "status": "planned"},
+			{"id": "failover_sessions", "status": "active"},
+			{"id": "exactly_once_in_order_guarantees", "status": "partial"},
+			{"id": "persistent_event_log", "status": "partial"},
+			{"id": "disaster_recovery", "status": "planned"},
+		}
+	case "L3":
+		return []map[string]any{
+			{"id": "latency_timestamps", "status": "active"},
+			{"id": "clock_sync", "status": "active"},
+			{"id": "multi_venue_normalized_feed", "status": "partial"},
+			{"id": "binary_protocol", "status": "planned"},
+			{"id": "backpressure_control", "status": "active"},
+		}
+	case "L2":
+		return []map[string]any{
+			{"id": "order_book_l2_depth", "status": "planned"},
+			{"id": "incremental_book_updates", "status": "planned"},
+			{"id": "trade_prints", "status": "planned"},
+			{"id": "sequence_numbers", "status": "active"},
+			{"id": "gap_detection_replay", "status": "active"},
+		}
+	default:
+		return []map[string]any{
+			{"id": "live_ticks", "status": "planned"},
+			{"id": "ohlc_candle_stream", "status": "planned"},
+			{"id": "symbol_subscribe_unsubscribe", "status": "active"},
+			{"id": "heartbeat_ping_pong", "status": "active"},
+			{"id": "auto_reconnect", "status": "client"},
 		}
 	}
 }

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import type { SearchSymbolResult } from "@/lib/types/api";
-import { subscribeStockFundamentalsSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
+import { subscribeReferenceSessionSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
 import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/format";
 import { FinancialsTabView } from "@/components/pages/stocks/fundamentals/FinancialsTabView";
 
@@ -515,12 +515,13 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
       }
     };
 
-    const unsubscribe = subscribeStockFundamentalsSocket<{ type?: string; data?: unknown }>(
+    const unsubscribe = subscribeReferenceSessionSocket<{ type?: string; data?: unknown }>(
       {
-        symbol: normalized,
-        tab: activeTabKey,
-        instrumentId: (initialInstrumentId ?? "").trim(),
-        clientId: fundamentalsClientIdRef.current
+        symbols: [normalized],
+        clientId: fundamentalsClientIdRef.current,
+        level: "L5",
+        session: "rs_worker_1",
+        fields: ["profile", "fundamentals", "identifiers", "exchange_products"]
       },
       {
         onState: normalizeSocketStateError,
@@ -1319,6 +1320,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
 
 
 
