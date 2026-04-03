@@ -577,7 +577,9 @@ func sfAttachSessionEnvelope(payload map[string]any, level, session, streamType,
 	}
 	out["level"] = level
 	out["session"] = session
-	out["type"] = streamType
+	// Keep payload "type" as the event name (e.g. reference_snapshot).
+	// Expose stream classification separately to avoid breaking frontend event dispatch.
+	out["stream_type"] = streamType
 	out["connection_id"] = connectionID
 	out["server_time_unix_ms"] = time.Now().UTC().UnixMilli()
 	return out

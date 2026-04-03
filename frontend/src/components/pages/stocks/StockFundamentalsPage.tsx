@@ -592,8 +592,15 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
       {
         onState: normalizeSocketStateError,
         onMessage: (message) => {
-          const type = String(message?.type ?? "").trim().toLowerCase();
+          const rawType = String(message?.type ?? "").trim().toLowerCase();
           const data = asRecord(message?.data) ?? {};
+          const looksLikeSnapshot = Boolean(
+            data.overview !== undefined ||
+            data.profile !== undefined ||
+            data.instrument_price !== undefined ||
+            data.exchange_products !== undefined
+          );
+          const type = rawType === "reference" && looksLikeSnapshot ? "reference_snapshot" : rawType;
 
           if (type === "session_state" || type === "session_clock") {
             return;
@@ -1360,6 +1367,8 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
+
 
 
 
