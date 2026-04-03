@@ -6,6 +6,7 @@ import { useTheme } from "@/components/theme/ThemeProvider";
 import type { SearchSymbolResult } from "@/lib/types/api";
 import { subscribeJsonSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
 import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/format";
+import { FinancialsTabView } from "@/components/pages/stocks/fundamentals/FinancialsTabView";
 
 interface StockFundamentalsPageProps {
   symbol: string;
@@ -992,7 +993,27 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
           </div>
         </div>
 
-        <div className="mt-5">
+        {activeTabKey === "financials" ? (
+          <FinancialsTabView
+            marketCap={marketCap}
+            dividendYield={dividendYield}
+            peTtm={peTtm}
+            epsTtm={epsTtm}
+            founded={founded}
+            ceo={ceo}
+            website={website}
+            description={description}
+            nextReportDate={nextReportDate}
+            revenueFy={revenueFy}
+            netIncomeFy={netIncomeFy}
+            performanceRows={performanceRows}
+            conversionBars={conversionBars}
+            debtCoverage={debtCoverage}
+            earningsDots={earningsDots}
+          />
+        ) : (
+          <>
+          <div className="mt-5">
           <div className="mb-2 font-['Space_Grotesk',sans-serif] text-[1.85rem] text-(--text)">Chart</div>
           <div className="rounded-xl border border-(--border) bg-(--panel-soft) p-2 sm:p-3">
             <svg className="h-[360px] w-full" viewBox="0 0 1280 340" preserveAspectRatio="none" aria-label="Price chart">
@@ -1280,6 +1301,8 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
             ))}
           </div>
         </div>
+          </>
+        )}
         {error ? <div className="mt-5 rounded-md border border-[#d14d60]/40 bg-[#d14d60]/10 px-3 py-2 text-[0.82rem] text-[#ff7286]">{error}</div> : null}
       </section>
 
@@ -1289,6 +1312,11 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
+
+
+
+
 
 
 

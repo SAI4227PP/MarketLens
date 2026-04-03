@@ -331,19 +331,19 @@ func sfBuildAnnouncementCards(ctx context.Context, symbol string) []map[string]a
 	preferred := make([]map[string]any, 0, len(events))
 
 	for idx, row := range events {
-		title := strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "headline", "attchmntText", "announcement_text", "announcementText")))
+		title := strings.TrimSpace(firstNonEmptyString(row.Headline, sfStringPtr(row.AnnouncementText)))
 		if title == "" {
 			continue
 		}
-		id := strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "eventId", "id")))
+		id := strings.TrimSpace(row.EventID)
 		if id == "" {
 			id = strconv.Itoa(idx)
 		}
 		card := map[string]any{
 			"id":       id,
 			"title":    title,
-			"source":   strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "source", "rawSource", "exchange"))),
-			"dateText": strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "date", "time", "created_at", "createdAt"))),
+			"source":   strings.TrimSpace(firstNonEmptyString(row.Source, row.Exchange)),
+			"dateText": strings.TrimSpace(firstNonEmptyString(sfStringPtr(row.Date), row.EventTime, row.DisplayDate)),
 		}
 		if card["source"] == "" {
 			card["source"] = "MarketLens"
@@ -353,7 +353,7 @@ func sfBuildAnnouncementCards(ctx context.Context, symbol string) []map[string]a
 		}
 		all = append(all, card)
 
-		rowSymbol := strings.ToUpper(strings.TrimSpace(sfStringAny(sfMapGet(row, "symbol"))))
+		rowSymbol := strings.ToUpper(strings.TrimSpace(row.Symbol))
 		if rowSymbol == normalized || (normalized != "" && strings.Contains(strings.ToUpper(title), normalized)) {
 			preferred = append(preferred, card)
 		}
@@ -653,6 +653,13 @@ func firstNonEmptyString(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func sfStringPtr(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }
 
 func isCompanyFundamentalsNotFound(err error) bool {

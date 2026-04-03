@@ -185,7 +185,9 @@ export function subscribeJsonSocket<T = unknown>(
 
   if (typeof window !== "undefined") {
     window.addEventListener("online", onOnline);
-    window.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
   }
 
   const teardown = () => {
@@ -195,7 +197,9 @@ export function subscribeJsonSocket<T = unknown>(
 
     if (typeof window !== "undefined") {
       window.removeEventListener("online", onOnline);
-      window.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     }
 
     const current = socket;
@@ -221,4 +225,7 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+
+
+
 
