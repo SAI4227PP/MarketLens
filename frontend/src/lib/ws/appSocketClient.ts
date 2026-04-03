@@ -391,24 +391,9 @@ function parseFundamentalsSocketPayload(raw: unknown): Array<Record<string, unkn
 }
 function fundamentalsPath(clientId: string, level?: string, session?: string, wireMode?: "json" | "tv", tab?: string, page?: string, symbols?: string[]): string {
   const query = new URLSearchParams();
-  if (clientId) {
-    query.set("client_id", clientId);
-  }
-  query.set("level", normalizeFundamentalsLevel(level));
-  query.set("session", wireMode === "tv" ? normalizeTVSessionValue(session) : normalizeReferenceSession(session));
-  query.set("type", "reference");
-  if (wireMode === "tv") {
-    query.set("wire", "tv");
-  }
-  if (tab) {
-    query.set("tab", normalizeReferenceTab(tab));
-  }
-  if (page) {
-    query.set("page", normalizeReferencePage(page));
-  }
   query.set("from", buildTVFromQuery(symbols, tab));
   query.set("date", TV_SOCKET_DATE);
-  query.set("auth", "sessionid");
+  query.set("auth", clientId || "sessionid");
   const suffix = query.toString();
   const basePath = "/v1/ws/stocks/websocket";
   return suffix ? `${basePath}?${suffix}` : basePath;

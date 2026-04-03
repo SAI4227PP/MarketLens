@@ -146,7 +146,8 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	rawTab := sfNormalizeTab(rawTabInput)
 	rawLevel := sfNormalizeWSLevel(r.URL.Query().Get("level"))
 	tvWireMode := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("wire")), "tv") ||
-		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("protocol")), "tv")
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("protocol")), "tv") ||
+		strings.Contains(strings.ToLower(strings.TrimSpace(r.URL.Path)), "/websocket")
 	fromSymbol, fromTab := sfParseTVFromQuery(r.URL.Query().Get("from"))
 	if rawSymbol == "" && fromSymbol != "" {
 		rawSymbol = fromSymbol
@@ -159,7 +160,11 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if tvWireMode {
 		rawSession = sfNormalizeTVMultiplexerSession(rawSession, defaultSession)
 	}
-	rawStreamType := sfNormalizeSessionType(r.URL.Query().Get("type"), rawSession)
+	rawType := strings.TrimSpace(r.URL.Query().Get("type"))
+	rawStreamType := sfNormalizeSessionType(rawType, rawSession)
+	if rawType == "" {
+		rawStreamType = "reference"
+	}
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	if clientID == "" {
 		clientID = strings.TrimSpace(r.URL.Query().Get("auth"))
@@ -3217,6 +3222,8 @@ func sfFloatAny(v any) any {
 	}
 	return nil
 }
+
+
 
 
 
