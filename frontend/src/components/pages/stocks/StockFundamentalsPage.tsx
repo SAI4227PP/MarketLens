@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import type { SearchSymbolResult } from "@/lib/types/api";
-import { subscribeJsonSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
+import { subscribeStockFundamentalsSocket, type AppSocketState } from "@/lib/ws/appSocketClient";
 import { asRecord, formatMetric } from "@/components/pages/stocks/fundamentals/format";
 import { FinancialsTabView } from "@/components/pages/stocks/fundamentals/FinancialsTabView";
 
@@ -420,37 +420,20 @@ function formatCompactNumber(value: number | null, unit?: string): string {
   if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M${unit ? ` ${unit}` : ""}`;
   return `${value.toLocaleString("en-IN")}${unit ? ` ${unit}` : ""}`;
 }
-function logoUrl(symbol: string, theme: "light" | "dark", instrument_id: string): string {
+function logoUrl(symbol: string, instrument_id: string): string {
   const encodedId = encodeURIComponent(instrument_id.trim());
   const encodedSym = encodeURIComponent(symbol.trim().toUpperCase());
-  return `https://logo.trackeatfit.me/${encodedId}/${encodedSym}_${theme}.webp`;
+  if (!encodedId || !encodedSym) return "";
+  return `https://logo.trackeatfit.me/${encodedId}/${encodedSym}.svg`;
 }
 
-function SymbolLogo({ symbol, theme, size = 48, instrument_id }: { symbol: string; theme: "light" | "dark"; size?: number; instrument_id: string }) {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [symbol, theme, instrument_id]);
-
-  if (failed) {
-    return (
-      <span
-        className="inline-flex items-center justify-center rounded-full bg-(--panel-soft) font-semibold text-(--text)"
-        style={{ width: size, height: size, fontSize: size <= 36 ? "0.68rem" : "0.86rem" }}
-      >
-        {symbol.slice(0, 2).toUpperCase()}
-      </span>
-    );
-  }
-
+function SymbolLogo({ symbol, size = 48, instrument_id }: { symbol: string; size?: number; instrument_id: string }) {
   return (
     <img
-      src={logoUrl(symbol, theme, instrument_id)}
+      src={logoUrl(symbol, instrument_id)}
       alt={`${symbol} logo`}
       style={{ width: size, height: size }}
       className="rounded-full object-cover"
-      onError={() => setFailed(true)}
     />
   );
 }
@@ -458,6 +441,7 @@ function SymbolLogo({ symbol, theme, size = 48, instrument_id }: { symbol: strin
 export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }: StockFundamentalsPageProps) {
   const { theme } = useTheme();
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const fundamentalsClientIdRef = useRef("");
   const [profile, setProfile] = useState<unknown>(null);
   const [financials, setFinancials] = useState<Record<string, unknown>[]>([]);
   const [ratios, setRatios] = useState<Record<string, unknown>[]>([]);
@@ -475,6 +459,24 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
   const [range, setRange] = useState<ChartRange>("1D");
   const activeTabKey = useMemo(() => normalizeStockTab(activeTab), [activeTab]);
 
+  useEffect(() => {
+    if (fundamentalsClientIdRef.current) return;
+    if (typeof window === "undefined") return;
+
+    const key = "ml_stock_fundamentals_ws_client_id";
+    const existing = String(window.sessionStorage.getItem(key) ?? "").trim();
+    if (existing) {
+      fundamentalsClientIdRef.current = existing;
+      return;
+    }
+
+    const generated = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `sf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    fundamentalsClientIdRef.current = generated;
+    window.sessionStorage.setItem(key, generated);
+  }, []);
   useEffect(() => {
     setShowProductsDropdown(false);
   }, [symbol]);
@@ -507,25 +509,19 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     setRelatedBy("");
     setRelatedValue("");
 
-    const query = new URLSearchParams();
-    query.set("symbol", normalized);
-    query.set("tab", activeTabKey);
-    if (typeof window !== "undefined") {
-      const fromPath = String(window.location.pathname ?? "").trim();
-      if (fromPath) query.set("from", fromPath);
-    }
-    if ((initialInstrumentId ?? "").trim()) {
-      query.set("instrument_id", (initialInstrumentId ?? "").trim());
-    }
-
     const normalizeSocketStateError = (state: AppSocketState) => {
       if (state === "error") {
         setError((prev) => prev || "Fundamentals websocket connection failed.");
       }
     };
 
-    const unsubscribe = subscribeJsonSocket<{ type?: string; data?: unknown }>(
-      `/v1/ws/stocks/fundamentals?${query.toString()}`,
+    const unsubscribe = subscribeStockFundamentalsSocket<{ type?: string; data?: unknown }>(
+      {
+        symbol: normalized,
+        tab: activeTabKey,
+        instrumentId: (initialInstrumentId ?? "").trim(),
+        clientId: fundamentalsClientIdRef.current
+      },
       {
         onState: normalizeSocketStateError,
         onMessage: (message) => {
@@ -607,6 +603,17 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
   const ticker = pickString(profileRow, ["ticker", "symbol"]) || pickString(profileInfo, ["ticker", "symbol"]) || pickString(companyProfile, ["symbol"]) || symbol.toUpperCase();
   const exchange = pickString(profileRow, ["exchange"]) || pickString(profileInfo, ["exchange"]) || "NSE";
   const selectedProduct = exchangeProducts.find((item) => item.instrumentId === resolvedInstrumentId) ?? null;
+  const instrumentIdFromProfile =
+    pickString(profileRow, ["instrument_id", "_id"]) ||
+    pickString(profileInfo, ["instrument_id", "_id"]) ||
+    pickString(companyProfile, ["instrument_id", "_id", "isin"]) ||
+    pickString(profileRec, ["instrument_id", "_id"]);
+  const displayInstrumentId = (
+    resolvedInstrumentId ||
+    (initialInstrumentId ?? "").trim() ||
+    selectedProduct?.instrumentId ||
+    instrumentIdFromProfile
+  ).trim();
   const displayExchange = selectedProduct?.exchange || exchange;
   const stocksCount = exchangeProducts.length;
   const futuresCount = exchangeProducts.filter((item) => /(fut|future)/i.test(item.symbol) || /(fut|future)/i.test(item.exchange)).length;
@@ -832,7 +839,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
   const badgeClasses = absChange >= 0 ? "text-[#009f8f]" : "text-[#d14d60]";
   const chartStroke = absChange >= 0 ? "#009f8f" : "#d14d60";
   const encodedSymbol = encodeURIComponent(symbol);
-  const activeInstrumentIdForLinks = (resolvedInstrumentId || (initialInstrumentId ?? "").trim());
+  const activeInstrumentIdForLinks = displayInstrumentId;
   const isDark = theme === "dark";
   const productToggleClass = isDark
     ? "inline-flex items-center gap-2 rounded-md border border-(--border) bg-[#141f32] px-3 py-1.5 text-(--text) hover:bg-[#1a2940]"
@@ -864,7 +871,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
             {pickString(profileInfo, ["logo"]) ? (
               <img src={pickString(profileInfo, ["logo"])} alt={`${ticker} logo`} className="h-20 w-20 rounded-full object-cover ring-1 ring-(--border)" />
             ) : (
-              <SymbolLogo symbol={ticker} theme={theme} size={80} instrument_id={resolvedInstrumentId || initialInstrumentId || ""} />
+              <SymbolLogo symbol={ticker} size={80} instrument_id={displayInstrumentId} />
             )}
             <div>
               <h1 className="font-['Space_Grotesk',sans-serif] text-[1.95rem] leading-[1.15] text-(--text)">{name}</h1>
@@ -1133,7 +1140,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
               return (
                 <div key={`${peer.symbol}-${peer.instrumentId || "fallback"}`} className="min-w-[220px] rounded-xl border border-(--border) bg-(--panel-soft) p-3">
                   <div className="flex items-start gap-2.5">
-                    <SymbolLogo symbol={peer.symbol} theme={theme} size={30} instrument_id={peer.instrumentId || ""} />
+                    <SymbolLogo symbol={peer.symbol} size={30} instrument_id={peer.instrumentId || ""} />
                     <div>
                       <div className="text-[0.82rem] font-semibold text-(--text)">{peer.symbol}</div>
                       <div className="line-clamp-1 text-[0.72rem] text-(--text-muted)">{peer.name}</div>
@@ -1312,12 +1319,6 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
-
-
-
-
-
-
 
 
 

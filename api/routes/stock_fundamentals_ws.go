@@ -2,12 +2,15 @@ package routes
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	searchengine "marketlens/data/engines/search"
@@ -19,6 +22,7 @@ const (
 	stockFundamentalsDefaultPageLimit = 100
 	stockFundamentalsMaxPages         = 100
 	stockFundamentalsDefaultTab       = "overview"
+	stockFundamentalsRelatedLimit     = 12
 )
 
 var stockFundamentalsAllowedTabs = map[string]struct{}{
@@ -35,6 +39,23 @@ var stockFundamentalsAllowedTabs = map[string]struct{}{
 	"etfs":       {},
 }
 
+var stockFundamentalsClientSockets sync.Map
+
+type stockFundamentalsClientMessage struct {
+	Action         string `json:"action"`
+	SubscriptionID string `json:"subscription_id"`
+	Symbol         string `json:"symbol"`
+	InstrumentID   string `json:"instrument_id"`
+	Tab            string `json:"tab"`
+}
+
+type stockFundamentalsSubscription struct {
+	SubscriptionID string
+	Symbol         string
+	InstrumentID   string
+	Tab            string
+}
+
 func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if !methodRequired(w, r, http.MethodGet) {
 		return
@@ -43,7 +64,8 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	rawSymbol := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("symbol")))
 	rawInstrumentID := strings.TrimSpace(r.URL.Query().Get("instrument_id"))
 	rawTab := sfNormalizeTab(r.URL.Query().Get("tab"))
-	if rawSymbol == "" && rawInstrumentID == "" {
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	if rawSymbol == "" && rawInstrumentID == "" && clientID == "" {
 		writeError(w, http.StatusBadRequest, "symbol or instrument_id is required")
 		return
 	}
@@ -52,37 +74,177 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	log.Printf("fundamentals ws open client_id=%q symbol=%q instrument_id=%q tab=%q", clientID, rawSymbol, rawInstrumentID, rawTab)
+	releaseClientSocket := sfRegisterFundamentalsClientSocket(clientID, conn)
+	defer releaseClientSocket()
 	defer func() {
+		log.Printf("fundamentals ws close client_id=%q", clientID)
 		_ = conn.Close(websocket.StatusNormalClosure, "closed")
 	}()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	startMarketWSReadPump(ctx, cancel, conn)
 	startMarketWSHeartbeat(ctx, conn)
 
-	_ = writeJSONWithTimeout(ctx, conn, map[string]any{
-		"type": "stockfundamental_loading",
-		"data": map[string]any{"symbol": rawSymbol, "tab": rawTab},
-	})
+	writeMu := &sync.Mutex{}
+	subscriptions := map[string]stockFundamentalsSubscription{}
 
-	snapshot, snapErr := loadStockFundamentalsSnapshot(ctx, rawSymbol, rawInstrumentID, rawTab)
-	if snapErr != nil {
-		_ = writeJSONWithTimeout(ctx, conn, map[string]any{
-			"type": "stockfundamental_error",
-			"data": map[string]any{"message": snapErr.Error(), "symbol": rawSymbol, "tab": rawTab},
+	sendPayload := func(payload map[string]any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeJSONWithTimeout(ctx, conn, payload)
+	}
+
+	sendForSubscription := func(sub stockFundamentalsSubscription) error {
+		loadingData := map[string]any{
+			"symbol": sub.Symbol,
+			"tab":    sfNormalizeTab(sub.Tab),
+		}
+		if sub.SubscriptionID != "" {
+			loadingData["subscription_id"] = sub.SubscriptionID
+		}
+		if err := sendPayload(map[string]any{
+			"type": "stockfundamental_loading",
+			"data": loadingData,
+		}); err != nil {
+			return err
+		}
+
+		snapshot, snapErr := loadStockFundamentalsSnapshot(ctx, sub.Symbol, sub.InstrumentID, sub.Tab)
+		if snapErr != nil {
+			errData := map[string]any{
+				"message": snapErr.Error(),
+				"symbol":  sub.Symbol,
+				"tab":     sfNormalizeTab(sub.Tab),
+			}
+			if sub.SubscriptionID != "" {
+				errData["subscription_id"] = sub.SubscriptionID
+			}
+			return sendPayload(map[string]any{
+				"type": "stockfundamental_error",
+				"data": errData,
+			})
+		}
+
+		if sub.SubscriptionID != "" {
+			snapshot["subscription_id"] = sub.SubscriptionID
+		}
+		return sendPayload(map[string]any{
+			"type": "stockfundamental_snapshot",
+			"data": snapshot,
 		})
-		return
 	}
 
-	if err := writeJSONWithTimeout(ctx, conn, map[string]any{
-		"type": "stockfundamental_snapshot",
-		"data": snapshot,
-	}); err != nil {
-		return
+	if rawSymbol != "" || rawInstrumentID != "" {
+		initial := stockFundamentalsSubscription{
+			SubscriptionID: "initial",
+			Symbol:         rawSymbol,
+			InstrumentID:   rawInstrumentID,
+			Tab:            rawTab,
+		}
+		subscriptions[initial.SubscriptionID] = initial
+		log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q symbol=%q instrument_id=%q tab=%q", clientID, initial.SubscriptionID, initial.Symbol, initial.InstrumentID, initial.Tab)
+		if err := sendForSubscription(initial); err != nil {
+			log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, initial.SubscriptionID, err)
+			return
+		}
 	}
 
-	<-ctx.Done()
+	for {
+		_, msgBytes, readErr := conn.Read(ctx)
+		if readErr != nil {
+			log.Printf("fundamentals ws read closed client_id=%q err=%v", clientID, readErr)
+			return
+		}
+		raw := strings.TrimSpace(string(msgBytes))
+		if raw == "" {
+			continue
+		}
+
+		var msg stockFundamentalsClientMessage
+		if err := json.Unmarshal(msgBytes, &msg); err != nil {
+			_ = sendPayload(map[string]any{
+				"type": "stockfundamental_error",
+				"data": map[string]any{"message": "invalid websocket message payload"},
+			})
+			continue
+		}
+
+		action := strings.ToLower(strings.TrimSpace(msg.Action))
+		subID := strings.TrimSpace(msg.SubscriptionID)
+		if subID == "" {
+			subID = "default"
+		}
+
+		switch action {
+		case "subscribe":
+			sub := stockFundamentalsSubscription{
+				SubscriptionID: subID,
+				Symbol:         strings.ToUpper(strings.TrimSpace(msg.Symbol)),
+				InstrumentID:   strings.TrimSpace(msg.InstrumentID),
+				Tab:            sfNormalizeTab(msg.Tab),
+			}
+			if sub.Symbol == "" && sub.InstrumentID == "" {
+				_ = sendPayload(map[string]any{
+					"type": "stockfundamental_error",
+					"data": map[string]any{
+						"subscription_id": subID,
+						"message":         "symbol or instrument_id is required for subscribe",
+					},
+				})
+				continue
+			}
+			subscriptions[subID] = sub
+			log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q symbol=%q instrument_id=%q tab=%q", clientID, subID, sub.Symbol, sub.InstrumentID, sub.Tab)
+			if err := sendForSubscription(sub); err != nil {
+				log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, subID, err)
+				return
+			}
+		case "unsubscribe":
+			delete(subscriptions, subID)
+			log.Printf("fundamentals ws unsubscribe client_id=%q subscription_id=%q", clientID, subID)
+			_ = sendPayload(map[string]any{
+				"type": "stockfundamental_unsubscribed",
+				"data": map[string]any{"subscription_id": subID},
+			})
+		case "ping":
+			_ = sendPayload(map[string]any{
+				"type": "stockfundamental_pong",
+				"data": map[string]any{"subscription_id": subID},
+			})
+		default:
+			_ = sendPayload(map[string]any{
+				"type": "stockfundamental_error",
+				"data": map[string]any{
+					"subscription_id": subID,
+					"message":         "unsupported action",
+				},
+			})
+		}
+	}
+}
+
+func sfRegisterFundamentalsClientSocket(clientID string, conn *websocket.Conn) func() {
+	if strings.TrimSpace(clientID) == "" || conn == nil {
+		return func() {}
+	}
+
+	if existing, ok := stockFundamentalsClientSockets.Load(clientID); ok {
+		if prev, ok := existing.(*websocket.Conn); ok && prev != nil && prev != conn {
+			_ = prev.Close(websocket.StatusPolicyViolation, "superseded by newer fundamentals connection")
+		}
+	}
+	stockFundamentalsClientSockets.Store(clientID, conn)
+
+	return func() {
+		current, ok := stockFundamentalsClientSockets.Load(clientID)
+		if !ok {
+			return
+		}
+		if active, ok := current.(*websocket.Conn); ok && active == conn {
+			stockFundamentalsClientSockets.Delete(clientID)
+		}
+	}
 }
 
 func loadStockFundamentalsSnapshot(ctx context.Context, symbol, instrumentID, tab string) (map[string]any, error) {
@@ -204,12 +366,26 @@ func loadStockFundamentalsSnapshot(ctx context.Context, symbol, instrumentID, ta
 	relatedStocks, relatedBy, relatedValue := sfBuildRelatedStocks(ctx, searchEngine, resolvedInstrumentID, normalizedSymbol)
 	newsItems := sfBuildAnnouncementCards(ctx, normalizedSymbol)
 	exchangeProducts := sfBuildExchangeProducts(profile, searchRows, resolvedInstrumentID, normalizedSymbol)
+	overviewFundamentals := sfBuildOverviewFundamentals(
+		normalizedSymbol,
+		resolvedInstrumentID,
+		profile,
+		instrumentPrice,
+		financials,
+		ratios,
+		earnings,
+		relatedStocks,
+		newsItems,
+		relatedBy,
+		relatedValue,
+	)
 
 	return map[string]any{
 		"symbol":            normalizedSymbol,
 		"tab":               normalizedTab,
 		"instrument_id":     resolvedInstrumentID,
 		"profile":           profile,
+		"overview":          overviewFundamentals,
 		"financials":        financials,
 		"ratios":            ratios,
 		"earnings":          earnings,
@@ -409,7 +585,7 @@ func sfBuildInstrumentPrice(ctx context.Context, engine *searchengine.SearchEngi
 func sfBuildRelatedStocks(ctx context.Context, engine *searchengine.SearchEngine, instrumentID, symbol string) ([]map[string]any, string, string) {
 	filter := searchengine.RelatedStocksFilter{
 		InstrumentID: strings.TrimSpace(instrumentID),
-		Limit:        8,
+		Limit:        stockFundamentalsRelatedLimit,
 		ActiveOnly:   true,
 	}
 	payload, err := engine.RelatedStocks(ctx, filter)
@@ -429,20 +605,156 @@ func sfBuildRelatedStocks(ctx context.Context, engine *searchengine.SearchEngine
 			continue
 		}
 		price := sfAsMap(sfMapGet(row, "price"))
+		instrumentID := strings.TrimSpace(sfStringAny(sfMapGet(row, "instrument_id")))
+		market := strings.TrimSpace(sfStringAny(sfMapGet(row, "market")))
+		country := strings.TrimSpace(sfStringAny(sfMapGet(row, "country")))
+		isin := strings.TrimSpace(sfStringAny(sfMapGet(row, "isin")))
+		sector := strings.TrimSpace(sfStringAny(sfMapGet(row, "sector")))
+		industry := strings.TrimSpace(sfStringAny(sfMapGet(row, "industry")))
+		basicIndustry := strings.TrimSpace(sfStringAny(sfMapGet(row, "basic_industry")))
+		marketCap := sfFloatAny(sfMapGet(row, "market_cap"))
+		marketCapBucket := strings.TrimSpace(sfStringAny(sfMapGet(row, "market_cap_bucket")))
+		updatedAt := strings.TrimSpace(sfStringAny(sfMapGet(row, "updated_at")))
+		value := sfFloatAny(firstNonEmptyAnyMap(price, "value", "last_price", "price"))
+		changeAbs := sfFloatAny(firstNonEmptyAnyMap(price, "change", "change_abs", "delta"))
+		changePct := sfFloatAny(firstNonEmptyAnyMap(price, "change_pct", "pct", "percent_change"))
+
 		cards = append(cards, map[string]any{
-			"instrumentId": strings.TrimSpace(sfStringAny(sfMapGet(row, "instrument_id"))),
-			"symbol":       rowSymbol,
-			"name":         strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "name", "symbol"))),
-			"exchange":     strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "exchange", "market"))),
-			"value":        sfFloatAny(firstNonEmptyAnyMap(price, "value", "last_price", "price")),
-			"changePct":    sfFloatAny(firstNonEmptyAnyMap(price, "change_pct", "pct", "percent_change")),
+			"instrument_id":      instrumentID,
+			"instrumentId":       instrumentID,
+			"symbol":             rowSymbol,
+			"name":               strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "name", "symbol"))),
+			"exchange":           strings.TrimSpace(sfStringAny(firstNonEmptyAnyMap(row, "exchange", "market"))),
+			"market":             market,
+			"country":            country,
+			"isin":               isin,
+			"sector":             sector,
+			"industry":           industry,
+			"basic_industry":     basicIndustry,
+			"market_cap":         marketCap,
+			"market_cap_bucket":  marketCapBucket,
+			"updated_at":         updatedAt,
+			"value":              value,
+			"change":             changeAbs,
+			"changePct":          changePct,
+			"price": map[string]any{
+				"value":      value,
+				"change":     changeAbs,
+				"change_pct": changePct,
+			},
 		})
-		if len(cards) >= 8 {
+		if len(cards) >= stockFundamentalsRelatedLimit {
 			break
 		}
 	}
 
 	return cards, relatedBy, relatedValue
+}
+
+func sfFirstRow(rows []map[string]any) map[string]any {
+	if len(rows) == 0 {
+		return nil
+	}
+	return rows[0]
+}
+
+func sfBuildOverviewFundamentals(
+	symbol string,
+	instrumentID string,
+	profile map[string]any,
+	instrumentPrice map[string]any,
+	financials []map[string]any,
+	ratios []map[string]any,
+	earnings []map[string]any,
+	relatedStocks []map[string]any,
+	newsItems []map[string]any,
+	relatedBy string,
+	relatedValue string,
+) map[string]any {
+	profileRecord := sfAsMap(sfMapGet(profile, "record"))
+	profileInfo := sfAsMap(sfMapGet(profile, "profile"))
+	companyProfile := sfAsMap(sfMapGet(profile, "company_profile"))
+	classification := sfAsMap(sfMapGet(profile, "classification"))
+	keyStats := sfAsMap(sfMapGet(profile, "key_stats"))
+	price := sfAsMap(sfMapGet(instrumentPrice, "price"))
+
+	name := strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(profileRecord, "name")),
+		sfStringAny(sfMapGet(profileInfo, "name")),
+		sfStringAny(sfMapGet(companyProfile, "name")),
+		symbol,
+	))
+	exchange := strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(profileRecord, "exchange")),
+		sfStringAny(sfMapGet(profileInfo, "exchange")),
+		sfStringAny(sfMapGet(instrumentPrice, "exchange")),
+	))
+	isin := strings.TrimSpace(firstNonEmptyString(
+		sfStringAny(sfMapGet(profileRecord, "isin")),
+		sfStringAny(sfMapGet(profileInfo, "isin")),
+		sfStringAny(sfMapGet(companyProfile, "isin")),
+		sfStringAny(sfMapGet(profile, "isin")),
+	))
+
+	latestEarning := sfFirstRow(earnings)
+	latestRatio := sfFirstRow(ratios)
+	latestFinancial := sfFirstRow(financials)
+	latestRatioMetric := sfAsMap(firstNonEmptyAnyMap(latestRatio, "metric", "metrics"))
+
+	return map[string]any{
+		"instrument_id": instrumentID,
+		"symbol":        strings.ToUpper(strings.TrimSpace(symbol)),
+		"name":          name,
+		"exchange":      strings.ToUpper(exchange),
+		"isin":          isin,
+		"price": map[string]any{
+			"last_price": sfFloatAny(firstNonEmptyAnyMap(price, "value", "last_price", "price", "close")),
+			"change_abs": sfFloatAny(firstNonEmptyAnyMap(price, "change", "change_abs", "delta")),
+			"change_pct": sfFloatAny(firstNonEmptyAnyMap(price, "change_pct", "pct", "percent_change")),
+			"prev_close": sfFloatAny(firstNonEmptyAnyMap(price, "prev", "previous_close", "prev_close")),
+			"as_of":      sfMapGet(instrumentPrice, "as_of"),
+			"as_of_text": sfMapGet(instrumentPrice, "as_of_text"),
+		},
+		"upcoming_earnings": map[string]any{
+			"period":           firstNonEmptyAnyMap(latestEarning, "period", "fiscalPeriod", "quarter", "fiscalQuarter"),
+			"eps_actual":       firstNonEmptyAnyMap(latestEarning, "actual_eps", "epsActual", "actualEPS", "eps"),
+			"eps_estimate":     firstNonEmptyAnyMap(latestEarning, "estimate_eps", "epsEstimate", "estimateEPS", "eps_estimate"),
+			"surprise":         firstNonEmptyAnyMap(latestEarning, "surprise"),
+			"surprise_percent": firstNonEmptyAnyMap(latestEarning, "surprise_percent"),
+			"updated_at":       firstNonEmptyAnyMap(latestEarning, "updated_at"),
+			"report_date":      firstNonEmptyAnyMap(latestEarning, "reportDate", "report_date", "date"),
+		},
+		"key_stats": latestRatioMetricOrDefault(latestRatioMetric, keyStats),
+		"financials_latest": map[string]any{
+			"report_date":      firstNonEmptyAnyMap(latestFinancial, "report_date"),
+			"period":           firstNonEmptyAnyMap(latestFinancial, "period"),
+			"year":             firstNonEmptyAnyMap(latestFinancial, "year"),
+			"quarter":          firstNonEmptyAnyMap(latestFinancial, "quarter"),
+			"income_statement": firstNonEmptyAnyMap(latestFinancial, "income_statement"),
+			"balance_sheet":    firstNonEmptyAnyMap(latestFinancial, "balance_sheet"),
+			"cash_flow":        firstNonEmptyAnyMap(latestFinancial, "cash_flow"),
+			"updated_at":       firstNonEmptyAnyMap(latestFinancial, "updated_at"),
+		},
+		"about": map[string]any{
+			"business_summary": firstNonEmptyAnyMap(profile, "business_summary"),
+			"classification":   classification,
+			"company_profile":  companyProfile,
+		},
+		"related_by":    relatedBy,
+		"related_value": relatedValue,
+		"related_stocks": relatedStocks,
+		"news_items":     newsItems,
+	}
+}
+
+func latestRatioMetricOrDefault(metric map[string]any, fallback map[string]any) map[string]any {
+	if len(metric) > 0 {
+		return metric
+	}
+	if len(fallback) > 0 {
+		return fallback
+	}
+	return map[string]any{}
 }
 
 func sfBuildExchangeProducts(profile map[string]any, searchRows []map[string]any, instrumentID, symbol string) []map[string]any {

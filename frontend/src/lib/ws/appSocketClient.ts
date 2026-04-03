@@ -13,6 +13,13 @@ type AppSocketOptions = {
   staleMs?: number;
 };
 
+type FundamentalsSubscribeRequest = {
+  symbol: string;
+  tab: string;
+  instrumentId?: string;
+  clientId?: string;
+};
+
 function deriveWsBase(): string {
   const explicitWs = process.env.NEXT_PUBLIC_WS_BASE_URL?.trim();
   if (explicitWs) {
@@ -39,6 +46,173 @@ function deriveWsBase(): string {
 
 const WS_BASE = deriveWsBase();
 let activeAppSocketTeardown: (() => void) | null = null;
+
+let fundamentalsSocket: WebSocket | null = null;
+let fundamentalsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let fundamentalsReconnectAttempt = 0;
+let fundamentalsCurrent:
+  | {
+      id: string;
+      request: FundamentalsSubscribeRequest;
+      handlers: AppSocketHandlers<unknown>;
+      activePath: string;
+    }
+  | null = null;
+
+function randomSubId(): string {
+  return `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function fundamentalsPath(clientId: string): string {
+  const query = new URLSearchParams();
+  if (clientId) {
+    query.set("client_id", clientId);
+  }
+  const suffix = query.toString();
+  return suffix ? `/v1/ws/stocks/fundamentals?${suffix}` : "/v1/ws/stocks/fundamentals";
+}
+
+function sendFundamentals(payload: Record<string, unknown>) {
+  if (!fundamentalsSocket || fundamentalsSocket.readyState !== WebSocket.OPEN) return;
+  try {
+    fundamentalsSocket.send(JSON.stringify(payload));
+  } catch {
+    // Ignore transient send failures.
+  }
+}
+
+function clearFundamentalsReconnect() {
+  if (!fundamentalsReconnectTimer) return;
+  clearTimeout(fundamentalsReconnectTimer);
+  fundamentalsReconnectTimer = null;
+}
+
+function scheduleFundamentalsReconnect() {
+  if (fundamentalsReconnectTimer || !fundamentalsCurrent) return;
+  const baseDelay = 1000;
+  const maxDelay = 30000;
+  const delay = Math.min(maxDelay, baseDelay * Math.pow(2, fundamentalsReconnectAttempt));
+  fundamentalsReconnectTimer = setTimeout(() => {
+    fundamentalsReconnectTimer = null;
+    fundamentalsReconnectAttempt += 1;
+    ensureFundamentalsSocket();
+  }, delay);
+}
+
+function ensureFundamentalsSocket() {
+  if (!fundamentalsCurrent) return;
+  if (fundamentalsSocket && (fundamentalsSocket.readyState === WebSocket.OPEN || fundamentalsSocket.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  const path = fundamentalsCurrent.activePath;
+  fundamentalsCurrent.handlers.onState?.("connecting");
+
+  try {
+    fundamentalsSocket = new WebSocket(`${WS_BASE}${path}`);
+  } catch {
+    fundamentalsCurrent.handlers.onState?.("error");
+    scheduleFundamentalsReconnect();
+    return;
+  }
+
+  const active = fundamentalsSocket;
+
+  active.onopen = () => {
+    if (!fundamentalsCurrent || fundamentalsSocket !== active) return;
+    fundamentalsReconnectAttempt = 0;
+    fundamentalsCurrent.handlers.onState?.("open");
+    sendFundamentals({
+      action: "subscribe",
+      subscription_id: fundamentalsCurrent.id,
+      symbol: fundamentalsCurrent.request.symbol,
+      instrument_id: fundamentalsCurrent.request.instrumentId ?? "",
+      tab: fundamentalsCurrent.request.tab
+    });
+  };
+
+  active.onmessage = (event) => {
+    if (!fundamentalsCurrent || fundamentalsSocket !== active) return;
+    try {
+      const parsed = JSON.parse(String(event.data)) as { data?: { subscription_id?: string } };
+      const subId = String(parsed?.data?.subscription_id ?? "").trim();
+      if (subId && subId !== fundamentalsCurrent.id) return;
+      fundamentalsCurrent.handlers.onMessage(parsed);
+    } catch {
+      // Ignore malformed payloads.
+    }
+  };
+
+  active.onerror = () => {
+    if (!fundamentalsCurrent || fundamentalsSocket !== active) return;
+    fundamentalsCurrent.handlers.onState?.("error");
+  };
+
+  active.onclose = () => {
+    if (fundamentalsSocket === active) {
+      fundamentalsSocket = null;
+    }
+    if (!fundamentalsCurrent) return;
+    fundamentalsCurrent.handlers.onState?.("closed");
+    scheduleFundamentalsReconnect();
+  };
+}
+
+export function subscribeStockFundamentalsSocket<T = unknown>(
+  request: FundamentalsSubscribeRequest,
+  handlers: AppSocketHandlers<T>
+): () => void {
+  const normalized: FundamentalsSubscribeRequest = {
+    symbol: String(request.symbol ?? "").trim().toUpperCase(),
+    tab: String(request.tab ?? "").trim().toLowerCase(),
+    instrumentId: String(request.instrumentId ?? "").trim(),
+    clientId: String(request.clientId ?? "").trim()
+  };
+
+  const next = {
+    id: randomSubId(),
+    request: normalized,
+    handlers: handlers as AppSocketHandlers<unknown>,
+    activePath: fundamentalsPath(normalized.clientId ?? "")
+  };
+
+  const previous = fundamentalsCurrent;
+  fundamentalsCurrent = next;
+
+  const mustReconnect = Boolean(
+    fundamentalsSocket &&
+      (fundamentalsSocket.readyState === WebSocket.OPEN || fundamentalsSocket.readyState === WebSocket.CONNECTING) &&
+      previous &&
+      previous.activePath !== next.activePath
+  );
+
+  if (mustReconnect) {
+    const old = fundamentalsSocket;
+    fundamentalsSocket = null;
+    old?.close();
+  }
+
+  clearFundamentalsReconnect();
+  ensureFundamentalsSocket();
+
+  if (previous && fundamentalsSocket && fundamentalsSocket.readyState === WebSocket.OPEN) {
+    sendFundamentals({ action: "unsubscribe", subscription_id: previous.id });
+    sendFundamentals({
+      action: "subscribe",
+      subscription_id: next.id,
+      symbol: next.request.symbol,
+      instrument_id: next.request.instrumentId ?? "",
+      tab: next.request.tab
+    });
+  }
+
+  return () => {
+    if (!fundamentalsCurrent || fundamentalsCurrent.id !== next.id) return;
+    sendFundamentals({ action: "unsubscribe", subscription_id: next.id });
+    fundamentalsCurrent = null;
+    clearFundamentalsReconnect();
+  };
+}
 
 export function subscribeJsonSocket<T = unknown>(
   path: string,
@@ -92,12 +266,6 @@ export function subscribeJsonSocket<T = unknown>(
 
   const scheduleReconnect = () => {
     if (disposed || reconnectTimer) return;
-
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      waitingForOnline = true;
-      return;
-    }
-
     const exponential = Math.min(maxReconnectMs, reconnectMs * Math.pow(2, reconnectAttempt));
     const jitter = Math.floor(Math.random() * Math.min(500, Math.floor(exponential * 0.25)));
     const delay = exponential + jitter;
@@ -131,7 +299,6 @@ export function subscribeJsonSocket<T = unknown>(
     active.onopen = () => {
       if (disposed || socket !== active) return;
       reconnectAttempt = 0;
-      waitingForOnline = false;
       armStaleTimer();
       handlers.onState?.("open");
     };
@@ -164,43 +331,10 @@ export function subscribeJsonSocket<T = unknown>(
 
   connect();
 
-  const onOnline = () => {
-    if (disposed) return;
-    waitingForOnline = false;
-    clearReconnect();
-    connect();
-  };
-
-  const onVisibilityChange = () => {
-    if (disposed) return;
-    if (typeof document === "undefined") return;
-    if (document.visibilityState === "visible") {
-      armStaleTimer();
-      if (!socket || socket.readyState === WebSocket.CLOSED) {
-        clearReconnect();
-        connect();
-      }
-    }
-  };
-
-  if (typeof window !== "undefined") {
-    window.addEventListener("online", onOnline);
-  }
-  if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibilityChange);
-  }
-
   const teardown = () => {
     disposed = true;
     clearReconnect();
     clearStaleTimer();
-
-    if (typeof window !== "undefined") {
-      window.removeEventListener("online", onOnline);
-    }
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    }
 
     const current = socket;
     socket = null;
@@ -225,7 +359,3 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
-
-
-
-
