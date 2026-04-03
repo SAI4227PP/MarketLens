@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +31,11 @@ const (
 	chartStreamsPerWS                 = 25
 	depthSymbolsPerWS                 = 10
 	tradeSymbolsPerWS                 = 50
-	referenceSymbolsPerWS             = 100
+	referenceSymbolsPerWS             = 30
+	referenceSnapshotMaxConcurrency   = 16
+	referenceSnapshotQueueSize        = 512
+	referenceSnapshotTimeout          = 5 * time.Second
+	referenceSnapshotCacheTTL         = 60 * time.Second
 )
 
 // Universal market-data session map:
@@ -68,6 +73,18 @@ var stockFundamentalsAllowedTabs = map[string]struct{}{
 
 var stockFundamentalsClientSockets sync.Map
 var stockFundamentalsSessionSeq int64
+var referenceSnapshotSem = make(chan struct{}, referenceSnapshotMaxConcurrency)
+var referenceSnapshotCache = struct {
+	mu   sync.RWMutex
+	data map[string]sfSnapshotCacheEntry
+}{
+	data: map[string]sfSnapshotCacheEntry{},
+}
+
+type sfSnapshotCacheEntry struct {
+	snapshot  map[string]any
+	expiresAt time.Time
+}
 
 type stockFundamentalsClientMessage struct {
 	Action         string `json:"action"`
@@ -80,6 +97,8 @@ type stockFundamentalsClientMessage struct {
 	Fields         []string `json:"fields"`
 	InstrumentID   string `json:"instrument_id"`
 	Tab            string `json:"tab"`
+	Page           string `json:"page"`
+	Sessions       map[string]string `json:"sessions"`
 	Level          string `json:"level"`
 }
 
@@ -127,15 +146,33 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	startMarketWSHeartbeat(ctx, conn)
 
 	writeMu := &sync.Mutex{}
-	subscriptions := map[string]stockFundamentalsSubscription{}
-	sessionID := sfBuildSessionID(clientID)
+	subsMu := &sync.RWMutex{}
+	activeStateMu := &sync.RWMutex{}
+	subscriptionsBySession := map[string]map[string]stockFundamentalsSubscription{}
+	connectionID := sfBuildConnectionID(clientID)
 	activeLevel := rawLevel
+	activeSession := rawSession
+	activeStreamType := rawStreamType
 	seq := int64(0)
 
 	sendPayload := func(payload map[string]any) error {
-		envelope := sfAttachSessionEnvelope(payload, activeLevel, sessionID, &seq)
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		activeStateMu.RLock()
+		level := activeLevel
+		session := activeSession
+		streamType := activeStreamType
+		activeStateMu.RUnlock()
+		envelope := sfAttachSessionEnvelope(payload, level, session, streamType, connectionID, &seq)
+		return writeJSONWithTimeout(ctx, conn, envelope)
+	}
+	sendPayloadFor := func(payload map[string]any, session, streamType string) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		activeStateMu.RLock()
+		level := activeLevel
+		activeStateMu.RUnlock()
+		envelope := sfAttachSessionEnvelope(payload, level, session, streamType, connectionID, &seq)
 		return writeJSONWithTimeout(ctx, conn, envelope)
 	}
 
@@ -145,53 +182,108 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sendForSubscription := func(sub stockFundamentalsSubscription) error {
+		if !sfSubscriptionStillActive(subscriptionsBySession, subsMu, sub) {
+			return nil
+		}
+		effectiveFields := sfMergeFields(sfFieldsForTab(sub.Tab), sfNormalizeFieldSet(sub.Fields))
 		loadingData := map[string]any{
 			"session": sub.Session,
 			"type":    sub.StreamType,
 			"symbol":  sub.Symbol,
 			"tab":     sfNormalizeTab(sub.Tab),
+			"fields":  effectiveFields,
 		}
 		if sub.SubscriptionID != "" {
 			loadingData["subscription_id"] = sub.SubscriptionID
 		}
-		if len(sub.Fields) > 0 {
-			loadingData["fields"] = append([]string(nil), sub.Fields...)
-		}
-		if err := sendPayload(map[string]any{
-			"type": "stockfundamental_loading",
+		if err := sendPayloadFor(map[string]any{
+			"type": "reference_loading",
 			"data": loadingData,
-		}); err != nil {
+		}, sub.Session, sub.StreamType); err != nil {
 			return err
 		}
 
-		snapshot, snapErr := loadStockFundamentalsSnapshot(ctx, sub.Symbol, sub.InstrumentID, sub.Tab)
+		snapshotCtx, snapshotCancel := context.WithTimeout(ctx, referenceSnapshotTimeout)
+		snapshot, snapErr := loadStockFundamentalsSnapshot(snapshotCtx, sub.Symbol, sub.InstrumentID, sub.Tab)
+		snapshotCancel()
 		if snapErr != nil {
 			errData := map[string]any{
 				"message": snapErr.Error(),
 				"symbol":  sub.Symbol,
 				"tab":     sfNormalizeTab(sub.Tab),
+				"session": sub.Session,
+				"type":    sub.StreamType,
 			}
 			if sub.SubscriptionID != "" {
 				errData["subscription_id"] = sub.SubscriptionID
 			}
-			return sendPayload(map[string]any{
-				"type": "stockfundamental_error",
+			return sendPayloadFor(map[string]any{
+				"type": "reference_error",
 				"data": errData,
-			})
+			}, sub.Session, sub.StreamType)
+		}
+		if !sfSubscriptionStillActive(subscriptionsBySession, subsMu, sub) {
+			return nil
 		}
 
+		projected := sfProjectReferenceSnapshot(snapshot, effectiveFields)
 		if sub.SubscriptionID != "" {
-			snapshot["subscription_id"] = sub.SubscriptionID
+			projected["subscription_id"] = sub.SubscriptionID
 		}
-		snapshot["session"] = sub.Session
-		snapshot["type"] = sub.StreamType
-		if len(sub.Fields) > 0 {
-			snapshot["fields"] = append([]string(nil), sub.Fields...)
+		projected["session"] = sub.Session
+		projected["type"] = sub.StreamType
+		projected["fields"] = effectiveFields
+
+		if err := sendPayloadFor(map[string]any{
+			"type": "reference_snapshot",
+			"data": projected,
+		}, sub.Session, sub.StreamType); err != nil {
+			return err
 		}
-		return sendPayload(map[string]any{
-			"type": "stockfundamental_snapshot",
-			"data": snapshot,
-		})
+		return nil
+	}
+	snapshotQueue := make(chan stockFundamentalsSubscription, referenceSnapshotQueueSize)
+	for workerID := 0; workerID < referenceSnapshotMaxConcurrency; workerID++ {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case subCopy, ok := <-snapshotQueue:
+					if !ok {
+						return
+					}
+					referenceSnapshotSem <- struct{}{}
+					if err := sendForSubscription(subCopy); err != nil {
+						log.Printf(
+							"fundamentals ws snapshot send failed client_id=%q subscription_id=%q session=%q type=%q err=%v",
+							clientID,
+							subCopy.SubscriptionID,
+							subCopy.Session,
+							subCopy.StreamType,
+							err,
+						)
+					}
+					<-referenceSnapshotSem
+				}
+			}
+		}()
+	}
+	dispatchSnapshot := func(sub stockFundamentalsSubscription) {
+		select {
+		case snapshotQueue <- sub:
+		default:
+			_ = sendPayloadFor(map[string]any{
+				"type": "reference_error",
+				"data": map[string]any{
+					"subscription_id": sub.SubscriptionID,
+					"session":         sub.Session,
+					"type":            sub.StreamType,
+					"symbol":          sub.Symbol,
+					"message":         "snapshot queue is full; retry",
+				},
+			}, sub.Session, sub.StreamType)
+		}
 	}
 
 	if rawSymbol != "" || rawInstrumentID != "" {
@@ -203,12 +295,9 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 			InstrumentID:   rawInstrumentID,
 			Tab:            rawTab,
 		}
-		subscriptions[initial.SubscriptionID] = initial
+		sfPutSubscription(subscriptionsBySession, subsMu, initial)
 		log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q symbol=%q instrument_id=%q tab=%q", clientID, initial.SubscriptionID, initial.Symbol, initial.InstrumentID, initial.Tab)
-		if err := sendForSubscription(initial); err != nil {
-			log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, initial.SubscriptionID, err)
-			return
-		}
+		dispatchSnapshot(initial)
 	}
 
 	for {
@@ -225,7 +314,7 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		var msg stockFundamentalsClientMessage
 		if err := json.Unmarshal(msgBytes, &msg); err != nil {
 			_ = sendPayload(map[string]any{
-				"type": "stockfundamental_error",
+				"type": "reference_error",
 				"data": map[string]any{"message": "invalid websocket message payload"},
 			})
 			continue
@@ -243,7 +332,7 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 			subStreamType := sfNormalizeSessionType(msg.Type, subSession)
 			if !sfIsReferenceStreamType(subStreamType) {
 				_ = sendPayload(map[string]any{
-					"type": "stockfundamental_error",
+					"type": "reference_error",
 					"data": map[string]any{
 						"subscription_id": subID,
 						"session":         subSession,
@@ -253,7 +342,14 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 				})
 				continue
 			}
+			activeStateMu.Lock()
+			activeSession = subSession
+			activeStreamType = subStreamType
+			activeStateMu.Unlock()
 			symbols := sfNormalizeSymbolSet(msg.Symbols)
+			if len(symbols) == 0 {
+				symbols = sfNormalizeStreamSymbolSet(msg.Streams)
+			}
 			if len(symbols) == 0 {
 				single := sfNormalizeSymbol(msg.Symbol)
 				if single != "" {
@@ -262,7 +358,7 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(symbols) > referenceSymbolsPerWS {
 				_ = sendPayload(map[string]any{
-					"type": "stockfundamental_error",
+					"type": "reference_error",
 					"data": map[string]any{
 						"subscription_id": subID,
 						"session":         subSession,
@@ -275,7 +371,7 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 			fields := sfNormalizeFieldSet(msg.Fields)
 			if len(symbols) == 0 && strings.TrimSpace(msg.InstrumentID) == "" {
 				_ = sendPayload(map[string]any{
-					"type": "stockfundamental_error",
+					"type": "reference_error",
 					"data": map[string]any{
 						"subscription_id": subID,
 						"session":         subSession,
@@ -295,12 +391,9 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 					Tab:            sfNormalizeTab(msg.Tab),
 					Fields:         fields,
 				}
-				subscriptions[subID] = sub
+				sfPutSubscription(subscriptionsBySession, subsMu, sub)
 				log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q session=%q type=%q symbol=%q instrument_id=%q tab=%q", clientID, subID, sub.Session, sub.StreamType, sub.Symbol, sub.InstrumentID, sub.Tab)
-				if err := sendForSubscription(sub); err != nil {
-					log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, subID, err)
-					return
-				}
+				dispatchSnapshot(sub)
 				continue
 			}
 			for idx, symbol := range symbols {
@@ -317,44 +410,25 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 					Tab:            sfNormalizeTab(msg.Tab),
 					Fields:         fields,
 				}
-				subscriptions[derivedSubID] = sub
+				sfPutSubscription(subscriptionsBySession, subsMu, sub)
 				log.Printf("fundamentals ws subscribe client_id=%q subscription_id=%q session=%q type=%q symbol=%q instrument_id=%q tab=%q", clientID, derivedSubID, sub.Session, sub.StreamType, sub.Symbol, sub.InstrumentID, sub.Tab)
-				if err := sendForSubscription(sub); err != nil {
-					log.Printf("fundamentals ws snapshot send failed client_id=%q subscription_id=%q err=%v", clientID, derivedSubID, err)
-					return
-				}
+				dispatchSnapshot(sub)
 			}
 		case "unsubscribe":
 			subSession := sfNormalizeSessionID(msg.Session, rawSession)
 			subStreamType := sfNormalizeSessionType(msg.Type, subSession)
+			activeStateMu.Lock()
+			activeSession = subSession
+			activeStreamType = subStreamType
+			activeStateMu.Unlock()
 			symbols := sfNormalizeSymbolSet(msg.Symbols)
 			if single := sfNormalizeSymbol(msg.Symbol); single != "" && len(symbols) == 0 {
 				symbols = append(symbols, single)
 			}
-			removed := 0
-			for key, sub := range subscriptions {
-				if key == subID {
-					delete(subscriptions, key)
-					removed++
-					continue
-				}
-				if !strings.HasPrefix(key, subID+"#") {
-					continue
-				}
-				if sub.Session != subSession || sub.StreamType != subStreamType {
-					continue
-				}
-				if len(symbols) > 0 {
-					if !sfContainsSymbol(symbols, sub.Symbol) {
-						continue
-					}
-				}
-				delete(subscriptions, key)
-				removed++
-			}
+			removed := sfDeleteSubscriptionGroup(subscriptionsBySession, subsMu, subSession, subID, subStreamType, symbols)
 			log.Printf("fundamentals ws unsubscribe client_id=%q subscription_id=%q session=%q type=%q removed=%d", clientID, subID, subSession, subStreamType, removed)
 			_ = sendPayload(map[string]any{
-				"type": "stockfundamental_unsubscribed",
+				"type": "reference_unsubscribed",
 				"data": map[string]any{
 					"subscription_id": subID,
 					"session":         subSession,
@@ -364,14 +438,18 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 			})
 		case "ping":
 			_ = sendPayload(map[string]any{
-				"type": "stockfundamental_pong",
+				"type": "reference_pong",
 				"data": map[string]any{"subscription_id": subID},
 			})
 		case "replay":
-			sub, ok := subscriptions[subID]
-			if !ok {
+			replaySession := sfNormalizeSessionID(msg.Session, activeSession)
+			subsMu.RLock()
+			sessionSubs := sfCloneSessionSubscriptions(subscriptionsBySession[replaySession])
+			subsMu.RUnlock()
+			replaySubs := sfCollectReplaySubscriptions(sessionSubs, subID)
+			if len(replaySubs) == 0 {
 				_ = sendPayload(map[string]any{
-					"type": "stockfundamental_error",
+					"type": "reference_error",
 					"data": map[string]any{
 						"subscription_id": subID,
 						"message":         "subscription_id not found for replay",
@@ -379,25 +457,81 @@ func StockFundamentalsWebSocketHandler(w http.ResponseWriter, r *http.Request) {
 				})
 				continue
 			}
-			if err := sendForSubscription(sub); err != nil {
-				log.Printf("fundamentals ws replay failed client_id=%q subscription_id=%q err=%v", clientID, subID, err)
-				return
+			for _, sub := range replaySubs {
+				dispatchSnapshot(sub)
 			}
 		case "set_level":
 			nextLevel := sfNormalizeWSLevel(msg.Level)
+			nextSession := sfNormalizeSessionID(msg.Session, activeSession)
+			nextStreamType := sfNormalizeSessionType(msg.Type, nextSession)
+			activeStateMu.Lock()
 			activeLevel = nextLevel
-			_ = sendPayload(sfBuildWSLevelMessage("updated", rawLevel, activeLevel, rawSession, rawStreamType))
+			activeSession = nextSession
+			activeStreamType = nextStreamType
+			activeStateMu.Unlock()
+			_ = sendPayload(sfBuildWSLevelMessage("updated", rawLevel, activeLevel, activeSession, activeStreamType))
 		case "sync_clock":
 			_ = sendPayload(map[string]any{
-				"type": "stockfundamental_clock",
+				"type": "session_clock",
 				"data": map[string]any{
 					"subscription_id": subID,
 					"server_time_unix_ms": time.Now().UTC().UnixMilli(),
 				},
 			})
+		case "page_bootstrap":
+			bootstrapSymbol := sfNormalizeSymbol(msg.Symbol)
+			if bootstrapSymbol == "" && len(msg.Symbols) > 0 {
+				bootstrapSymbol = sfNormalizeSymbol(msg.Symbols[0])
+			}
+			if bootstrapSymbol == "" {
+				_ = sendPayload(map[string]any{
+					"type": "reference_error",
+					"data": map[string]any{
+						"subscription_id": subID,
+						"message":         "symbol is required for page_bootstrap",
+					},
+				})
+				continue
+			}
+			pageSession := sfNormalizeSessionID(sfSessionFromBootstrap(msg.Sessions, "reference"), sfPageSession("rs", bootstrapSymbol))
+			pageType := sfNormalizeSessionType("reference", pageSession)
+			activeStateMu.Lock()
+			activeSession = pageSession
+			activeStreamType = pageType
+			activeStateMu.Unlock()
+			fields := sfFieldsForPage(msg.Page)
+			if len(fields) == 0 {
+				fields = sfFieldsForTab(msg.Tab)
+			}
+			if len(fields) == 0 {
+				fields = sfNormalizeFieldSet(msg.Fields)
+			}
+			sub := stockFundamentalsSubscription{
+				SubscriptionID: subID,
+				Session:        pageSession,
+				StreamType:     pageType,
+				Symbol:         bootstrapSymbol,
+				InstrumentID:   strings.TrimSpace(msg.InstrumentID),
+				Tab:            sfNormalizeTab(msg.Tab),
+				Fields:         fields,
+			}
+			sfPutSubscription(subscriptionsBySession, subsMu, sub)
+			_ = sendPayload(map[string]any{
+				"type": "session_state",
+				"data": map[string]any{
+					"subscription_id": subID,
+					"session":         pageSession,
+					"type":            pageType,
+					"page":            strings.ToLower(strings.TrimSpace(msg.Page)),
+					"symbol":          bootstrapSymbol,
+					"fields":          fields,
+					"handoff":         sfBootstrapHandoff(msg.Sessions),
+				},
+			})
+			dispatchSnapshot(sub)
 		default:
 			_ = sendPayload(map[string]any{
-				"type": "stockfundamental_error",
+				"type": "reference_error",
 				"data": map[string]any{
 					"subscription_id": subID,
 					"message":         "unsupported action",
@@ -424,33 +558,34 @@ func sfNormalizeWSLevel(raw string) string {
 	}
 }
 
-func sfBuildSessionID(clientID string) string {
+func sfBuildConnectionID(clientID string) string {
 	base := strings.TrimSpace(clientID)
 	if base == "" {
 		base = "anonymous"
 	}
 	seq := atomic.AddInt64(&stockFundamentalsSessionSeq, 1)
-	return fmt.Sprintf("%s-%d-%d", base, time.Now().UTC().UnixMilli(), seq)
+	return fmt.Sprintf("conn_%s_%d_%d", base, time.Now().UTC().UnixMilli(), seq)
 }
 
-func sfAttachSessionEnvelope(payload map[string]any, level, sessionID string, seq *int64) map[string]any {
+func sfAttachSessionEnvelope(payload map[string]any, level, session, streamType, connectionID string, seq *int64) map[string]any {
 	out := map[string]any{}
 	for k, v := range payload {
 		out[k] = v
 	}
 	if seq != nil {
-		*seq = *seq + 1
-		out["sequence"] = *seq
+		out["sequence"] = atomic.AddInt64(seq, 1)
 	}
 	out["level"] = level
-	out["session_id"] = sessionID
+	out["session"] = session
+	out["type"] = streamType
+	out["connection_id"] = connectionID
 	out["server_time_unix_ms"] = time.Now().UTC().UnixMilli()
 	return out
 }
 
 func sfBuildWSLevelMessage(status, requested, active, session, streamType string) map[string]any {
 	return map[string]any{
-		"type": "stockfundamental_session",
+		"type": "session_state",
 		"data": map[string]any{
 			"status":          strings.ToLower(strings.TrimSpace(status)),
 			"requested_level": requested,
@@ -583,6 +718,398 @@ func sfNormalizeFieldSet(values []string) []string {
 	return out
 }
 
+func sfNormalizeStreamSymbolSet(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		symbol := sfNormalizeSymbol(raw)
+		if symbol == "" {
+			continue
+		}
+		if _, ok := seen[symbol]; ok {
+			continue
+		}
+		seen[symbol] = struct{}{}
+		out = append(out, symbol)
+	}
+	return out
+}
+
+func sfCollectReplaySubscriptions(subscriptions map[string]stockFundamentalsSubscription, subID string) []stockFundamentalsSubscription {
+	if len(subscriptions) == 0 {
+		return nil
+	}
+	collected := make([]stockFundamentalsSubscription, 0, 4)
+	if direct, ok := subscriptions[subID]; ok {
+		collected = append(collected, direct)
+	}
+	prefix := subID + "#"
+	for key, sub := range subscriptions {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		collected = append(collected, sub)
+	}
+	if len(collected) <= 1 {
+		return collected
+	}
+	sort.Slice(collected, func(i, j int) bool {
+		return strings.Compare(collected[i].SubscriptionID, collected[j].SubscriptionID) < 0
+	})
+	return collected
+}
+
+func sfPutSubscription(
+	subscriptionsBySession map[string]map[string]stockFundamentalsSubscription,
+	subsMu *sync.RWMutex,
+	sub stockFundamentalsSubscription,
+) {
+	if subsMu != nil {
+		subsMu.Lock()
+		defer subsMu.Unlock()
+	}
+	sessionKey := strings.TrimSpace(sub.Session)
+	if sessionKey == "" || sub.SubscriptionID == "" {
+		return
+	}
+	bucket := subscriptionsBySession[sessionKey]
+	if bucket == nil {
+		bucket = map[string]stockFundamentalsSubscription{}
+		subscriptionsBySession[sessionKey] = bucket
+	}
+	bucket[sub.SubscriptionID] = sub
+}
+
+func sfDeleteSubscriptionGroup(
+	subscriptionsBySession map[string]map[string]stockFundamentalsSubscription,
+	subsMu *sync.RWMutex,
+	session string,
+	subID string,
+	streamType string,
+	symbols []string,
+) int {
+	if subsMu != nil {
+		subsMu.Lock()
+		defer subsMu.Unlock()
+	}
+	bucket := subscriptionsBySession[strings.TrimSpace(session)]
+	if len(bucket) == 0 {
+		return 0
+	}
+	removed := 0
+	for key, sub := range bucket {
+		if key == subID || strings.HasPrefix(key, subID+"#") {
+			if streamType != "" && !strings.EqualFold(strings.TrimSpace(sub.StreamType), strings.TrimSpace(streamType)) {
+				continue
+			}
+			if len(symbols) > 0 && !sfContainsSymbol(symbols, sub.Symbol) {
+				continue
+			}
+			delete(bucket, key)
+			removed++
+		}
+	}
+	if len(bucket) == 0 {
+		delete(subscriptionsBySession, strings.TrimSpace(session))
+	}
+	return removed
+}
+
+func sfSubscriptionStillActive(
+	subscriptionsBySession map[string]map[string]stockFundamentalsSubscription,
+	subsMu *sync.RWMutex,
+	sub stockFundamentalsSubscription,
+) bool {
+	if subsMu != nil {
+		subsMu.RLock()
+		defer subsMu.RUnlock()
+	}
+	bucket := subscriptionsBySession[strings.TrimSpace(sub.Session)]
+	if len(bucket) == 0 {
+		return false
+	}
+	current, ok := bucket[sub.SubscriptionID]
+	if !ok {
+		return false
+	}
+	currentFields := sfNormalizeFieldSet(current.Fields)
+	subFields := sfNormalizeFieldSet(sub.Fields)
+	sort.Strings(currentFields)
+	sort.Strings(subFields)
+	return strings.EqualFold(strings.TrimSpace(current.Symbol), strings.TrimSpace(sub.Symbol)) &&
+		strings.EqualFold(strings.TrimSpace(current.Session), strings.TrimSpace(sub.Session)) &&
+		strings.EqualFold(strings.TrimSpace(current.StreamType), strings.TrimSpace(sub.StreamType)) &&
+		strings.EqualFold(strings.TrimSpace(current.InstrumentID), strings.TrimSpace(sub.InstrumentID)) &&
+		strings.EqualFold(strings.TrimSpace(current.Tab), strings.TrimSpace(sub.Tab)) &&
+		reflect.DeepEqual(currentFields, subFields)
+}
+
+func sfCloneSessionSubscriptions(src map[string]stockFundamentalsSubscription) map[string]stockFundamentalsSubscription {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]stockFundamentalsSubscription, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func sfMergeFields(base, overrides []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(base)+len(overrides))
+	add := func(values []string) {
+		for _, raw := range values {
+			field := strings.ToLower(strings.TrimSpace(raw))
+			if field == "" {
+				continue
+			}
+			if _, ok := seen[field]; ok {
+				continue
+			}
+			seen[field] = struct{}{}
+			out = append(out, field)
+		}
+	}
+	add(base)
+	add(overrides)
+	return out
+}
+
+func sfFieldsForTab(tab string) []string {
+	switch sfNormalizeTab(tab) {
+	case "financials":
+		return []string{"financials", "ratios", "earnings"}
+	case "news":
+		return []string{"news_items"}
+	case "documents":
+		return []string{"profile", "news_items"}
+	case "community":
+		return []string{"related_stocks", "news_items"}
+	case "technicals", "forecasts", "seasonals", "options", "bonds", "etfs":
+		return []string{"overview", "instrument_price", "exchange_products"}
+	default:
+		return []string{"profile", "overview", "instrument_price", "related_stocks", "earnings", "news_items"}
+	}
+}
+
+func sfFieldsForPage(page string) []string {
+	switch strings.ToLower(strings.TrimSpace(page)) {
+	case "symbol_overview", "overview", "page_overview":
+		return []string{
+			"profile",
+			"overview",
+			"instrument_price",
+			"related_stocks",
+			"related_by",
+			"related_value",
+			"news_items",
+			"exchange_products",
+			"ratios",
+			"earnings",
+		}
+	case "symbol_financials", "financials":
+		return []string{"financials", "ratios", "earnings"}
+	case "symbol_news", "news":
+		return []string{"news_items"}
+	default:
+		return nil
+	}
+}
+
+func sfProjectReferenceSnapshot(snapshot map[string]any, fields []string) map[string]any {
+	if snapshot == nil {
+		return nil
+	}
+	out := map[string]any{}
+	for _, key := range []string{"symbol", "instrument_id", "updated_at", "tab"} {
+		if value, ok := snapshot[key]; ok {
+			out[key] = value
+		}
+	}
+	if len(fields) == 0 {
+		for k, v := range snapshot {
+			out[k] = v
+		}
+		return out
+	}
+	for _, raw := range fields {
+		field := strings.ToLower(strings.TrimSpace(raw))
+		switch field {
+		case "profile":
+			if v, ok := snapshot["profile"]; ok {
+				out["profile"] = v
+			}
+		case "overview":
+			if v, ok := snapshot["overview"]; ok {
+				out["overview"] = v
+			}
+		case "financials":
+			if v, ok := snapshot["financials"]; ok {
+				out["financials"] = v
+			}
+		case "ratios":
+			if v, ok := snapshot["ratios"]; ok {
+				out["ratios"] = v
+			}
+		case "earnings":
+			if v, ok := snapshot["earnings"]; ok {
+				out["earnings"] = v
+			}
+		case "news_items", "news":
+			if v, ok := snapshot["news_items"]; ok {
+				out["news_items"] = v
+			}
+		case "instrument_price", "quote":
+			if v, ok := snapshot["instrument_price"]; ok {
+				out["instrument_price"] = v
+			}
+		case "related_stocks":
+			if v, ok := snapshot["related_stocks"]; ok {
+				out["related_stocks"] = v
+			}
+		case "related_by":
+			if v, ok := snapshot["related_by"]; ok {
+				out["related_by"] = v
+			}
+		case "related_value":
+			if v, ok := snapshot["related_value"]; ok {
+				out["related_value"] = v
+			}
+		case "exchange_products":
+			if v, ok := snapshot["exchange_products"]; ok {
+				out["exchange_products"] = v
+			}
+		case "identifiers":
+			if ids := sfExtractIdentifiers(snapshot); len(ids) > 0 {
+				out["identifiers"] = ids
+			}
+		}
+	}
+	return out
+}
+
+func sfCloneMapAny(value map[string]any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	out := make(map[string]any, len(value))
+	for k, v := range value {
+		out[k] = v
+	}
+	return out
+}
+
+func sfSnapshotCacheKey(symbol, instrumentID, tab string) string {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	instrument := strings.TrimSpace(instrumentID)
+	if sym == "" {
+		sym = strings.ToUpper(instrument)
+	}
+	return sym + "::" + instrument + "::" + sfNormalizeTab(tab)
+}
+
+func sfSnapshotCacheGet(key string) (map[string]any, bool) {
+	if strings.TrimSpace(key) == "" {
+		return nil, false
+	}
+	referenceSnapshotCache.mu.RLock()
+	entry, ok := referenceSnapshotCache.data[key]
+	referenceSnapshotCache.mu.RUnlock()
+	if !ok || entry.snapshot == nil {
+		return nil, false
+	}
+	if time.Now().UTC().After(entry.expiresAt) {
+		referenceSnapshotCache.mu.Lock()
+		delete(referenceSnapshotCache.data, key)
+		referenceSnapshotCache.mu.Unlock()
+		return nil, false
+	}
+	return sfCloneMapAny(entry.snapshot), true
+}
+
+func sfSnapshotCacheSet(key string, snapshot map[string]any) {
+	if strings.TrimSpace(key) == "" || snapshot == nil {
+		return
+	}
+	referenceSnapshotCache.mu.Lock()
+	referenceSnapshotCache.data[key] = sfSnapshotCacheEntry{
+		snapshot:  sfCloneMapAny(snapshot),
+		expiresAt: time.Now().UTC().Add(referenceSnapshotCacheTTL),
+	}
+	referenceSnapshotCache.mu.Unlock()
+}
+
+func sfExtractIdentifiers(snapshot map[string]any) map[string]any {
+	if snapshot == nil {
+		return nil
+	}
+	out := map[string]any{}
+	if v, ok := snapshot["instrument_id"]; ok {
+		out["instrument_id"] = v
+	}
+	if v, ok := snapshot["symbol"]; ok {
+		out["symbol"] = v
+	}
+	profile := sfAsMap(snapshot["profile"])
+	record := sfAsMap(sfMapGet(profile, "record"))
+	profileInfo := sfAsMap(sfMapGet(profile, "profile"))
+	companyProfile := sfAsMap(sfMapGet(profile, "company_profile"))
+	if isin := firstNonEmptyString(
+		sfStringAny(sfMapGet(record, "isin")),
+		sfStringAny(sfMapGet(profileInfo, "isin")),
+		sfStringAny(sfMapGet(companyProfile, "isin")),
+	); isin != "" {
+		out["isin"] = isin
+	}
+	if exchange := firstNonEmptyString(
+		sfStringAny(sfMapGet(record, "exchange")),
+		sfStringAny(sfMapGet(profileInfo, "exchange")),
+		sfStringAny(sfMapGet(companyProfile, "exchange")),
+	); exchange != "" {
+		out["exchange"] = exchange
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sfPageSession(prefix, symbol string) string {
+	normalized := strings.ToLower(strings.TrimSpace(symbol))
+	normalized = strings.ReplaceAll(normalized, ":", "_")
+	normalized = strings.ReplaceAll(normalized, "|", "_")
+	if normalized == "" {
+		normalized = "unknown"
+	}
+	return fmt.Sprintf("%s_page_%s", strings.ToLower(strings.TrimSpace(prefix)), normalized)
+}
+
+func sfSessionFromBootstrap(sessions map[string]string, key string) string {
+	if len(sessions) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(sessions[strings.ToLower(strings.TrimSpace(key))])
+}
+
+func sfBootstrapHandoff(sessions map[string]string) map[string]string {
+	if len(sessions) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for _, k := range []string{"quote", "chart", "depth", "trades", "news", "reference"} {
+		v := strings.TrimSpace(sessions[k])
+		if v == "" {
+			continue
+		}
+		out[k] = sfNormalizeSessionID(v, v)
+	}
+	return out
+}
+
 func sfContainsSymbol(values []string, target string) bool {
 	for _, value := range values {
 		if strings.EqualFold(strings.TrimSpace(value), strings.TrimSpace(target)) {
@@ -661,6 +1188,11 @@ func sfRegisterFundamentalsClientSocket(clientID string, conn *websocket.Conn) f
 }
 
 func loadStockFundamentalsSnapshot(ctx context.Context, symbol, instrumentID, tab string) (map[string]any, error) {
+	requestCacheKey := sfSnapshotCacheKey(symbol, instrumentID, tab)
+	if cached, ok := sfSnapshotCacheGet(requestCacheKey); ok {
+		return cached, nil
+	}
+
 	companyEngine, err := getCompanyFundamentalsEngine()
 	if err != nil {
 		return nil, err
@@ -793,7 +1325,7 @@ func loadStockFundamentalsSnapshot(ctx context.Context, symbol, instrumentID, ta
 		relatedValue,
 	)
 
-	return map[string]any{
+	snapshot := map[string]any{
 		"symbol":            normalizedSymbol,
 		"tab":               normalizedTab,
 		"instrument_id":     resolvedInstrumentID,
@@ -809,7 +1341,10 @@ func loadStockFundamentalsSnapshot(ctx context.Context, symbol, instrumentID, ta
 		"related_value":     relatedValue,
 		"exchange_products": exchangeProducts,
 		"updated_at":        time.Now().UTC().Format(time.RFC3339),
-	}, nil
+	}
+	sfSnapshotCacheSet(requestCacheKey, snapshot)
+	sfSnapshotCacheSet(sfSnapshotCacheKey(normalizedSymbol, resolvedInstrumentID, normalizedTab), snapshot)
+	return sfCloneMapAny(snapshot), nil
 }
 
 func sfFetchAllPages(

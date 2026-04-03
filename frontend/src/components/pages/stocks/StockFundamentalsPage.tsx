@@ -515,13 +515,79 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
       }
     };
 
+    const applyReferenceData = (payload: Record<string, unknown>) => {
+      const rawRelated = asRows(payload.related_stocks).map((row) => ({
+        instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
+        symbol: pickString(row, ["symbol"]).toUpperCase(),
+        name: pickString(row, ["name"]) || pickString(row, ["symbol"]).toUpperCase(),
+        exchange: pickString(row, ["exchange", "market"]),
+        value: pickNumber(row, ["value", "last_price", "price"]),
+        changePct: pickNumber(row, ["changePct", "change_pct", "pct", "percent_change"])
+      })).filter((item) => item.symbol.length > 0);
+
+      const rawNews = asRows(payload.news_items).map((row, idx) => ({
+        id: pickString(row, ["id"]) || `news-${idx}`,
+        title: pickString(row, ["title"]),
+        source: pickString(row, ["source"]) || "MarketLens",
+        dateText: pickString(row, ["dateText", "date", "time"]) || "recent"
+      })).filter((item) => item.title.length > 0);
+
+      const rawProducts = asRows(payload.exchange_products).map((row) => ({
+        instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
+        symbol: pickString(row, ["symbol"]).toUpperCase(),
+        isin: pickString(row, ["isin"]),
+        exchange: pickString(row, ["exchange"]),
+        source: pickString(row, ["source"]) || pickString(row, ["exchange"]),
+        currency: pickString(row, ["currency"]).toUpperCase()
+      })).filter((item) => item.instrumentId && item.exchange);
+
+      if ("instrument_id" in payload) {
+        setResolvedInstrumentId(pickString(payload, ["instrument_id"]));
+      }
+      if ("profile" in payload) {
+        setProfile(payload.profile ?? null);
+      }
+      if ("exchange_products" in payload) {
+        setExchangeProducts(rawProducts);
+      }
+      if ("financials" in payload) {
+        setFinancials(asRows(payload.financials));
+      }
+      if ("ratios" in payload) {
+        setRatios(asRows(payload.ratios));
+      }
+      if ("earnings" in payload) {
+        setEarnings(asRows(payload.earnings));
+      }
+      if ("news_items" in payload) {
+        setNewsItems(rawNews);
+      }
+      if ("instrument_price" in payload) {
+        setInstrumentPrice(payload.instrument_price ?? null);
+      }
+      if ("related_stocks" in payload) {
+        setRelatedStocks(rawRelated.slice(0, 8));
+      }
+      if ("related_by" in payload) {
+        setRelatedBy(pickString(payload, ["related_by"]));
+      }
+      if ("related_value" in payload) {
+        setRelatedValue(pickString(payload, ["related_value"]));
+      }
+      setError("");
+      setLoading(false);
+    };
+
     const unsubscribe = subscribeReferenceSessionSocket<{ type?: string; data?: unknown }>(
       {
         symbols: [normalized],
         clientId: fundamentalsClientIdRef.current,
         level: "L5",
         session: "rs_worker_1",
-        fields: ["profile", "fundamentals", "identifiers", "exchange_products"]
+        fields: ["profile", "overview", "instrument_price", "related_stocks", "related_by", "related_value", "news_items", "exchange_products", "ratios", "earnings", "financials"],
+        tab: activeTabKey,
+        page: "symbol_overview",
+        usePageBootstrap: true
       },
       {
         onState: normalizeSocketStateError,
@@ -529,12 +595,16 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
           const type = String(message?.type ?? "").trim().toLowerCase();
           const data = asRecord(message?.data) ?? {};
 
-          if (type === "stockfundamental_loading") {
+          if (type === "session_state" || type === "session_clock") {
+            return;
+          }
+
+          if (type === "reference_loading") {
             setLoading(true);
             return;
           }
 
-          if (type === "stockfundamental_error") {
+          if (type === "reference_error") {
             const details = pickString(data, ["message"]) || `No fundamentals data found for ${normalized}.`;
             setError(details);
             setExchangeProducts([]);
@@ -542,48 +612,18 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
             return;
           }
 
-          if (type !== "stockfundamental_snapshot") {
+          if (type === "reference_snapshot") {
+            applyReferenceData(data);
             return;
           }
 
-          const rawRelated = asRows(data.related_stocks).map((row) => ({
-            instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
-            symbol: pickString(row, ["symbol"]).toUpperCase(),
-            name: pickString(row, ["name"]) || pickString(row, ["symbol"]).toUpperCase(),
-            exchange: pickString(row, ["exchange", "market"]),
-            value: pickNumber(row, ["value", "last_price", "price"]),
-            changePct: pickNumber(row, ["changePct", "change_pct", "pct", "percent_change"])
-          })).filter((item) => item.symbol.length > 0);
-
-          const rawNews = asRows(data.news_items).map((row, idx) => ({
-            id: pickString(row, ["id"]) || `news-${idx}`,
-            title: pickString(row, ["title"]),
-            source: pickString(row, ["source"]) || "MarketLens",
-            dateText: pickString(row, ["dateText", "date", "time"]) || "recent"
-          })).filter((item) => item.title.length > 0);
-
-          const rawProducts = asRows(data.exchange_products).map((row) => ({
-            instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
-            symbol: pickString(row, ["symbol"]).toUpperCase(),
-            isin: pickString(row, ["isin"]),
-            exchange: pickString(row, ["exchange"]),
-            source: pickString(row, ["source"]) || pickString(row, ["exchange"]),
-            currency: pickString(row, ["currency"]).toUpperCase()
-          })).filter((item) => item.instrumentId && item.exchange);
-
-          setResolvedInstrumentId(pickString(data, ["instrument_id"]));
-          setProfile(data.profile ?? null);
-          setExchangeProducts(rawProducts);
-          setFinancials(asRows(data.financials));
-          setRatios(asRows(data.ratios));
-          setEarnings(asRows(data.earnings));
-          setNewsItems(rawNews);
-          setInstrumentPrice(data.instrument_price ?? null);
-          setRelatedStocks(rawRelated.slice(0, 8));
-          setRelatedBy(pickString(data, ["related_by"]));
-          setRelatedValue(pickString(data, ["related_value"]));
-          setError("");
-          setLoading(false);
+          if (type === "reference_update") {
+            const patch = asRecord(data.patch);
+            if (patch) {
+              applyReferenceData(patch);
+            }
+            return;
+          }
         }
       }
     );
@@ -1320,6 +1360,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
 
 
 

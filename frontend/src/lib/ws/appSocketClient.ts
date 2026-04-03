@@ -19,6 +19,9 @@ type ReferenceSessionSubscribeRequest = {
   level?: "L1" | "L2" | "L3" | "L4" | "L5";
   session?: string;
   fields?: string[];
+  tab?: string;
+  page?: string;
+  usePageBootstrap?: boolean;
 };
 
 function deriveWsBase(): string {
@@ -116,6 +119,18 @@ function normalizeReferenceSymbols(symbols?: string[]): string[] {
   return out;
 }
 
+function normalizeReferenceTab(tab?: string): string {
+  const raw = String(tab ?? "").trim().toLowerCase();
+  if (!raw) return "overview";
+  return raw;
+}
+
+function normalizeReferencePage(page?: string): string {
+  const raw = String(page ?? "").trim().toLowerCase();
+  if (!raw) return "symbol_overview";
+  return raw;
+}
+
 function fundamentalsPath(clientId: string, level?: string, session?: string): string {
   const query = new URLSearchParams();
   if (clientId) {
@@ -135,6 +150,46 @@ function sendFundamentals(payload: Record<string, unknown>) {
   } catch {
     // Ignore transient send failures.
   }
+}
+
+function sendReferenceSubscriptionRequest(current: {
+  id: string;
+  request: ReferenceSessionSubscribeRequest;
+}): void {
+  const normalizedSession = normalizeReferenceSession(current.request.session);
+  const normalizedFields = normalizeReferenceFields(current.request.fields);
+  const normalizedTab = normalizeReferenceTab(current.request.tab);
+  const normalizedPage = normalizeReferencePage(current.request.page);
+  const normalizedLevel = normalizeFundamentalsLevel(current.request.level);
+
+  if (current.request.usePageBootstrap) {
+    sendFundamentals({
+      action: "page_bootstrap",
+      subscription_id: current.id,
+      symbol: current.request.symbols[0] ?? "",
+      session: normalizedSession,
+      type: "reference",
+      tab: normalizedTab,
+      page: normalizedPage,
+      fields: normalizedFields,
+      level: normalizedLevel,
+      sessions: {
+        reference: normalizedSession
+      }
+    });
+    return;
+  }
+
+  sendFundamentals({
+    action: "subscribe",
+    subscription_id: current.id,
+    session: normalizedSession,
+    type: "reference",
+    symbols: current.request.symbols,
+    fields: normalizedFields,
+    tab: normalizedTab,
+    level: normalizedLevel
+  });
 }
 
 export function setStockFundamentalsLevel(level: "L1" | "L2" | "L3" | "L4" | "L5"): void {
@@ -190,15 +245,7 @@ function ensureFundamentalsSocket() {
     if (!fundamentalsCurrent || fundamentalsSocket !== active) return;
     fundamentalsReconnectAttempt = 0;
     fundamentalsCurrent.handlers.onState?.("open");
-    sendFundamentals({
-      action: "subscribe",
-      subscription_id: fundamentalsCurrent.id,
-      session: normalizeReferenceSession(fundamentalsCurrent.request.session),
-      type: "reference",
-      symbols: fundamentalsCurrent.request.symbols,
-      fields: normalizeReferenceFields(fundamentalsCurrent.request.fields),
-      level: normalizeFundamentalsLevel(fundamentalsCurrent.request.level)
-    });
+    sendReferenceSubscriptionRequest(fundamentalsCurrent);
     sendFundamentals({ action: "sync_clock", subscription_id: fundamentalsCurrent.id });
   };
 
@@ -238,7 +285,10 @@ export function subscribeReferenceSessionSocket<T = unknown>(
     clientId: String(request.clientId ?? "").trim(),
     level: normalizeFundamentalsLevel(String(request.level ?? "L1")),
     session: normalizeReferenceSession(request.session),
-    fields: normalizeReferenceFields(request.fields)
+    fields: normalizeReferenceFields(request.fields),
+    tab: normalizeReferenceTab(request.tab),
+    page: normalizeReferencePage(request.page),
+    usePageBootstrap: Boolean(request.usePageBootstrap)
   };
 
   const next = {
@@ -269,15 +319,7 @@ export function subscribeReferenceSessionSocket<T = unknown>(
 
   if (previous && fundamentalsSocket && fundamentalsSocket.readyState === WebSocket.OPEN) {
     sendFundamentals({ action: "unsubscribe", subscription_id: previous.id });
-    sendFundamentals({
-      action: "subscribe",
-      subscription_id: next.id,
-      session: normalizeReferenceSession(next.request.session),
-      type: "reference",
-      symbols: next.request.symbols,
-      fields: normalizeReferenceFields(next.request.fields),
-      level: normalizeFundamentalsLevel(next.request.level)
-    });
+    sendReferenceSubscriptionRequest(next);
   }
 
   return () => {
@@ -432,4 +474,3 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
-
