@@ -174,6 +174,13 @@ function pickString(rec: Record<string, unknown>, keys: string[]): string {
   return "";
 }
 
+function pickSymbolFromTVName(value: unknown): string {
+  const raw = toStr(value).trim();
+  if (!raw) return "";
+  const parts = raw.split(":");
+  return (parts[parts.length - 1] ?? "").trim().toUpperCase();
+}
+
 function extractAnnouncements(payload: unknown, symbol: string): NewsCard[] {
   const rec = asRecord(payload) ?? {};
   const rows = asRows(rec.events ?? rec.data ?? rec.results);
@@ -516,14 +523,23 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     };
 
     const applyReferenceData = (payload: Record<string, unknown>) => {
-      const rawRelated = asRows(payload.related_stocks).map((row) => ({
-        instrumentId: pickString(row, ["instrumentId", "instrument_id"]),
-        symbol: pickString(row, ["symbol"]).toUpperCase(),
-        name: pickString(row, ["name"]) || pickString(row, ["symbol"]).toUpperCase(),
-        exchange: pickString(row, ["exchange", "market"]),
-        value: pickNumber(row, ["value", "last_price", "price"]),
-        changePct: pickNumber(row, ["changePct", "change_pct", "pct", "percent_change"])
-      })).filter((item) => item.symbol.length > 0);
+      const overviewPayload = asRecord(payload.overview) ?? {};
+      const relatedRows = asRows(payload.related_stocks);
+      const mergedRelatedRows = relatedRows.length > 0 ? relatedRows : asRows(overviewPayload.related_stocks);
+      const rawRelated = mergedRelatedRows
+        .map((row) => {
+          const symbol = pickString(row, ["symbol"]).toUpperCase() || pickSymbolFromTVName(row.n);
+          if (!symbol) return null;
+          return {
+            instrumentId: pickString(row, ["instrumentId", "instrument_id", "pro_name", "n"]),
+            symbol,
+            name: pickString(row, ["name", "description"]) || symbol,
+            exchange: pickString(row, ["exchange", "market"]),
+            value: pickNumber(row, ["value", "last_price", "price", "lp"]),
+            changePct: pickNumber(row, ["changePct", "change_pct", "pct", "percent_change", "chp"])
+          };
+        })
+        .filter((item): item is RelatedStockCard => item !== null);
 
       const rawNews = asRows(payload.news_items).map((row, idx) => ({
         id: pickString(row, ["id"]) || `news-${idx}`,
@@ -568,11 +584,11 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
       if ("related_stocks" in payload) {
         setRelatedStocks(rawRelated.slice(0, 8));
       }
-      if ("related_by" in payload) {
-        setRelatedBy(pickString(payload, ["related_by"]));
+      if ("related_by" in payload || "related_by" in overviewPayload) {
+        setRelatedBy(pickString(payload, ["related_by"]) || pickString(overviewPayload, ["related_by"]));
       }
-      if ("related_value" in payload) {
-        setRelatedValue(pickString(payload, ["related_value"]));
+      if ("related_value" in payload || "related_value" in overviewPayload) {
+        setRelatedValue(pickString(payload, ["related_value"]) || pickString(overviewPayload, ["related_value"]));
       }
       setError("");
       setLoading(false);
@@ -1367,6 +1383,11 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
+
+
+
+
 
 
 

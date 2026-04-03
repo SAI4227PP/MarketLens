@@ -2298,6 +2298,14 @@ func sfTVRelatedStocks(snapshot map[string]any) []map[string]any {
 		if exchange != "" {
 			proName = exchange + ":" + symbol
 		}
+		instrumentID := strings.TrimSpace(firstNonEmptyString(
+			sfStringAny(sfMapGet(row, "instrument_id")),
+			sfStringAny(sfMapGet(row, "instrumentId")),
+			sfStringAny(sfMapGet(row, "isin")),
+		))
+		if instrumentID == "" {
+			instrumentID = proName
+		}
 		lp := sfFloatAny(firstNonEmptyAnyMap(row, "value", "lp", "last_price"))
 		ch := sfFloatAny(firstNonEmptyAnyMap(row, "change", "change_abs", "delta"))
 		chp := sfFloatAny(firstNonEmptyAnyMap(row, "changePct", "change_pct", "pct", "percent_change"))
@@ -2317,6 +2325,8 @@ func sfTVRelatedStocks(snapshot map[string]any) []map[string]any {
 		out = append(out, map[string]any{
 			"n":                proName,
 			"s":                "ok",
+			"instrument_id":    instrumentID,
+			"instrumentId":     instrumentID,
 			"symbol":           symbol,
 			"pro_name":         proName,
 			"exchange":         exchange,
