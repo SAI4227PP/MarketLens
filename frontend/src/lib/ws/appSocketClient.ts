@@ -54,6 +54,7 @@ function deriveWsBase(): string {
 }
 
 const WS_BASE = deriveWsBase();
+const TV_SOCKET_DATE = formatTVDateParam(new Date());
 let activeAppSocketTeardown: (() => void) | null = null;
 
 let fundamentalsSocket: WebSocket | null = null;
@@ -406,7 +407,7 @@ function fundamentalsPath(clientId: string, level?: string, session?: string, wi
     query.set("page", normalizeReferencePage(page));
   }
   query.set("from", buildTVFromQuery(symbols, tab));
-  query.set("date", formatTVDateParam(new Date()));
+  query.set("date", TV_SOCKET_DATE);
   query.set("auth", "sessionid");
   const suffix = query.toString();
   const basePath = "/v1/ws/stocks/websocket";
@@ -751,6 +752,7 @@ export function subscribeJsonSocket<T = unknown>(
     }
   };
 }
+
 
 
 

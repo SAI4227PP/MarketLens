@@ -1410,27 +1410,37 @@ func loadStockFundamentalsSnapshot(ctx context.Context, symbol, instrumentID, ta
 			return nil, errors.New("symbol is required when instrument_id is not valid")
 		}
 
-		searchPayload, searchErr := searchEngine.Search(ctx, normalizedSymbol, 20, 0)
-		if searchErr != nil {
-			return nil, searchErr
-		}
-		searchRows = sfMapSlice(sfMapGet(searchPayload, "results"))
-		candidates := sfResolveInstrumentCandidates(searchRows, normalizedSymbol)
-		if len(candidates) == 0 {
-			return nil, fmt.Errorf("no instrument_id found for %s", normalizedSymbol)
-		}
-
-		for _, candidate := range candidates {
-			p, profileErr := companyEngine.CompanyProfile(ctx, candidate)
-			if profileErr != nil {
-				if isCompanyFundamentalsNotFound(profileErr) {
-					continue
-				}
-				return nil, profileErr
+		searchTerms := sfBuildSymbolSearchTerms(normalizedSymbol)
+		for _, searchTerm := range searchTerms {
+			searchPayload, searchErr := searchEngine.Search(ctx, searchTerm, 20, 0)
+			if searchErr != nil {
+				return nil, searchErr
 			}
-			resolvedInstrumentID = candidate
-			profile = p
-			break
+			rows := sfMapSlice(sfMapGet(searchPayload, "results"))
+			candidates := sfResolveInstrumentCandidates(rows, searchTerm)
+			if len(candidates) == 0 {
+				continue
+			}
+
+			searchRows = rows
+			for _, candidate := range candidates {
+				p, profileErr := companyEngine.CompanyProfile(ctx, candidate)
+				if profileErr != nil {
+					if isCompanyFundamentalsNotFound(profileErr) {
+						continue
+					}
+					return nil, profileErr
+				}
+				resolvedInstrumentID = candidate
+				profile = p
+				break
+			}
+			if resolvedInstrumentID != "" && profile != nil {
+				break
+			}
+		}
+		if resolvedInstrumentID == "" {
+			return nil, fmt.Errorf("no instrument_id found for %s", normalizedSymbol)
 		}
 	}
 
@@ -2117,6 +2127,34 @@ func sfLooksLikeCountryCode(value string) bool {
 		}
 	}
 	return true
+}
+
+func sfBuildSymbolSearchTerms(symbol string) []string {
+	normalized := strings.ToUpper(strings.TrimSpace(symbol))
+	if normalized == "" {
+		return nil
+	}
+	terms := []string{normalized}
+	if idx := strings.Index(normalized, ":"); idx >= 0 && idx+1 < len(normalized) {
+		terms = append(terms, strings.TrimSpace(normalized[idx+1:]))
+	}
+	if idx := strings.Index(normalized, "-"); idx >= 0 && idx+1 < len(normalized) {
+		terms = append(terms, strings.TrimSpace(normalized[idx+1:]))
+	}
+	unique := make([]string, 0, len(terms))
+	seen := map[string]struct{}{}
+	for _, term := range terms {
+		clean := strings.ToUpper(strings.TrimSpace(term))
+		if clean == "" {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		unique = append(unique, clean)
+	}
+	return unique
 }
 
 func firstNonEmptyString(values ...string) string {

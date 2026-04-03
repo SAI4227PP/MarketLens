@@ -695,7 +695,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
         symbols: [normalized],
         clientId: fundamentalsClientIdRef.current,
         level: "L5",
-        session: `qs_multiplexer_full_${Math.random().toString(36).slice(2, 14)}`,
+        session: `qs_multiplexer_full_${(`${normalized}${activeTabKey}`).replace(/[^A-Za-z0-9]/g, "").toLowerCase() || "default"}`,
         fields: referenceFieldsForTab(activeTabKey),
         tab: activeTabKey,
         page: activeTabKey === "overview" ? "symbol_overview" : `symbol_${activeTabKey}`,
@@ -1488,6 +1488,7 @@ export function StockFundamentalsPage({ symbol, initialInstrumentId, activeTab }
     </div>
   );
 }
+
 
 
 
